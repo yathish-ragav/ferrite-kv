@@ -4,36 +4,46 @@
 
 FerriteKV v1 implements a bounded subset of RESP2.
 
-## Request Format
+## Accepted Request Format
 
-Commands are transmitted as RESP arrays containing bulk strings.
+Commands are transmitted as RESP arrays containing bulk strings:
 
-Requests must be binary-safe and support:
+```text
+*<argument-count>\r\n
+$<byte-length>\r\n
+<payload>\r\n
+...
+```
 
-- Fragmented frames.
-- Multiple frames in one read.
-- Pipelined commands.
-- Empty bulk strings.
-- Binary payloads.
+The decoder accepts empty arrays structurally, empty bulk strings, and
+arbitrary binary payloads. Payloads are not required to be UTF-8.
 
-## Bounds
+The decoder rejects null bulk strings, nested arrays, inline protocol,
+RESP3 types, invalid numeric syntax, and malformed CRLF framing.
 
-Protocol parsing must enforce configurable or explicitly defined limits
-for:
+## Frozen Decoder Limits
 
-- Array elements.
-- Bulk-string size.
-- Command frame size.
-- Input buffering.
+- Maximum arguments: 64.
+- Maximum individual bulk payload: 1 MiB.
+- Maximum encoded frame: 2 MiB.
+- Maximum header length: 32 bytes, including prefix and CRLF.
 
-Malformed framing must not cause panics or uncontrolled allocations.
+Frame accounting includes the array header, all bulk headers, payload bytes,
+and each payload terminator. Limits are checked before waiting for declared
+oversized payloads. Numeric and size arithmetic is checked for overflow.
+
+The input buffer is caller-owned. Decoding consumes exactly one complete
+frame and leaves subsequent pipelined bytes untouched. Incomplete input is
+not an error and is retained for a later decode attempt.
 
 ## Malformed Requests
 
-Malformed protocol framing results in a protocol error and
-connection closure.
+Malformed framing returns a controlled protocol error. The connection layer
+must close the connection rather than attempt to resynchronize within an
+untrusted byte stream.
 
-Unsupported commands result in a command-level error.
+Unsupported commands are command-level errors and are handled above the
+protocol decoder.
 
 ## Supported Commands
 
