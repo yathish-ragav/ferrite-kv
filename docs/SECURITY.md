@@ -9,7 +9,8 @@ predictable failure behavior.
 ## Network
 
 - Default bind address: 127.0.0.1.
-- Non-loopback binding requires authentication.
+- Until authentication is implemented, startup rejects non-loopback
+  addresses in both the configuration and the bound listening socket.
 - External exposure without TLS must generate a clear warning.
 - TLS is outside v1 scope.
 
@@ -27,6 +28,12 @@ The server must enforce limits for incoming frames, bulk strings,
 array elements, connections, buffers and relevant queues.
 
 Timeouts and backpressure must be implemented where appropriate.
+
+On shutdown, the server closes its listening socket before draining
+active connection handlers. After the configured grace period, it
+requests cancellation of remaining handlers and waits for their tasks
+to exit. Cancellation depends on cooperative asynchronous handlers
+yielding to Tokio. A blocking handler can delay shutdown indefinitely.
 
 ## Persistence
 

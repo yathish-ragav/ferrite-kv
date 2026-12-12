@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
-use crate::config::ServerConfig;
+use crate::config::{ConfigError, ServerConfig};
 use crate::error::FerriteError;
 
 /// Bind a TCP listener after validating the server configuration.
@@ -30,6 +30,9 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 /// exceeds the configured connection limit.
 ///
 /// Each connection handler owns its TCP stream and its semaphore permit.
+/// On shutdown, the listening socket closes before active handlers drain.
+/// After the grace period, Tokio aborts remaining handlers when they yield.
+/// A blocking handler can delay shutdown beyond the grace period.
 pub async fn run<F, Fut>(
     listener: TcpListener,
     config: ServerConfig,
@@ -42,12 +45,19 @@ where
 {
     config.validate().map_err(FerriteError::Configuration)?;
 
+    let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() {
+        return Err(FerriteError::Configuration(
+            ConfigError::NonLoopbackBindAddress,
+        ));
+    }
+
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let handler = Arc::new(handler);
     let mut connections = JoinSet::new();
 
     info!(
-        address = %listener.local_addr()?,
+        address = %local_addr,
         max_connections = config.max_connections,
         "TCP accept loop started"
     );
@@ -140,6 +150,7 @@ where
         }
     }
 
+    drop(listener);
     info!("TCP listener stopping; waiting for active connections");
 
     // Give active connection handlers the configured grace period.
@@ -216,6 +227,53 @@ mod tests {
             result,
             Err(FerriteError::Configuration(
                 crate::config::ConfigError::NonLoopbackBindAddress
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_prebound_non_loopback_listener_with_loopback_config() {
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let result = timeout(
+            Duration::from_secs(1),
+            run(
+                listener,
+                test_config(),
+                shutdown_rx,
+                |_stream, _peer| async {},
+            ),
+        )
+        .await
+        .expect("non-loopback listener entered the accept loop");
+
+        assert!(matches!(
+            result,
+            Err(FerriteError::Configuration(
+                ConfigError::NonLoopbackBindAddress
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_connection_limit_before_starting() {
+        let mut config = test_config();
+        let listener = bind(&config).await.unwrap();
+        config.max_connections = Semaphore::MAX_PERMITS + 1;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let result = timeout(
+            Duration::from_secs(1),
+            run(listener, config, shutdown_rx, |_stream, _peer| async {}),
+        )
+        .await
+        .expect("oversized connection limit entered the accept loop");
+
+        assert!(matches!(
+            result,
+            Err(FerriteError::Configuration(
+                ConfigError::MaxConnectionsExceedsSemaphoreLimit
             ))
         ));
     }
@@ -354,6 +412,102 @@ mod tests {
         timeout(Duration::from_secs(1), server)
             .await
             .expect("server did not finish after the handler completed")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closes_listening_socket_while_active_handler_drains() {
+        let config = test_config();
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (started_tx, mut started_rx) = mpsc::channel(1);
+        let handler_gate = Arc::new(Semaphore::new(0));
+        let server_gate = Arc::clone(&handler_gate);
+
+        let server = run(listener, config, shutdown_rx, move |stream, _peer| {
+            let started_tx = started_tx.clone();
+            let gate = Arc::clone(&server_gate);
+            async move {
+                started_tx.send(()).await.unwrap();
+                let _permit = gate.acquire().await.unwrap();
+                drop(stream);
+            }
+        });
+        tokio::pin!(server);
+
+        let _client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("client connect timed out")
+            .unwrap();
+
+        tokio::select! {
+            result = &mut server => panic!("server exited before shutdown: {result:?}"),
+            started = timeout(Duration::from_secs(1), started_rx.recv()) => {
+                assert_eq!(started.expect("connection handler did not start"), Some(()));
+            }
+        }
+
+        shutdown_tx.send(true).unwrap();
+
+        // Poll the server before the connect attempt so it observes shutdown
+        // while the handler is still waiting on its gate.
+        tokio::select! {
+            biased;
+
+            result = &mut server => panic!("server exited before the handler drained: {result:?}"),
+            connection = timeout(Duration::from_secs(1), TcpStream::connect(address)) => {
+                let error = connection
+                    .expect("connection attempt timed out")
+                    .expect_err("listening socket remained open during drain");
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+        }
+
+        handler_gate.add_permits(1);
+        timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server did not finish after the handler completed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_responsive_when_all_connection_permits_are_held() {
+        let config = ServerConfig {
+            max_connections: 1,
+            shutdown_grace_period: Duration::from_millis(100),
+            ..test_config()
+        };
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (started_tx, mut started_rx) = mpsc::channel(1);
+
+        let server = tokio::spawn(run(listener, config, shutdown_rx, move |stream, _peer| {
+            let started_tx = started_tx.clone();
+            async move {
+                started_tx.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+                drop(stream);
+            }
+        }));
+
+        let _client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("client connect timed out")
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), started_rx.recv())
+                .await
+                .expect("connection handler did not start"),
+            Some(())
+        );
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("shutdown stalled while waiting for a connection permit")
             .unwrap()
             .unwrap();
     }

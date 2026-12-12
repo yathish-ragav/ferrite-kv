@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+
 /// Runtime configuration for the FerriteKV server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -37,6 +39,7 @@ impl Default for ServerConfig {
 pub enum ConfigError {
     NonLoopbackBindAddress,
     ZeroMaxConnections,
+    MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
     ZeroFrameAssemblyTimeout,
     ZeroShutdownGracePeriod,
@@ -49,6 +52,13 @@ impl std::fmt::Display for ConfigError {
                 "non-loopback binding is disabled until authentication is implemented"
             }
             Self::ZeroMaxConnections => "maximum connections must be greater than zero",
+            Self::MaxConnectionsExceedsSemaphoreLimit => {
+                return write!(
+                    f,
+                    "maximum connections must not exceed {}",
+                    Semaphore::MAX_PERMITS
+                );
+            }
             Self::ZeroIdleTimeout => "idle timeout must be greater than zero",
             Self::ZeroFrameAssemblyTimeout => "frame assembly timeout must be greater than zero",
             Self::ZeroShutdownGracePeriod => "shutdown grace period must be greater than zero",
@@ -72,6 +82,10 @@ impl ServerConfig {
 
         if self.max_connections == 0 {
             return Err(ConfigError::ZeroMaxConnections);
+        }
+
+        if self.max_connections > Semaphore::MAX_PERMITS {
+            return Err(ConfigError::MaxConnectionsExceedsSemaphoreLimit);
         }
 
         if self.idle_timeout.is_zero() {
@@ -137,6 +151,22 @@ mod tests {
         };
 
         assert_eq!(config.validate(), Err(ConfigError::ZeroMaxConnections));
+    }
+
+    #[test]
+    fn validates_connection_limit_at_semaphore_boundary() {
+        let mut config = ServerConfig {
+            max_connections: Semaphore::MAX_PERMITS,
+            ..ServerConfig::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
+
+        config.max_connections += 1;
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::MaxConnectionsExceedsSemaphoreLimit)
+        );
     }
 
     #[test]
