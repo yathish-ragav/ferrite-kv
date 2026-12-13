@@ -19,9 +19,192 @@ are 16 on the server and four on the driver. The driver also supports
 eight for pilot qualification.
 
 Task #017B2A implements the deterministic Rust driver and its correctness
-checks. **EXP-002 has not yet been executed.** Schedule randomization,
-process supervision, pilot qualification, experimental runs, and
-statistical analysis are subsequent increments.
+checks. Task #017B2B adds the experiment supervisor and correctness-only
+verification. **The pilot and primary performance campaigns remain
+unexecuted.** Pilot qualification and statistical analysis are later
+increments.
+
+## Supervisor
+
+The Python 3.10+ standard-library supervisor separates frozen configuration
+and scheduling, process lifecycle, driver-record admission, source and host
+provenance, and evidence publication. The
+[results-v1 schema](schema/results-v1.md) specifies record contents,
+checksums, platform requirements and crash behavior.
+
+### Validate and export
+
+From the repository root:
+
+```sh
+experiment=benches/experiments/exp-002-sharding
+bash "$experiment/reproduce.sh" validate
+plan_dir=$(mktemp -d /tmp/ferrite-exp002-plans.XXXXXX)
+bash "$experiment/reproduce.sh" export "$plan_dir"
+sha256sum "$plan_dir/"*.schedule.json
+```
+
+`run.py validate --config FILE` validates and prints the canonical
+configuration and schedule SHA-256, plan ID, and logical run count.
+`run.py export --config FILE --output FILE` also writes the canonical
+schedule using exclusive publication. These operations launch no child
+processes. An invocation of `run.py` requires a subcommand.
+`reproduce.sh` defaults to validation.
+
+The two configuration files declare schema, campaign mode, schedule and
+block seeds, warm-up and measurement durations, cooldown, worker counts,
+and resource policy. Matrix values come from the versioned plan. Unknown,
+missing and duplicate fields, incorrect types, non-integer JSON numbers,
+and values outside the frozen design are rejected. Warm-up is 5 s in
+both plans. Pilot measurement is 10 s and provisional primary measurement
+is 20 s. Both have a minimum cooldown of 5 s. Server workers are 16 and
+driver workers are four, with explicit eight-worker pilot diagnostics.
+
+### Frozen order
+
+The primary schedule has 48 uniform and 12 hot configurations in each of
+five blocks. Each block contains 15 contiguous matched groups of four
+shard counts. Block seeds are 200201 through 200205. The schedule seed is
+200299. Schedule version `splitmix64-fisher-yates-cyclic-v1` uses one
+SplitMix64 stream, with the wrapping arithmetic and rejection sampler
+specified under [deterministic streams](#dataset-and-deterministic-streams).
+Fisher–Yates visits indices from the end down to one and swaps each index
+with a draw bounded by that index plus one. The exact draw order is:
+
+1. Enumerate uniform groups by clients `1, 16, 64, 128`, then GET/SET mix
+   `100/0, 95/5, 50/50` within each count. Append the three 64-client hot
+   groups in mix order.
+2. Shuffle `[1, 4, 16, 64]` once per group in that enumeration order.
+3. For each block, shuffle the original 15-group enumeration. Blocks 1–4
+   use the group's stored shard permutation with a left rotation of
+   0–3 positions respectively.
+4. In block 5, after drawing its group order, shuffle `[1, 4, 16, 64]`
+   separately for each group, consuming draws in that block's group order.
+
+Each shard count occupies each within-group position exactly once in
+blocks 1–4. An invariant check verifies the full matrix, block/group
+membership, stable identities and balance independently of the shuffler.
+The exported schedule is frozen before execution and read directly on resume.
+
+The pilot uses workload seed 200200. Its base order is P1 through P8,
+each at four driver workers. The six diagnostic slots follow in the order
+shown below. The base P4 and P5 slots are the four-worker halves of their
+first matched repetitions.
+
+| Case | Shards | Clients | GET/SET | Distribution |
+| --- | ---: | ---: | --- | --- |
+| P1 | 1 | 1 | 100/0 | Uniform |
+| P2 | 16 | 1 | 100/0 | Uniform |
+| P3 | 1 | 64 | 100/0 | Uniform |
+| P4 | 16 | 64 | 100/0 | Uniform |
+| P5 | 64 | 128 | 100/0 | Uniform |
+| P6 | 1 | 64 | 50/50 | Uniform |
+| P7 | 16 | 64 | 95/5 | Hot |
+| P8 | 64 | 128 | 50/50 | Hot |
+
+| Pilot slot | Case | Matched repetition | Driver workers |
+| ---: | --- | ---: | ---: |
+| 9 | P4 | 1 | 8 |
+| 10 | P5 | 1 | 8 |
+| 11 | P4 | 2 | 8 |
+| 12 | P4 | 2 | 4 |
+| 13 | P5 | 2 | 8 |
+| 14 | P5 | 2 | 4 |
+
+### Correctness-only execution and evidence review
+
+Build the cached release binaries using the commands in
+[Build and correctness verification](#build-and-correctness-verification).
+Then run:
+
+```sh
+experiment=benches/experiments/exp-002-sharding
+export CARGO_TARGET_DIR=/tmp/ferrite-kv-task016-target
+evidence_dir=$(mktemp -d /tmp/ferrite-exp002-smoke.XXXXXX)
+bash "$experiment/reproduce.sh" smoke "$evidence_dir"
+```
+
+The first output record names the exclusive campaign directory. Use its
+path as `CAMPAIGN` in `run.py verify --campaign CAMPAIGN` or
+`run.py resume --campaign CAMPAIGN`. The direct smoke command is
+`run.py smoke --output-root DIR --server FILE --driver FILE`. The
+output parent must already exist and must be external to the repository
+and the historical evidence tree. The two smoke runs use shard counts
+1 and 64 with 16 clients, uniform 95/5, seed 200200, and four driver
+workers. Both durations are zero. Success requires a full verification
+report with `measurement: null`. Smoke records capture the development
+working-tree state and carry `performance_eligible: false`.
+
+For each attempt, the supervisor starts a fresh server with the frozen
+settings and checks the actual bound address, storage shards and observed
+worker count. On Linux it matches the listening inode to the live
+server process before connecting and verifies independent PING and
+empty DBSIZE. It then runs a fresh driver, bounds both output pipes and
+admits a report only after checking its invocation, deterministic
+fingerprints, dataset, correctness, counts and mode-specific fields.
+The supervisor sends SIGTERM to the owned server after the driver exits
+and reaps both processes. An attempt requiring SIGKILL is invalid.
+
+The immutable manifest records the source revision, branch, upstream and
+dirty source inventory, executable paths and streaming SHA-256 hashes,
+lockfile, versions, and the recorded build procedure. A source revision
+identifies a Git snapshot. Executable hashes identify the byte contents
+used. The build procedure is a recipe recorded alongside the binaries
+and a build-environment observation. Cryptographic build attestation
+would require a separately verified chain linking inputs, builder and
+outputs. The supervisor supplies the recorded recipe and byte identity.
+
+The supervisor records host limits, load, memory, disk, CPU topology and
+affinity, frequency and power policy, and optional thermal observations
+using read-only interfaces. Observations include sampled server and driver
+RSS and can miss peaks. Unavailable measurements are explicit. The 3 GiB
+free-disk stop floor applies to development and campaign work. The
+preferred 10 GiB free-disk margin for primary execution and 250 MiB raw
+evidence budget are provisional planning values. Development smoke does
+not require these margins. Record sizes, sampling, cooldown, warm-up,
+measurement duration, worker capacity, shared client/server CPU
+contention and thermal behavior all need pilot qualification. Throughput
+alone cannot establish server saturation.
+
+### Interruption, suspension and authorization
+
+SIGINT or SIGTERM requests bounded cleanup and a durable interrupted
+outcome. Place a file named `SUSPEND` in the campaign directory to request
+observable environmental suspension. The evidence schema specifies which
+failures require investigation and what is required to resume. Successful
+runs in the active generation are skipped. After a resource-invalid
+attempt, remove the suspension marker if present, resolve the resource
+condition and supply `resume --replace-group GROUP --reason TEXT`
+with `--campaign CAMPAIGN`. This records replacement of the complete
+matched group and retains its previous generation. A start with an
+unknown terminal state blocks automated resume. The supervisor never uses
+a stored PID to recover ownership.
+
+The future `pilot` and `primary` subcommands require a corresponding
+`--config FILE`, matching `--authorize-timed pilot|primary`,
+`--server FILE`, `--driver FILE` and `--build-evidence FILE`.
+`primary` additionally requires `--pilot-qualification FILE` bound to
+the frozen primary config, schedule and build evidence. The current gate
+rejects timed execution even when these fields match. No qualification
+decision is included. Pilot evidence is excluded from the primary
+statistical dataset. The verified bibliography and final statistical
+methodology are pending.
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | Requested validation, exclusive export, integrity review or correctness execution succeeded. Integrity review can succeed for preserved failure evidence. |
+| 1 | Attempt or resource preflight failed. |
+| 2 | Invalid invocation, identity or evidence, blocked authorization, or an artifact/tool error. |
+| 130 | Interrupted execution with a recorded session outcome when persistence succeeded. |
+
+The integrated verification suite uses fake processes for failure
+scenarios and checks the real release executables in the two smoke cases.
+Run the supervisor unit tests with normal and optimized Python:
+
+```sh
+python3 -B -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+python3 -OB -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+```
 
 ## Build and correctness verification
 
@@ -79,7 +262,7 @@ where permitted. All fields are explicit.
 | `--workers` | 4 or 8 Tokio driver workers. |
 | `--mix` | `100/0`, `95/5`, `50/50`. Smoke requires a mixed workload. |
 | `--distribution` | `uniform` or `hot`. Measured hot runs require 64 or 128 clients. Smoke allows either distribution at any supported client count. |
-| `--seed` | Integer from 0 through 2^64−1. Campaign seeds are 200200 for the pilot and 200201 through 200205 for primary repetitions. Seed 200299 is reserved by the design for the future schedule generator. |
+| `--seed` | Integer from 0 through 2^64−1. Campaign seeds are 200200 for the pilot and 200201 through 200205 for primary repetitions. Seed 200299 drives the primary schedule. |
 | `--warmup-seconds`, `--measurement-seconds` | Both 0 in smoke mode. Each 1 through 300 in measure mode. |
 
 The driver expects exclusive use of a fresh server. It checks PING and
@@ -249,6 +432,6 @@ buffers and counters without per-request logging or serialization.
 
 The driver owns its connections and tasks. A transport, validation,
 coordination or metric error invalidates the run and triggers bounded
-peer cleanup where applicable. A future supervisor owns server process
+peer cleanup where applicable. The supervisor owns server process
 lifecycle, external deadlines, provenance, effective server settings,
 host qualification, artifact checksums and campaign acceptance.
