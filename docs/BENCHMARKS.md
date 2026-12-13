@@ -57,6 +57,59 @@ Schedules are not exhaustively explored. Passing tests provide no formal
 proof of linearizability, starvation freedom or deadlock freedom.
 The tests do not inject allocator failures.
 
+### Task #015 adversarial checks
+
+The fixed-shard baseline was `2cf6368c93a5e52045b9281b156cd8a1d803732c`.
+All 144 original test names passed before and after the increment.
+The local suite passed 158 tests including 14 additions. The first
+sandboxed baseline attempt denied socket creation in 11 tests. The
+baseline and final runs used authorized sockets, locked offline dependencies,
+Rust 1.100.1 and Tokio 1.54.1.
+
+The [controlled schedules](ARCHITECTURE.md#task-015-adversarial-verification)
+use the store's own randomized routing to find keys for selected shards.
+Exact candidate bytes can differ between runs. The scripted accounting
+workload runs eight rounds per store on 1, 3, 16 and 64 shards with limits
+of three entries and 12 bytes. It combines an empty pair, binary payloads,
+rejected writes, shrinking and growing replacements and two intersecting
+duplicate deletes. Their queue order alternates each round. At five
+quiescent points per round the tests compare public DBSIZE, committed
+counters and both ceilings with live entries and summed key and value
+lengths. They lock shards in order, take accounting last and recompute
+placement from the store's byte-slice hash modulo the shard count.
+
+Run from the repository root with a populated Cargo cache, loopback
+socket access and GNU `timeout`. Each focused invocation has its own
+deadline in addition to the test deadlines.
+
+```bash
+set -e
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$(mktemp -d)"
+timeout 180s cargo test --locked
+for filter in concurrency:: sharding:: adversarial:: tcp_shutdown
+do
+    for run in {1..10}
+    do
+        timeout 60s cargo test --locked "$filter"
+    done
+done
+```
+
+| Filter | Tests per run | Passed runs | Failures | Timeouts |
+| --- | ---: | ---: | ---: | ---: |
+| `concurrency::` | 15 | 10 | 0 | 0 |
+| `sharding::` | 10 | 10 | 0 | 0 |
+| `adversarial::` | 13 | 10 | 0 | 0 |
+| `tcp_shutdown` | 3 | 10 | 0 | 0 |
+
+The last filter repeats the original three-case shutdown test and the
+two new tests already in `adversarial::`. The concurrent histories sample
+runtime schedules. Manual polling establishes specific lock waits but
+does not measure how often they occur. Neither campaign covers all
+interleavings, proves liveness, measures physical memory or resolves
+[ENG-001](PERSISTENCE.md#open-question-for-adr-006). EXP-002 remains planned.
+
 ## Planned EXP-002 — Storage synchronization
 
 The accepted Task #010 commit `ee85e02` is the historical single-map

@@ -1,6 +1,6 @@
 use super::*;
 
-fn configured(count: usize, max_entries: usize, max_payload_bytes: usize) -> Store {
+pub(super) fn configured(count: usize, max_entries: usize, max_payload_bytes: usize) -> Store {
     Store::with_shard_count(
         StorageLimits {
             max_entries,
@@ -13,7 +13,7 @@ fn configured(count: usize, max_entries: usize, max_payload_bytes: usize) -> Sto
 
 // Equal-length candidates keep admission budgets independent of the random
 // routing seed. Distinct tags give distinct keys even on the same shard.
-fn key_on(db: &Store, index: usize, tag: u8) -> Bytes {
+pub(super) fn key_on(db: &Store, index: usize, tag: u8) -> Bytes {
     for n in 0..=u16::MAX {
         let [hi, lo] = n.to_be_bytes();
         let candidate = [tag, hi, lo];

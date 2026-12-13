@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 use super::*;
 
+mod adversarial;
 mod concurrency;
 mod sharding;
 
@@ -36,6 +37,9 @@ async fn check_usage(store: &Store, entries: usize, bytes: usize) {
     for (i, guard) in guards[..store.shards.len()].iter().enumerate() {
         for (key, entry) in &guard.as_ref().unwrap().entries {
             assert_eq!(store.shard_index(key), i);
+            // Check the placement rule independently of the routing helper.
+            let hash = store.routing.hash_one(key.as_ref());
+            assert_eq!(hash % store.shards.len() as u64, i as u64);
             actual_entries += 1;
             actual_bytes += key.len() + entry.value.len();
         }

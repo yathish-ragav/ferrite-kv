@@ -2,11 +2,14 @@ mod checker;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
+use super::sharding::key_on;
 use super::{check_usage, within};
 use crate::storage::{ShardCount, StorageError, StorageLimits, Store};
 use checker::{Entries, MAX_OPS, Op, Op::*, Record, Reply};
@@ -39,19 +42,18 @@ async fn observe(db: &Store, clock: &AtomicUsize, op: Op) -> Record {
 async fn run(limits: StorageLimits, initial: Entries, clients: impl Fn() -> Vec<Vec<Op>>) {
     for count in [1, 16, 64] {
         let shards = ShardCount::new(count).unwrap();
-        run_once(limits, initial.clone(), clients(), shards).await;
+        let db = Store::with_shard_count(limits, shards).unwrap();
+        run_once(limits, initial.clone(), clients(), db).await;
     }
 }
 
-async fn run_once(
-    limits: StorageLimits,
-    initial: Entries,
-    clients: Vec<Vec<Op>>,
-    shards: ShardCount,
-) {
+// Accept the actual store so a history can select keys using its routing seed.
+async fn run_once(limits: StorageLimits, initial: Entries, clients: Vec<Vec<Op>>, db: Store) {
     let count: usize = clients.iter().map(Vec::len).sum();
     assert!((1..=MAX_OPS).contains(&count) && clients.iter().all(|ops| !ops.is_empty()));
-    let db = Arc::new(Store::with_shard_count(limits, shards).unwrap());
+    assert_eq!(db.limits, limits);
+    let shards = db.shards.len();
+    let db = Arc::new(db);
     for (key, value) in &initial {
         db.set(key, value).await.unwrap();
     }
@@ -76,8 +78,18 @@ async fn run_once(
         });
     }
     let mut history = Vec::with_capacity(count);
-    while let Some(result) = tasks.join_next().await {
-        history.extend(result.expect("history client failed"));
+    let collected = timeout(Duration::from_secs(3), async {
+        while let Some(result) = tasks.join_next().await {
+            history.extend(result?);
+        }
+        Ok::<_, tokio::task::JoinError>(())
+    })
+    .await;
+    if !matches!(collected, Ok(Ok(()))) {
+        timeout(Duration::from_secs(1), tasks.shutdown())
+            .await
+            .expect("history cleanup timed out");
+        panic!("history clients failed or timed out: {collected:?}");
     }
     assert_eq!(history.len(), count);
     history.sort_by_key(|record| record.start);
@@ -105,6 +117,39 @@ fn limits(max_entries: usize, max_payload_bytes: usize) -> StorageLimits {
     StorageLimits {
         max_entries,
         max_payload_bytes,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_intersections_with_collocated_keys_and_competing_set() {
+    let limits = limits(4, 16);
+    for count in [3, 16, 64] {
+        let db = Store::with_shard_count(limits, ShardCount::new(count).unwrap()).unwrap();
+        let hot = b"\0\xff";
+        let home = db.shard_index(hot);
+        let shared = Bytes::from_static(hot);
+        let neighbor = key_on(&db, home, 1);
+        let left = key_on(&db, (home + 1) % count, 2);
+        let right = key_on(&db, (home + 2) % count, 3);
+        let initial = Entries::from([
+            (shared.clone(), "s".into()),
+            (neighbor.clone(), "n".into()),
+            (left.clone(), "l".into()),
+            (right.clone(), "r".into()),
+        ]);
+        // Multiplicities 1, 2, 4, 8 distinguish every possible subset.
+        let mut snapshot = vec![shared.clone()];
+        snapshot.extend(std::iter::repeat_n(neighbor.clone(), 2));
+        snapshot.extend(std::iter::repeat_n(left.clone(), 4));
+        snapshot.extend(std::iter::repeat_n(right.clone(), 8));
+        let reverse = snapshot.iter().rev().cloned().collect();
+        let clients = vec![
+            vec![Del(vec![left, neighbor, shared.clone(), shared.clone()])],
+            vec![Del(vec![shared, right.clone(), right])],
+            vec![Set(hot, b"\xff\0"), Get(hot)],
+            vec![Exists(snapshot), DbSize, Exists(reverse)],
+        ];
+        within(run_once(limits, initial, clients, db)).await;
     }
 }
 

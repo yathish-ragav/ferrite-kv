@@ -219,8 +219,59 @@ The [sharding tests](../src/storage/tests/sharding.rs) discover equal-length
 keys for selected indexes using the actual store. They hold a shard while
 observing unrelated progress, check duplicate acquisition, and exercise
 cross-shard admission and batch visibility. Timeouts bound waits.
-Partial-acquisition cancellation and controlled contention between the
-two SET checks remain follow-up verification work.
+This checkpoint left partial acquisition and contention between SET
+checks for Task #015.
+
+### Task #015 adversarial verification
+
+The [private tests](../src/storage/tests/adversarial.rs) control the real
+futures without hooks in storage. They disable cooperative budget yields
+for individual manual polls. No other task polls the operation. A held
+guard, shard inspection and Tokio's FIFO mutex handoffs distinguish a
+lock wait from an unrelated pending poll. Each cancellation runs both
+with the blocker held and with the permit granted before the next poll.
+In the latter case an immediate failed `try_lock` after release checks
+that a waiter really queued. Test drivers never await a shard while
+holding accounting.
+
+- Reversed, repeated arguments drive DEL and EXISTS through shard 0 to
+  a blocked shard 63. After cancellation GET can read shard 0 even while
+  shard 63 remains blocked. Another DEL holds all three target shards
+  before waiting for accounting. Retrying removes each key once.
+- For SET, a probe queues behind the first accounting request. It stays
+  blocked after the initial guard drops, then acquires accounting when
+  the writer runs again. The writer retains its shard and queues behind
+  the probe. This second request follows successful initial admission
+  and the synchronous call to `prepare_set`. Only the final wait leaves
+  spare buckets on an initially empty shard in these tests. The overwrite
+  buffer itself is private to the future. The tests observe the handoffs
+  and logical state, without inspecting temporary bytes or forcing a
+  reservation failure.
+- With two writers the initial queue is B, A, probe. Both writers requeue
+  behind the probe, which still sees the original totals. B then commits
+  before A resumes. A must reject a lost entry or byte budget, prefer the
+  entry error when both limits fail and preserve a rejected overwrite.
+  A shrinking B or a duplicate DEL between checks instead releases space.
+  The tests spend the released capacity after checking A's actual charge.
+- A controlled queue on shards 0, 1 and 63 orders overlapping deletions,
+  duplicate EXISTS snapshots and reinsertion. A separate two-worker
+  [history](../src/storage/tests/concurrency.rs) races four clients on
+  3, 16 and 64 shards. Four keys occupy three shards. EXISTS weights of
+  1, 2, 4 and 8 identify each visible subset. The unchanged checker must
+  find one legal order for all seven replies and the final state. The
+  starting barrier guarantees neither overlap nor any particular order.
+
+The [loopback cases](../src/storage/tests/adversarial/tcp.rs) run the
+listener and manually poll its real connection handler. A pipeline first
+commits SET, then blocks on a partial DEL, DEL accounting or either SET
+accounting request. Shutdown must finish the handler, leave exactly the
+first reply followed by EOF and skip the trailing SET on a separate shard.
+The listener must drain, and the shared store must remain usable. These
+cases control the watch signal at poll boundaries. A signal arriving
+inside synchronous application can still race completion.
+
+See the [verification record](BENCHMARKS.md#task-015-adversarial-checks)
+for the accounting workload, repetitions and limitations.
 
 ## Persistence
 
