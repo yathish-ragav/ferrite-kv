@@ -29,6 +29,7 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 /// This ensures that the number of admitted connection tasks never
 /// exceeds the configured connection limit.
 ///
+/// Accepted streams are configured with TCP_NODELAY before handler dispatch.
 /// Each connection handler owns its TCP stream and its semaphore permit.
 /// On shutdown, the listening socket closes before active handlers drain.
 /// After the grace period, Tokio aborts remaining handlers when they yield.
@@ -117,6 +118,10 @@ where
 
         match accepted {
             Ok((stream, peer_addr)) => {
+                if let Err(error) = stream.set_nodelay(true) {
+                    warn!(%peer_addr, %error, "failed to enable TCP_NODELAY; closing connection");
+                    continue;
+                }
                 debug!(%peer_addr, "accepted TCP connection");
 
                 let handler = Arc::clone(&handler);
@@ -212,6 +217,36 @@ mod tests {
 
         assert!(address.ip().is_loopback());
         assert_ne!(address.port(), 0);
+    }
+
+    #[tokio::test]
+    async fn enables_tcp_nodelay_before_handing_socket_to_handler() {
+        let config = test_config();
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (nodelay_tx, mut nodelay_rx) = mpsc::channel(1);
+
+        let server = run(listener, config, shutdown_rx, move |stream, _peer| {
+            let nodelay_tx = nodelay_tx.clone();
+            async move {
+                nodelay_tx.send(stream.nodelay()).await.unwrap();
+            }
+        });
+        let client = async {
+            let _client = TcpStream::connect(address).await.unwrap();
+            let nodelay = nodelay_rx.recv().await.unwrap().unwrap();
+            shutdown_tx.send(true).unwrap();
+            nodelay
+        };
+
+        let (result, nodelay) = timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("listener did not report TCP_NODELAY and shut down");
+        result.unwrap();
+        assert!(nodelay, "TCP_NODELAY was disabled on the accepted socket");
     }
 
     #[tokio::test]

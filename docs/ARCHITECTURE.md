@@ -57,6 +57,13 @@ to send signals to the child process.
 
 ### RESP2 connections
 
+The listener enables `TCP_NODELAY` on each accepted stream before handing
+it to the connection handler. This disables Nagle's algorithm so it
+cannot hold a small pipelined reply while earlier data awaits a TCP
+acknowledgement. A socket configuration failure closes that connection,
+releases its admission permit and logs a warning while the listener
+continues accepting connections.
+
 The TCP connection handler owns the stream, decoder, encoder and buffers.
 The temporary command set consists of `PING` (optionally with one bulk
 argument) and `ECHO` (with one bulk argument). Bulk arguments and replies
