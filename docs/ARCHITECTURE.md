@@ -80,12 +80,23 @@ bytes keep that deadline even while an earlier response is being written.
 Complete buffered frames can still be handled in order. Each complete
 response write has its own deadline, including any waits for socket capacity.
 
+## Command parsing
+
+The library parses all seven M2 commands. TCP dispatch still handles only
+`PING` and `ECHO`. See [ADR-001](adr/001-command-boundaries.md) for the
+execution boundary and [ADR-002](adr/002-binary-ownership.md) for the
+ownership contract between the decoder and future storage.
+
 ## Storage
 
-Storage is planned and will use sharded HashMaps.
+M2 will establish a bounded single-lock baseline, then partition the
+store into a fixed number of hash maps configured at startup. The server
+will not rebalance shards dynamically. See [ADR-003](adr/003-shared-storage.md)
+and [ADR-005](adr/005-storage-admission.md) for synchronization and capacity.
 
-Sharding is configured at startup and is not dynamically rebalanced.
-Cross-shard operations are not transactional in v1.
+Each individual command must be atomic, including commands spanning
+multiple shards. Multi-command transactions remain outside v1 scope.
+[ADR-004](adr/004-command-atomicity.md) defines lock ordering and cancellation.
 
 The planned expiration design uses lazy expiration and periodic sampled
 cleanup. The planned eviction design uses approximate memory accounting
