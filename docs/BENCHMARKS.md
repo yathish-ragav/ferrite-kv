@@ -11,11 +11,54 @@ under documented, comparable workloads.
   preserves the historical raw measurements, tested revisions, summary
   statistics, and reproduction script for the loopback `PING` workload.
 
+## Concurrent correctness baseline
+
+Task #013 adds correctness checks against the accepted Task #012 single-lock
+server (`98bead6`). Run `cargo test --locked` for the full suite. The filter
+`cargo test --locked concurrency::` selects the checker unit tests, controlled
+storage histories and concurrent loopback integration tests. Ten repetitions
+provide a bounded reliability check. These runs collect no performance data.
+
+The [checker](../src/storage/tests/concurrency/checker.rs) takes an initial
+database, both limits, completed storage calls and the quiescent database.
+A sequentially consistent atomic counter assigns unique invocation and
+completion events immediately around each call. Invocation identifies the
+operation. The interval bounds the possible linearization point without
+revealing it. If A finishes before B starts, A must precede B. This includes
+client program order. Overlapping calls can be placed in either order.
+
+Depth-first search tries each remaining operation with no unplaced
+predecessor. An independent ordered byte map models the five operations.
+It checks the entire proposed database against the entry and logical byte
+limits before accepting a write. Rejection leaves the previous map intact.
+Deletion filters the map and counts the change in size. Existence counts
+matching arguments, including repeats. A branch survives only if every
+reply and the final contents match. The search stops at the first witness
+or after all legal candidates fail. Seven calls allow at most 5,040 complete
+orders and 13,700 nodes including the root. Oversized inputs, malformed
+events, task failures, missing results, timeouts and unexpected reservation
+failures fail the test. There is no partial-search success path.
+
+The six hand-written storage histories vary binary value lengths, retain
+snapshots across replacement and deletion, race intersecting deletes,
+and mix size reads, insertions, overwrites and capacity release. One
+`EXISTS` uses key multiplicities 2, 1 and 4 to distinguish all subsets of
+three keys. Separate histories isolate each admission ceiling. Synthetic
+unit cases exercise both acceptance and rejection, including reads that
+are individually plausible but incompatible in one execution.
+
+See [the architecture guide](ARCHITECTURE.md#task-013-concurrency-verification)
+for TCP and cancellation coverage. Only completed storage calls enter
+the search. Finite observations give bounded linearizability evidence.
+Schedules are not exhaustively explored. Passing tests provide no formal
+proof of linearizability, starvation freedom or deadlock freedom.
+The tests do not inject allocator failures.
+
 ## Planned EXP-002 — Storage synchronization
 
 The accepted Task #010 commit `ee85e02` is the historical single-map
 library storage reference. Task #011 (`14d315a`) added typed command
-execution. Task #012 establishes the first integrated M2 TCP execution
+execution. Task #012 established the first integrated M2 TCP execution
 path. Future comparisons should use one and multiple shards in the same
 revision to separate routing and coordination costs from revision changes.
 

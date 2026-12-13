@@ -156,6 +156,42 @@ The planned expiration design uses lazy expiration and periodic sampled
 cleanup. The planned eviction design uses approximate memory accounting
 and sampled LRU.
 
+### Task #013 concurrency verification
+
+The accepted single-lock TCP server at `98bead6` is the reference checkpoint.
+Each completed command must have one effect or observation between its
+invocation and return. Separate commands, including adjacent requests in
+a pipeline, can observe different states. A client can rely on its own
+pipeline order. Socket write completion establishes no order across clients.
+
+The [storage histories](../src/storage/tests/concurrency.rs) exercise the
+public API with two to four Tokio clients. A barrier coordinates their
+start without guaranteeing overlap or a particular lock order. Each client
+awaits its previous call before invoking the next. The tests retain actual
+`GET` handles through subsequent mutations. They check binary equality,
+empty and missing values, conflicting writes, duplicate arguments, exact
+size and admission against [one sequential history](BENCHMARKS.md#concurrent-correctness-baseline).
+After all clients finish, public reads cover every possible live key.
+The existing `check_usage` helper checks exact size and independently sums
+live key and value lengths against the charged counter and both ceilings.
+This measures logical payload only.
+
+The [TCP integration tests](../tests/tcp_connection.rs) use three clients
+on one ephemeral loopback listener. They compare complete RESP2 replies
+for competing pipelines, atomic batch removal and visibility, and races
+for the last entry or payload capacity. They check the shared state after
+receiving replies and retry on the rejected connection after freeing space.
+Pipelined commands have no individually inferred history intervals.
+
+Cancellation stays separate from completed histories. Existing tests in
+[`src/storage/tests.rs`](../src/storage/tests.rs) drop queued mutations,
+check accounting and subsequent progress, and poll an actual TCP handler
+with shutdown pending while locked, at release, and after application.
+After sharding, rerun the workloads, model, command tests and TCP cases
+unchanged. Adapt private accounting, ownership inspection and deterministic
+lock control to the new representation, including cancellation during
+partial lock acquisition as described in [ADR-004](adr/004-command-atomicity.md).
+
 ## Persistence
 
 Mutations will be persisted through an append-only persistence

@@ -7,6 +7,8 @@ use tokio::time::timeout;
 
 use super::*;
 
+mod concurrency;
+
 fn store(max_entries: usize, max_payload_bytes: usize) -> Store {
     Store::new(StorageLimits {
         max_entries,
