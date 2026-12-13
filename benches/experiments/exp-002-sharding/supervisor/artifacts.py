@@ -15,6 +15,7 @@ from . import DRIVER_SCHEMA, RESULTS_SCHEMA
 from .configuration import canonical, exact, fields, identity, integer, require, strict_json, validate
 from .lifecycle import STREAMS, readiness
 from .provenance import runtime_settings, sha256
+from .qualification import validate_binding
 from .schedule import generate, verify
 from .storage import (EVENT_LIMIT as MAX_EVENTS, LINE_LIMIT as MAX_LINE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
                       SESSION_OPEN_RESERVE, TERMINAL_RESERVE,
@@ -192,10 +193,14 @@ class Campaign:
         self.run_hash = ZERO_HASH
         self.run_count = 0
         self.storage_policy = None
+        self.qualification = None
 
     @classmethod
-    def initialize(cls, parent, config, schedule, provenance, host, storage_policy=None, available=None):
+    def initialize(cls, parent, config, schedule, provenance, host, storage_policy=None, available=None,
+                   qualification=None):
         campaign_id = f"{schedule['plan_id']}-{uuid4().hex}"
+        if qualification is not None:
+            campaign_id = qualification["approval"]["campaign_id"]
         path = parent / campaign_id
         if storage_policy is None:
             storage_policy = policy(config["resources"]["planning_evidence_bytes"])
@@ -205,6 +210,10 @@ class Campaign:
             "campaign_mode": config["campaign_mode"], "provenance": provenance, "host": host,
             "storage_policy": validate_policy(storage_policy),
         }
+        if qualification is not None:
+            manifest["qualification"] = qualification
+            validate_binding(manifest, config, schedule)
+            exact(str(path), qualification["approval"]["destination"], "approved destination")
         frozen = {name: canonical(value) for name, value in
                   (("manifest.json", manifest), ("configuration.json", config), ("schedule.json", schedule))}
         require(len(frozen["manifest.json"]) <= MAX_FROZEN and
@@ -217,6 +226,7 @@ class Campaign:
         mkdir(path)
         campaign = cls(path)
         campaign.storage_policy = storage_policy
+        campaign.qualification = qualification
         for child in (campaign.attempts, campaign.seals):
             mkdir(child)
         for child in (path / ".lock", campaign.events, campaign.runs):
@@ -247,6 +257,8 @@ class Campaign:
         self.event_hash = identity(record)
 
     def storage_boundary(self, boundary):
+        if self.qualification is not None:
+            boundary = boundary | {"qualification_sha256": identity(self.qualification)}
         if self.storage_policy is None:
             return boundary
         return boundary | {"storage_policy_sha256": identity(self.storage_policy)}
@@ -317,6 +329,8 @@ class Campaign:
             extension = " storage_policy"
         else:
             extension = ""
+        if type(manifest) is dict and "qualification" in manifest:
+            extension += " qualification"
         fields(manifest, "schema driver_schema campaign_id performance_eligible campaign_mode "
                "provenance host" + extension, "manifest")
         exact(manifest["schema"], RESULTS_SCHEMA, "results schema")
@@ -344,6 +358,7 @@ class Campaign:
         exact(prov["schedule_sha256"], identity(schedule), "schedule SHA-256")
         exact(prov["supervisor_schema"], RESULTS_SCHEMA, "provenance results schema")
         exact(prov["driver_schema"], DRIVER_SCHEMA, "provenance driver schema")
+        self.qualification = validate_binding(manifest, config, schedule) if "qualification" in manifest else None
         self.storage_policy = manifest.get("storage_policy")
         return config, schedule, manifest
 
@@ -352,7 +367,9 @@ class Campaign:
         require(set(item.name for item in self.path.iterdir()) <=
                 ({".lock", "SHA256SUMS", "attempts", "seals", "events.jsonl", "runs.jsonl", "SUSPEND"}
                  | set(FROZEN)), "unknown or incomplete campaign artifact")
-        self.storage_policy = document(self.path / "manifest.json", MAX_FROZEN).get("storage_policy")
+        manifest = document(self.path / "manifest.json", MAX_FROZEN)
+        self.qualification = validate_binding(manifest, config, schedule) if "qualification" in manifest else None
+        self.storage_policy = manifest.get("storage_policy")
         if self.storage_policy is not None:
             validate_policy(self.storage_policy)
 
@@ -363,6 +380,10 @@ class Campaign:
                       "session storage policy identity")
             else:
                 require("storage_policy_sha256" not in boundary, "missing frozen storage policy")
+            if self.qualification is not None:
+                exact(boundary.get("qualification_sha256"), identity(self.qualification), "sealed authorization")
+            else:
+                require("qualification_sha256" not in boundary, "missing qualification binding")
             if observe_boundary is not None:
                 observe_boundary(boundary)
 

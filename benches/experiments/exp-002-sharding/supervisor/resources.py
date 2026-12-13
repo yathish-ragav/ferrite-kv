@@ -8,6 +8,8 @@ import resource
 import shutil
 import sys
 
+from .configuration import identity
+
 UNAVAILABLE = "unavailable"
 PROC = Path("/proc")
 SYS = Path("/sys")
@@ -155,6 +157,41 @@ def load():
         return UNAVAILABLE
 
 
+def frequency_policy():
+    return {
+        "governor": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_governor"),
+        "driver": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_driver"),
+        "minimum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_min_freq"),
+        "maximum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_max_freq"),
+    }
+
+
+def controls(frequency, supply, profile):
+    """Bound repeated observations by hashing readable policy settings."""
+    complete = all(type(values) is dict and values and
+                   all(type(v) is str and v not in ("", UNAVAILABLE) for v in values.values())
+                   for values in frequency.values())
+    if complete:
+        # Every policy must supply all four attributes, including numeric limits.
+        groups = [{Path(path).parent for path in values} for values in frequency.values()]
+        complete = all(group == groups[0] for group in groups) and all(
+            v.isascii() and v.isdecimal() and len(v) <= 12
+            for key in ("minimum_khz", "maximum_khz") for v in frequency[key].values())
+    types, online = supply["type"], supply["online"]
+    mains = UNAVAILABLE
+    if type(types) is dict and type(online) is dict:
+        states = [online.get(str(Path(path).with_name("online"))) for path, kind in types.items()
+                  if kind == "Mains" and Path(path).name]
+        if states and all(state in ("0", "1") for state in states):
+            mains = "online" if "1" in states else "offline"
+    return {"frequency_sha256": identity(frequency) if complete else UNAVAILABLE,
+            "mains": mains, "platform_profile": profile}
+
+
+def platform_profile():
+    return text(SYS / "firmware/acpi/platform_profile")
+
+
 def host(paths, server_workers, driver_workers):
     model = UNAVAILABLE
     for line in text(PROC / "cpuinfo", 1024 * 1024).splitlines():
@@ -171,12 +208,7 @@ def host(paths, server_workers, driver_workers):
         "os_release": text(Path("/etc/os-release"), 4096), "cpu_model": model,
         "logical_cpus": os.cpu_count() or UNAVAILABLE, "physical_topology": topology(),
         "affinity_cpu_ids": affinity, "byte_order": sys.byteorder,
-        "frequency_policy": {
-            "governor": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_governor"),
-            "driver": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_driver"),
-            "minimum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_min_freq"),
-            "maximum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_max_freq"),
-        },
+        "frequency_policy": frequency_policy(),
         "disks": disks(paths), "memory": memory(), "power_supply": power(),
         "thermal": thermal(), "load_1_5_15_minutes": load(), "limits": process_limits(),
         "cgroups": cgroups(), "server_workers_requested": server_workers,

@@ -63,10 +63,10 @@ run. Performance does not affect inclusion.
 
 Smoke, pilot, synthetic tests, incomplete primary campaigns and qualified
 primary campaigns are distinct evidence classes. Smoke has a null
-measurement. Pilot diagnostics use only the pilot plan. The results-v1
-timed gate has placeholders for external build and pilot decisions but
-no admitted timed writer or persisted qualified-primary binding. The
-public primary command fails closed. A complete marked synthetic primary
+measurement. Pilot diagnostics use only the pilot plan. New pilots bind the
+[qualification records](schema/qualification-v1.md) at creation. Primary
+authorization validation requires an independently recomputed real PASS.
+Public primary reporting and execution remain disabled. A complete marked synthetic primary
 fixture exercises all analysis stages through test code. Its build
 evidence kind and output labels explicitly identify fabricated test data.
 Synthetic fixture fingerprints are checked against the accepted Rust
@@ -196,27 +196,18 @@ worker comparisons report eight-minus-four throughput and latency.
 Raw report and telemetry sizes, sampled RSS, available memory and output
 disk extrema, warm-up counts, and observed thermal and throttle extrema
 remain traceable to the raw artifacts. System sampling can miss peaks.
-Cooldown resource checks in the accepted supervisor do not persist a
-separate cooldown time series. Unavailable data remain unavailable.
+Only newly bound pilots record controls during execution and the
+post-cleanup cooldown endpoint. The driver exposes warm-up totals and
+complete measurement bins but no warm-up time series. Unavailable
+observations stay explicit.
 
-Before observing the relevant pilot results, #017C1 must freeze a review
-authority and acceptance procedure, minimum free disk and available
-memory margins, acceptable thermal/throttle and inter-run recovery
-conditions, worker-capacity contrast interpretation, warm-up and
-steady-window criteria, late completion interpretation, safe projected
-raw evidence and recovery headroom, and the pilot host and checking
-procedure. Evaluate the recorded sizes and sample cadence against the
-retained-evidence envelope and account for a replacement group. The
-preferred 10 GiB starting margin and 250 MiB budget are provisional.
-Qualification must bind the executable identities, clean source
-revision, lockfile, reviewed build recipe and environment, admitted
-pilot evidence, and unchanged primary configuration and schedule.
-
-Timed execution and the qualified evidence binding require a reviewed
-increment and explicit authorization. The current CLI cannot launch a
-pilot or primary campaign, and resume cannot change that. This task
-records no host qualification, worker choice, timed pilot or primary
-measurements.
+The [frozen pilot policy](schema/qualification-v1.md#decision-rules)
+specifies the decision rules and their limits before any measurements.
+These operational checks screen the feasibility of the proposed primary
+plan. They do not evaluate the five research hypotheses. A pilot decision
+can support a separate approval request. It cannot select workers,
+revise durations, expand a budget or grant permission. No real pilot
+outcome or qualification is recorded here.
 
 ## Threats to validity
 

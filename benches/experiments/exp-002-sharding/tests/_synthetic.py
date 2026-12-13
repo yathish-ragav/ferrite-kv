@@ -94,7 +94,7 @@ def measurement_report(row, config, counts=None):
                                            "get": histogram(count_get), "set": histogram(count_set)}}}
 
 
-def setup(parent, mode="primary"):
+def inputs(mode):
     config = default_config(mode)
     schedule = generate(config)
     source = {"root": "/synthetic/source", "revision": "a" * 40, "branch": "synthetic-test",
@@ -110,13 +110,19 @@ def setup(parent, mode="primary"):
                   "python": "synthetic-test", "runtime_environment_sha256": dict.fromkeys(INHERITED_RUNTIME),
                   "configuration_sha256": identity(config), "schedule_sha256": identity(schedule),
                   "supervisor_schema": RESULTS_SCHEMA, "driver_schema": DRIVER_SCHEMA}
-    campaign = Campaign.initialize(parent, config, schedule, provenance, {"label": "synthetic-test"})
     boundary = {"utc": STAMP, "disks": DISKS, "memory": MEMORY,
                 "source_sha256": identity(source), "executables_sha256": identity(executables)}
+    return config, schedule, provenance, boundary
+
+
+def setup(parent, mode="primary"):
+    config, schedule, provenance, boundary = inputs(mode)
+    campaign = Campaign.initialize(parent, config, schedule, provenance, {"label": "synthetic-test"})
     return campaign, config, schedule, boundary
 
 
-def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", change_report=None, counts=None):
+def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", change_report=None, counts=None,
+            samples=SAMPLES, elapsed_ms=2):
     key = {"logical_run_id": row["logical_run_id"], "group_id": row["group_id"],
            "attempt_id": f"a{ordinal:04d}", "generation": generation}
     location = campaign.start(key, row, STAMP)
@@ -126,14 +132,14 @@ def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", chan
     for filename, content in {
         "driver.stdout": canonical(report), "driver.stderr": b"", "server.stderr": b"",
         "server.stdout": startup_log(41253, row["shards"]) + b"FerriteKV shutdown complete\n",
-        "resources.jsonl": b"".join(map(canonical, SAMPLES)),
+        "resources.jsonl": b"".join(map(canonical, samples)),
     }.items():
         publish(location / filename, content)
     summary = {field: report[field] for field in ("correctness", "warmup", "cohort")} | {
         "measurement_present": True, "workload_fingerprint": report["workload"]["fingerprint"]}
     outcome = {"schema": RESULTS_SCHEMA, "attempt": key, "status": status,
                "reason": None if status == "valid" else "synthetic resource failure", "prior_result": None,
-               "elapsed_ms": 2, "server_runtime_environment": runtime_settings(row["shards"], 16),
+               "elapsed_ms": elapsed_ms, "server_runtime_environment": runtime_settings(row["shards"], 16),
                "endpoint": ENDPOINT, "effective_shards": row["shards"], "observed_server_tokio_workers": 16,
                "driver_configuration": invocation(row, config, ENDPOINT),
                "processes": {role: {"pid": pid, "terminated": role == "server", "forced": False,
@@ -141,7 +147,7 @@ def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", chan
                              for pid, role in enumerate(("server", "driver"), 100)},
                "output_truncated": dict.fromkeys(("server.stdout", "server.stderr", "driver.stdout",
                                                   "driver.stderr"), False),
-               "resource_samples": 2, "report_summary": summary if status == "valid" else None,
+               "resource_samples": len(samples), "report_summary": summary if status == "valid" else None,
                "executable_identity_rechecked": True, "ended_utc": STAMP, "performance_eligible": False}
     campaign.finish(key, outcome)
     return location

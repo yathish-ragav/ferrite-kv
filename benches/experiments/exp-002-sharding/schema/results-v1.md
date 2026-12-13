@@ -2,8 +2,8 @@
 
 `exp002-results-v1` binds supervisor artifacts to a frozen
 `exp002-config-v1` configuration, an `exp002-schedule-v1` schedule and
-the accepted [exp002-driver-v1](driver-v1.md) output. Its executable mode
-is correctness smoke. Python 3.10+ is required. Execution and resume use
+the accepted [exp002-driver-v1](driver-v1.md) output. Executable modes are
+correctness smoke and the [authorized pilot](qualification-v1.md). Python 3.10+ is required. Execution and resume use
 Linux procfs for socket ownership, running image identity and worker
 observations, and POSIX advisory locks on a local filesystem that supports
 file and directory synchronization.
@@ -217,8 +217,9 @@ and available CPU throttling event counters. Load is the 1/5/15-minute
 `getloadavg` result in decimal strings. Missing or unsupported
 observations use `"unavailable"`. This is distinct from a measured zero.
 
-The hard free-disk floor is at least 3 GiB. An optional available-memory
-floor is applied only when explicitly configured. There are no automatic
+The hard free-disk floor is at least 3 GiB. Bound pilots add the
+qualification policy's memory floor. Otherwise the optional memory floor
+applies only when configured. There are no automatic
 thermal or performance cutoffs. The `SUSPEND` marker requests
 suspension without assigning a thermal threshold. The preferred primary free-space margin (10 GiB) remains provisional.
 The pilot must establish realistic retention and resource margins before
@@ -298,16 +299,14 @@ would use about 58.3 MiB over 300 attempts. This is a planning estimate.
 Actual retained sizes, replacement headroom and physical margins need
 pilot observations before authorizing the primary.
 
-## Future timed authorization interface
+## Qualification extension
 
-A timed mode requires explicit matching authorization and a clean source
-baseline. `exp002-build-evidence-v1` is an external reviewed record
-with `schema`, `decision: "qualified"`, `source_revision`,
-`lockfile_sha256`, `executables`, `procedure`,
-`build_environment_sha256`, `rustc` and `cargo`. A primary request
-also needs `exp002-pilot-qualification-v1` with `schema`,
-`decision: "approved"`, `primary_configuration_sha256`,
-`primary_schedule_sha256`, `build_evidence_sha256` (canonical record)
-and `pilot_evidence_sha256`. Both modes still fail closed after identity
-checks. Review and verification of the pilot evidence, approval
-authority, and enabling timed execution remain pending.
+[ENG-014](qualification-v1.md) replaces the proposed build-v1 and pilot
+qualification placeholders. Those proposals cannot authorize execution.
+Only bound pilots add the exact `qualification` object to the manifest,
+`platform_profile` to host observations, `qualification_sha256` to both
+session boundaries and `controls` and `cooldown_ms` to every resource
+sample. After successful child cleanup, sampling continues through the
+five-second cooldown within the same limits and attempt checksum.
+The post-cleanup interval is outside the process deadline. Legacy
+artifacts retain their prior grammar and cannot be promoted.

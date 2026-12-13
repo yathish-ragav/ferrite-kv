@@ -7,11 +7,15 @@ import platform
 import subprocess
 import time
 
-from .artifacts import MAX_EVENTS, Campaign
+from .artifacts import MAX_EVENTS, Campaign, document, mkdir
 from .configuration import Invalid, exact, fields, identity, read_json, require
 from .lifecycle import AttemptError, Stop, execute
-from .provenance import capture, source, verify_executables
-from .resources import ResourceInvalid, disks, host, memory, require_resources
+from .provenance import BUILD_COMMANDS, capture, source, verify_executables
+from .qualification import (PILOT, POLICY, STORAGE, binding, build_record, experiment_digest,
+                            timestamp, validate_build)
+from .schedule import generate
+from .validation import workload_fingerprints
+from .resources import ResourceInvalid, disks, host, memory, platform_profile, require_resources
 
 from .storage import (ATTEMPT_RESERVE, REPLACEMENT_RESERVE, SESSION_OPEN_RESERVE,
                       TERMINAL_RESERVE, StorageSuspended, admit, check_free, inventory,
@@ -89,8 +93,19 @@ def storage_admission(campaign, config, manifest, paths, reserve, event_slots):
     admit(campaign.path, storage, used, available, config["resources"]["disk_floor_bytes"], reserve)
 
 
-def execute_smoke(campaign, config, schedule, manifest, history, replace_group=None, reason=None):
-    require(config["campaign_mode"] == "smoke", "timed execution is gated pending qualification")
+def execute_session(campaign, config, schedule, manifest, history, replace_group=None, reason=None,
+                    approved=None):
+    pilot = config["campaign_mode"] == "pilot"
+    if pilot:
+        require(approved is not None and approved["build"]["kind"] == "release",
+                "timed execution is gated pending qualification")
+        exact(manifest.get("qualification"), approved, "original pilot approval")
+        exact(str(campaign.path), approved["approval"]["destination"], "approved destination")
+        exact(config, PILOT, "approved pilot")
+        require(timestamp(approved["approval"]["approved_utc"]) <= timestamp(utc()),
+                "pilot approval is in the future")
+    else:
+        exact(config["campaign_mode"], "smoke", "primary execution disabled")
     history.resumable()
     provenance = manifest["provenance"]
     paths = disk_paths(campaign.path)
@@ -108,6 +123,8 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
                 "resource invalidation requires explicit replacement of the entire matched group")
     if not replacement and not any(history.remaining()):
         return "valid"
+    if pilot:
+        pilot_start(paths, config, campaign.suspend)
     preflight(paths, config, campaign.suspend)
     storage_admission(campaign, config, manifest, paths, SESSION_OPEN_RESERVE + TERMINAL_RESERVE +
                       ATTEMPT_RESERVE + (REPLACEMENT_RESERVE if replacement else 0),
@@ -125,6 +142,8 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
             for run in list(history.remaining()):
                 stop.check()
                 verify_attempt_identity(campaign, config, schedule, manifest)
+                if pilot:
+                    recheck(provenance, config, schedule)
                 preflight(paths, config, campaign.suspend)
                 storage_admission(campaign, config, manifest, paths, ATTEMPT_RESERVE + TERMINAL_RESERVE, 3)
                 started = time.monotonic()
@@ -151,7 +170,8 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
                     stop.check()
                     preflight(paths, config, campaign.suspend)
 
-                cooldown(config["cooldown_seconds"], monitor)
+                if not pilot:
+                    cooldown(config["cooldown_seconds"], monitor)
         except AttemptError as error:
             status, detail = error.category, str(error)
         except StorageSuspended as error:
@@ -184,10 +204,11 @@ def new_smoke(parent, server, driver, config, schedule, on_created, budget=None)
     on_created(campaign.path)
     with campaign.lock():
         config, schedule, manifest = campaign.read_frozen()
-        return execute_smoke(campaign, config, schedule, manifest, campaign.replay(schedule, config))
+        return execute_session(campaign, config, schedule, manifest, campaign.replay(schedule, config))
 
 
-def resume(path, expected_config=None, replace_group=None, reason=None, expected_budget=None):
+def resume(path, expected_config=None, replace_group=None, reason=None, expected_budget=None,
+           timed_mode=None, approval_path=None):
     campaign = Campaign(external(path))
     with campaign.lock():
         config, schedule, manifest = campaign.read_frozen()
@@ -199,19 +220,31 @@ def resume(path, expected_config=None, replace_group=None, reason=None, expected
         used = retained(inventory(campaign.path))
         if storage is not None and used.logical_bytes > storage["budget_bytes"]:
             raise StorageSuspended("existing retained evidence exceeds the frozen campaign budget")
+        approved = None
+        if config["campaign_mode"] != "smoke":
+            require(config["campaign_mode"] == timed_mode == "pilot" and approval_path is not None and
+                    "qualification" in manifest, "timed execution is gated pending qualification")
+            approved = manifest["qualification"]
+            exact(document(approval_path), approved["approval"], "original pilot authorization")
+            exact(str(campaign.path), approved["approval"]["destination"], "resume destination")
+            require(approved["build"]["kind"] == "release", "synthetic authorization rejected")
+            verify_current(approved["build"])
+        else:
+            require(timed_mode is None and approval_path is None, "unexpected timed smoke authorization")
         history = campaign.replay(schedule, config)
         history.resumable()
-        require(config["campaign_mode"] == "smoke", "timed execution is gated pending qualification")
         provenance = manifest["provenance"]
         recheck(provenance, config, schedule)
         images = provenance["executables"]
         current = capture(REPO, images["server"]["path"], images["driver"]["path"], config, schedule)
         exact(current, provenance, "resume provenance")
-        return execute_smoke(campaign, config, schedule, manifest, history, replace_group, reason)
+        if approved is not None and any(history.remaining()):
+            prepare_streams(schedule)
+        return execute_session(campaign, config, schedule, manifest, history, replace_group, reason, approved)
 
 
 def timed_gate(mode, authorization, config, schedule, server, driver, build_path, qualification):
-    """Validate the future evidence bindings while withholding execution in this revision."""
+    """Compatibility check for the retired v1 proposals. Always denies execution."""
     require(authorization == mode and config["campaign_mode"] == mode,
             "timed execution requires explicit matching mode and authorization")
     require(build_path is not None, "timed execution requires qualified build evidence")
@@ -242,3 +275,88 @@ def timed_gate(mode, authorization, config, schedule, server, driver, build_path
         require(type(digest) is str and len(digest) == 64 and
                 all(letter in "0123456789abcdef" for letter in digest), "invalid pilot evidence digest")
     raise Invalid("timed execution is disabled pending qualification policy and engineering review")
+
+
+def release_build():
+    """Create a fresh target and publishable completion record only after both builds succeed."""
+    target = os.environ.get("CARGO_TARGET_DIR")
+    require(target and Path(target).is_absolute() and not os.environ.get("CARGO_BUILD_TARGET"),
+            "set an absolute fresh CARGO_TARGET_DIR for a native build")
+    target = Path(target)
+    require(not os.path.lexists(target), "build target must be new")
+    parent = external(target.parent)
+    require(str(parent / target.name) == os.environ["CARGO_TARGET_DIR"], "canonical target required")
+    before = source(REPO, production=True)
+    exact(before["revision"], before["upstream_revision"], "accepted build revision")
+    exact(before["branch"], "m2/command-storage", "accepted branch")
+    experiment = experiment_digest(REPO)
+    started = utc()
+    mkdir(target)
+    for command in BUILD_COMMANDS:
+        preflight(disk_paths(parent), PILOT, parent / "SUSPEND")
+        subprocess.run(command, cwd=REPO, check=True, timeout=1800)
+    provenance = capture(REPO, target / "release/ferrite-kv", target / "release/examples/exp002",
+                         PILOT, generate(PILOT))
+    exact(provenance["source"], before, "source during build")
+    exact(experiment_digest(REPO), experiment, "experiment during build")
+    return validate_build(build_record(provenance, experiment, started, utc()))
+
+
+def verify_current(build, server=None, driver=None):
+    validate_build(build)
+    exact(build["kind"], "release", "real release required")
+    images = build["executables"]
+    current = capture(REPO, server or images["server"]["path"], driver or images["driver"]["path"],
+                      PILOT, generate(PILOT))
+    match_current(build, current, experiment_digest(REPO))
+    return current
+
+
+def match_current(build, current, experiment):
+    for name in ("executables", "source", "build"):
+        exact(current[name], build[name], f"current {name}")
+    exact(experiment, build["experiment_sha256"], "current experiment sources")
+
+
+def pilot_start(paths, config, suspend):
+    limits = config["resources"] | {"minimum_available_memory_bytes": POLICY["memory"]["start_bytes"]}
+    observation = {"disks": disks(paths), "memory": memory()}
+    require_resources(observation, limits, suspend)
+    if observation["memory"]["swap_total_bytes"] != POLICY["memory"]["swap_bytes"]:
+        raise ResourceInvalid("pilot requires observed zero swap capacity")
+
+
+def prepare_streams(schedule):
+    # Populate the bounded verifier cache before any timed children. Full
+    # reconstruction during admission would otherwise leave a telemetry gap.
+    for row in schedule["runs"]:
+        workload_fingerprints(row, 163840)
+
+
+def new_pilot(args, config, schedule, on_created):
+    require(args.authorize_timed == "pilot" and args.authorization and args.build_evidence and
+            args.policy and args.output_root, "pilot requires explicit authorization, build, policy and output")
+    exact(config, PILOT, "frozen pilot plan")
+    exact(schedule, generate(PILOT), "frozen pilot schedule")
+    approved = binding(document(args.build_evidence), document(args.policy), document(args.authorization))
+    require(timestamp(approved["approval"]["approved_utc"]) <= timestamp(utc()),
+            "pilot approval is in the future")
+    root = external(args.output_root)
+    destination = root / approved["approval"]["campaign_id"]
+    exact(str(destination), approved["approval"]["destination"], "approved pilot destination")
+    require(not os.path.lexists(destination), "campaign exists, use authorized resume")
+    paths = disk_paths(root)
+    verify_current(approved["build"], args.server, args.driver)
+    pilot_start(paths, config, root / "SUSPEND")
+    prepare_streams(schedule)
+    provenance = verify_current(approved["build"], args.server, args.driver)
+    observations = host(paths, config["server_workers"], [row["driver_workers"] for row in schedule["runs"]])
+    observations["platform_profile"] = platform_profile()
+    campaign = Campaign.initialize(root, config, schedule, provenance, observations, STORAGE,
+                                   observations["disks"]["output"]["available_bytes"], approved)
+    on_created(campaign.path)
+    with campaign.lock():
+        config, schedule, manifest = campaign.read_frozen()
+        history = campaign.replay(schedule, config)
+        require(history.session == 0, "campaign already started, use authorized resume")
+        return execute_session(campaign, config, schedule, manifest, history, approved=approved)

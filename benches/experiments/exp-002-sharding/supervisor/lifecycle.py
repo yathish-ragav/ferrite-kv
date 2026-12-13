@@ -14,7 +14,8 @@ import time
 
 from .configuration import Invalid, canonical
 from .provenance import base_environment, runtime_settings
-from .resources import ResourceInvalid, require_resources, sample
+from .resources import ResourceInvalid, controls, frequency_policy, platform_profile, power, require_resources, sample
+from .qualification import POLICY
 from .storage import (ATTEMPT_RESERVE, LOG_ALLOWANCE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
                       TERMINAL_RESERVE, check_free)
 from .validation import REPORT_LIMIT, DriverFailure, arguments, invocation, validate_report
@@ -306,11 +307,18 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
     env = base_environment()
     overrides = runtime_settings(run["shards"], config["server_workers"])
     policy = config["resources"]
+    pilot = config["campaign_mode"] == "pilot"
+    if pilot:
+        policy = policy | {"minimum_available_memory_bytes": POLICY["memory"]["minimum_bytes"]}
 
     with (directory / "resources.jsonl").open("xb") as samples:
-        def observe():
+        def observe(cooldown_start=None):
             nonlocal records, next_sample, observation, telemetry_bytes
             observation = sample(paths, children.children.get("server"), children.children.get("driver"))
+            if pilot:
+                observation["controls"] = controls(frequency_policy(), power(), platform_profile())
+                observation["cooldown_ms"] = (None if cooldown_start is None else
+                                              int((time.monotonic() - cooldown_start) * 1000))
             observation["elapsed_ms"] = max(0, round((time.monotonic() - started) * 1000))
             raw = canonical(observation)
             if records >= SAMPLE_COUNT_LIMIT or len(raw) > SAMPLE_BYTES // SAMPLE_COUNT_LIMIT:
@@ -399,6 +407,23 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
                 require_resources(observation, policy, suspend_file)
         except ResourceInvalid as error:
             if code == "valid":
+                code, detail = "resource_invalid", str(error)
+        # For authorized pilots, include recovery in the same bounded and
+        # checksummed stream. Children have already been reaped.
+        if pilot and code == "valid" and not issues:
+            try:
+                recovery = time.monotonic()
+                while time.monotonic() - recovery < config["cooldown_seconds"]:
+                    stop.check()
+                    if time.monotonic() >= next_sample:
+                        observe()
+                        require_resources(observation, policy, suspend_file)
+                    time.sleep(0.1)
+                observe(recovery)
+                require_resources(observation, policy, suspend_file)
+            except AttemptError as error:
+                code, detail = error.category, str(error)
+            except ResourceInvalid as error:
                 code, detail = "resource_invalid", str(error)
         samples.flush()
         os.fsync(samples.fileno())

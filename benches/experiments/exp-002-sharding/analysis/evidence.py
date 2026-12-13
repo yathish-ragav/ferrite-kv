@@ -13,6 +13,7 @@ from supervisor.storage import inventory, retained
 from supervisor.validation import REPORT_LIMIT, invocation
 
 from .statistics import run_metrics
+from .qualification import Observations
 
 SYNTHETIC = "synthetic-test"
 HEX = re.compile(r"[0-9a-f]+")
@@ -28,6 +29,8 @@ class Snapshot:
     clients: list
     seconds: list
     pilot: list
+    active: list
+    observations: Observations | None
 
 
 def digest(value, label, lengths=(64,)):
@@ -96,10 +99,11 @@ def provenance(manifest):
     require(images["server"]["sha256"] != images["driver"]["sha256"],
             "server and driver executable bytes coincide")
     host = manifest["host"]
-    if not synthetic:
+    if not synthetic or "qualification" in manifest:
+        extra = " platform_profile" if "qualification" in manifest else ""
         fields(host, "os kernel architecture os_release cpu_model logical_cpus physical_topology "
                "affinity_cpu_ids byte_order frequency_policy disks memory power_supply thermal "
-               "load_1_5_15_minutes limits cgroups server_workers_requested driver_workers_scheduled",
+               "load_1_5_15_minutes limits cgroups server_workers_requested driver_workers_scheduled" + extra,
                "host provenance")
         observe_resources(host["disks"], host["memory"])
     else:
@@ -130,6 +134,8 @@ def observe_resources(disks, memory):
 
 def verify_boundary(boundary, manifest):
     extension = " storage_policy_sha256" if "storage_policy" in manifest else ""
+    if "qualification" in manifest:
+        extension += " qualification_sha256"
     fields(boundary, "utc disks memory source_sha256 executables_sha256" + extension, "session boundary")
     for key in ("source", "executables"):
         exact(boundary[f"{key}_sha256"], identity(manifest["provenance"][key]), f"boundary {key}")
@@ -137,13 +143,16 @@ def verify_boundary(boundary, manifest):
     observe_resources(boundary["disks"], boundary["memory"])
 
 
-def telemetry(path):
+def telemetry(path, bound=False):
+    extension = " controls cooldown_ms" if bound else ""
     previous = -1
     for sample in records(path / "resources.jsonl"):
         fields(sample, "elapsed_ms disks memory server_sampled_rss_bytes driver_sampled_rss_bytes "
-               "thermal load_1_5_15_minutes", "telemetry sample")
+               "thermal load_1_5_15_minutes" + extension, "telemetry sample")
         previous = integer(sample["elapsed_ms"], "telemetry milliseconds", previous)
         require(previous >= 0, "negative telemetry time")
+        if bound and sample["cooldown_ms"] is not None:
+            integer(sample["cooldown_ms"], "cooldown duration", 0, previous)
         observe_resources(sample["disks"], sample["memory"])
         for role in ("server", "driver"):
             observed_bytes(sample[f"{role}_sampled_rss_bytes"], "sampled RSS")
@@ -242,12 +251,13 @@ def load(path, verify_current=False):
             exact(manifest["host"]["driver_workers_scheduled"],
                   sorted({row["driver_workers"] for row in schedule["runs"]}), "host scheduled driver workers")
         attempts = []
+        bound = "qualification" in manifest
+        observations = Observations(manifest["host"]) if bound else None
+        if bound:
+            observations.chronology(utc(manifest["qualification"]["approval"]["approved_utc"]))
 
-        def observe(location, row, attempt, outcome, report):
-            utc(document(location / "metadata.json")["started_utc"])
-            utc(outcome["ended_utc"])
-            verify_outcome(outcome, row, config)
-            for sample in telemetry(location):
+        def verified_samples(location, outcome, report):
+            for sample in telemetry(location, bound):
                 require(sample["elapsed_ms"] <= outcome["elapsed_ms"], "telemetry outside the attempt")
                 if report is not None:
                     floor = config["resources"]["disk_floor_bytes"]
@@ -258,11 +268,29 @@ def load(path, verify_current=False):
                     available = sample["memory"]["available_bytes"]
                     require(floor is None or (type(available) is int and available >= floor),
                             "accepted telemetry contradicts the memory floor")
+                yield sample
+
+        def observe(location, row, attempt, outcome, report):
+            start = utc(document(location / "metadata.json")["started_utc"])
+            end = utc(outcome["ended_utc"])
+            verify_outcome(outcome, row, config)
+            samples = verified_samples(location, outcome, report)
+            if bound:
+                observations.chronology(start, end)
+                observations.attempt(attempt, samples, campaign.raw_sizes(location),
+                                     report is not None, outcome["elapsed_ms"])
+            else:
+                for _ in samples:
+                    pass
             attempts.append(attempt | {"status": outcome["status"], "reason": outcome["reason"],
                                        "prior_result": outcome["prior_result"]})
 
-        history = campaign.replay(schedule, config, observe_attempt=observe,
-                                  observe_boundary=lambda item: verify_boundary(item, manifest))
+        def observe_boundary(item):
+            verify_boundary(item, manifest)
+            if observations is not None:
+                observations.boundary(item)
+
+        history = campaign.replay(schedule, config, observe_attempt=observe, observe_boundary=observe_boundary)
         missing = [row["logical_run_id"] for row in history.remaining()]
         complete = not missing and history.final_status == "valid"
         active = {}
@@ -293,7 +321,7 @@ def load(path, verify_current=False):
                 seconds.extend(keys | second for second in second_rows)
                 if mode == "pilot":
                     pilot.append(keys | {"warmup_get": report["warmup"][0], "warmup_set": report["warmup"][1]} |
-                                 pilot_resources(telemetry(location), campaign.raw_sizes(location)))
+                                 pilot_resources(telemetry(location, bound), campaign.raw_sizes(location)))
 
         supersessions = [event["data"] for event in records(campaign.events)
                          if event["kind"] == "group_superseded"]
@@ -311,4 +339,6 @@ def load(path, verify_current=False):
                       "storage_policy": storage, "retained_logical_bytes": used.logical_bytes,
                       "current_executable_identity_verified": verify_current, "hashes": hashes}
         return Snapshot(manifest, config, validation, {"attempts": exclusions, "supersessions": supersessions},
-                        runs, clients, seconds, pilot)
+                        runs, clients, seconds, pilot,
+                        [{key: item[key] for key in ("logical_run_id", "group_id", "generation", "attempt_id")}
+                         for item in active.values()], observations)

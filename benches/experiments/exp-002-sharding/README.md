@@ -22,8 +22,9 @@ Task #017B2A implements the deterministic Rust driver and its correctness
 checks. Task #017B2B adds the experiment supervisor and correctness-only
 verification. **The pilot and primary performance campaigns remain
 unexecuted.** Task #017B2C adds retained-evidence admission and the
-[analysis methodology and tools](METHODOLOGY.md). Pilot qualification
-and timed authorization remain pending.
+[analysis methodology and tools](METHODOLOGY.md). Task #017C1A adds
+[qualification records, thresholds and the operator procedure](schema/qualification-v1.md).
+No pilot approval or qualification is supplied.
 
 ## Supervisor
 
@@ -181,15 +182,14 @@ matched group and retains its previous generation. A start with an
 unknown terminal state blocks automated resume. The supervisor never uses
 a stored PID to recover ownership.
 
-The future `pilot` and `primary` subcommands require a corresponding
-`--config FILE`, matching `--authorize-timed pilot|primary`,
-`--server FILE`, `--driver FILE` and `--build-evidence FILE`.
-`primary` additionally requires `--pilot-qualification FILE` bound to
-the frozen primary config, schedule and build evidence. The current gate
-rejects timed execution even when these fields match. No qualification
-decision is included. Pilot evidence is excluded from the primary
-statistical dataset. The [frozen contrasts and research references](METHODOLOGY.md)
-are available for review before performance data are collected.
+Only an explicitly approved pilot can run. The
+[operator procedure](schema/qualification-v1.md#operator-procedure) requires
+a new isolated release build, an exact exported policy, a named approval,
+the approved external destination and matching live identities. Timed
+resume also requires the original approval. The shell wrapper has no
+timed launch route. Primary execution and public primary estimates remain
+disabled. See the [frozen contrasts and research references](METHODOLOGY.md)
+for the separate research analysis.
 
 | Exit | Meaning |
 | ---: | --- |
