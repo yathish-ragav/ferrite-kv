@@ -1,11 +1,14 @@
-//! Binary-safe command validation, independent of execution and transport.
+//! Binary-safe command validation and execution, independent of transport.
 
 use bytes::Bytes;
 
 use crate::protocol::Request;
 
+mod executor;
 #[cfg(test)]
 mod tests;
+
+pub use executor::execute;
 
 /// Parsed M2 commands. Multi-key arguments retain their order and duplicates.
 #[derive(Debug, PartialEq, Eq)]

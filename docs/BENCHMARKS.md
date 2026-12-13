@@ -13,9 +13,8 @@ under documented, comparable workloads.
 
 ## Planned EXP-002 — Storage synchronization
 
-Preserve the Task #010 single-map implementation in Git history and
-record its accepted commit when reproducing the baseline. It provides a
-library-only correctness reference. Future comparisons of shard counts
+The accepted Task #010 commit `ee85e02` is the historical single-map
+library storage reference. Future comparisons of shard counts
 should use one and multiple shards in the same revision so routing,
 coordination and any later TCP integration can be distinguished from
 changes between revisions.
@@ -26,7 +25,10 @@ and value sizes, insert versus overwrite mix, multi-key frequency and
 rejection rate. Copying new keys and values under the lock, map growth,
 global accounting and retained GET handles can affect contention and
 memory use. Record any changes to those factors and the measurement
-boundary (library or TCP). No EXP-002 measurements exist yet.
+boundary. Direct `Store` calls, typed command execution (including response
+construction), and future end-to-end TCP runs exercise different paths.
+Record parsing and encoding separately when a library workload includes
+either. No EXP-002 measurements exist yet.
 
 ## Planned workloads
 

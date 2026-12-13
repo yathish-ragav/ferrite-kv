@@ -80,20 +80,31 @@ bytes keep that deadline even while an earlier response is being written.
 Complete buffered frames can still be handled in order. Each complete
 response write has its own deadline, including any waits for socket capacity.
 
-## Command parsing
+## Command parsing and execution
 
-The library parses all seven M2 commands. TCP dispatch still handles only
-`PING` and `ECHO`. See [ADR-001](adr/001-command-boundaries.md) for the
-execution boundary and [ADR-002](adr/002-binary-ownership.md) for the
-ownership contract between the decoder, parser and store.
+`Command::parse` consumes a `Request` and validates the seven M2 command
+forms. `command::execute` consumes the typed command, borrows a `&Store`,
+and returns a typed RESP2 `Response`. The caller handles encoding and I/O.
+The executable uses the M1 `PING` and `ECHO` dispatcher. Task #012 will
+connect the executor to TCP with one shared `Arc<Store>` per server.
+
+`PING` with a message and `ECHO` move the argument handle into the reply.
+`GET` moves the immutable snapshot returned by storage. `SET` borrows the
+key and value bytes and leaves normalization to storage. See
+[ADR-001](adr/001-command-boundaries.md) and [ADR-002](adr/002-binary-ownership.md).
+
+Storage calls are the executor's only suspension points. Storage releases
+its guard before the executor constructs the response. Dropping a command
+future while it waits for storage leaves the data and accounting intact.
+Once a mutation is applied, it remains applied even if the response is
+discarded.
 
 ## Storage
 
 The library provides a bounded single-lock `storage::Store`. Each instance
 owns a private `HashMap<Bytes, Entry>` with standard randomized hashing.
 Each entry holds an immutable `Bytes` value. One Tokio mutex protects the
-map and its logical payload counter. The executable has no store or M2
-executor yet. Future handlers will share one `Arc<Store>` per server.
+map and its logical payload counter.
 
 Keys use case-sensitive byte equality. Empty keys and values are valid.
 
@@ -105,9 +116,9 @@ Keys use case-sensitive byte equality. Empty keys and values are valid.
 | EXISTS | Count every present argument, including repetitions. |
 | DBSIZE | Read the exact map length. |
 
-Empty DEL and EXISTS slices return zero. The command parser independently
-requires at least one key. [ADR-005](adr/005-storage-admission.md) describes
-construction limits, checked accounting and rejection behavior.
+Empty DEL and EXISTS slices return zero at the storage API. The parser and
+executor require at least one key. [ADR-005](adr/005-storage-admission.md)
+describes construction limits, checked accounting and rejection behavior.
 
 Lock acquisition is the only suspension point. Each operation observes or
 commits one consistent state before unlocking, including the entire key
@@ -136,8 +147,9 @@ behavior are documented in PERSISTENCE.md.
 
 FerriteKV v1 is single-node.
 
-The current executable serves RESP2 over loopback TCP. Storage commands,
-authentication, persistence, expiration and eviction are planned.
+The current executable serves the M1 commands over loopback TCP. TCP
+support for storage commands, authentication, persistence, expiration and
+eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

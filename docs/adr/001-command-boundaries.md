@@ -1,8 +1,7 @@
 # ADR-001 — Typed commands and subsystem boundaries
 
-**Accepted for M2.** The library parser is implemented. TCP still uses
-the M1 dispatcher. Library storage is available separately. The M2
-executor is planned.
+**Accepted for M2.** The library parser, executor and store are implemented.
+TCP uses the M1 dispatcher. Task #012 covers shared-store TCP integration.
 
 ## Decision
 
@@ -30,8 +29,10 @@ A closed enum lets an executor match every supported command exhaustively
 and makes syntax testable without sockets. Adding a command requires an
 explicit parser and executor change.
 
-The executor will map storage results to RESP2. Keep mutations centralized
-so future AOF integration can follow the [persistence contract](../PERSISTENCE.md)
-without adding persistence hooks now. Transport retains ordered execution,
-backpressure, independent deadlines and cooperative shutdown. Test that
-command errors allow later requests and framing errors terminate the stream.
+The executor consumes a `Command`, borrows a `&Store`, and maps its result
+to a `Response`. It enforces the minimum key count for directly constructed
+`DEL` and `EXISTS` variants. Storage owns mutation and admission, leaving
+future AOF integration to follow the [persistence contract](../PERSISTENCE.md).
+Transport retains encoding, ordered execution, backpressure, independent
+deadlines and cooperative shutdown. Test that command errors allow later
+requests and framing errors terminate the stream.

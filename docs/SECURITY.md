@@ -54,7 +54,7 @@ and waits for their tasks to exit. Cancellation depends on cooperative
 asynchronous handlers yielding to Tokio. A blocking handler can delay
 shutdown indefinitely.
 
-### Library storage
+### Library commands and storage
 
 Each store independently caps live entries (default 100,000) and the sum
 of key and value lengths (default 64 MiB). An empty pair consumes an entry.
@@ -68,11 +68,13 @@ keep old values alive after overwrite or deletion. The caps provide no RSS
 guarantee. Fallible reservations cover map growth and payload buffers.
 Other allocations can still terminate the process on exhaustion.
 
-Storage is independent of TCP. Callers must bound inputs, concurrent waits
-and retained replies separately. Hashing, copying and processing multi-key
-lists run synchronously under the mutex, so large inputs can delay other
-operations. Future network integration must preserve the protocol limits
-and backpressure.
+`command::execute` validates command semantics independently of TCP. Direct
+library callers must bound argument counts, key and value sizes, per-command
+work, concurrent waits and retained replies. A `PING` or `ECHO` reply retains
+the caller's original message backing allocation. Hashing, copying and
+processing multi-key lists run synchronously under the mutex, so large
+inputs can delay other operations. Future network integration must preserve
+the protocol limits and backpressure.
 
 ## Persistence
 

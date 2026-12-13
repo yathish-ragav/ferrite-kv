@@ -33,9 +33,15 @@ credentials. See the [security policy](docs/SECURITY.md).
   Cancellation is cooperative, and a reply in progress may be truncated.
   See the [runtime and shutdown design](docs/ARCHITECTURE.md).
 
+## Implemented in the M2 library
+
+`ferrite_kv::command::execute` runs `PING`, `ECHO`, `SET`, `GET`, `DEL`,
+`EXISTS` and `DBSIZE` against a bounded in-memory store. Task #012 will
+connect it to TCP. See the [library command contract](docs/PROTOCOL.md#m2-library-commands).
+
 ## Planned for v1
 
-The roadmap includes sharded in-memory storage, storage commands,
+The roadmap includes sharded in-memory storage, storage commands over TCP,
 authentication, TTL expiration, approximate memory accounting and sampled
 LRU eviction, and append-only persistence with configurable durability
 and crash recovery. See the [persistence design](docs/PERSISTENCE.md).
