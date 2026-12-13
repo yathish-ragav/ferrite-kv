@@ -15,6 +15,8 @@ import time
 from .configuration import Invalid, canonical
 from .provenance import base_environment, runtime_settings
 from .resources import ResourceInvalid, require_resources, sample
+from .storage import (ATTEMPT_RESERVE, LOG_ALLOWANCE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
+                      TERMINAL_RESERVE, check_free)
 from .validation import REPORT_LIMIT, DriverFailure, arguments, invocation, validate_report
 
 ANSI = re.compile(rb"\x1b\[[0-9;]*m")
@@ -24,7 +26,7 @@ START = re.compile(PREFIX + rb"TCP accept loop started " + ADDRESS +
                    rb" max_connections=([1-9][0-9]*) storage_shards=([1-9][0-9]*)")
 BOUND = re.compile(PREFIX + rb"TCP listener bound " + ADDRESS)
 STREAMS = ("server.stdout", "server.stderr", "driver.stdout", "driver.stderr")
-LOG_LIMIT = 64 * 1024
+LOG_LIMIT = LOG_ALLOWANCE
 
 
 class AttemptError(ValueError):
@@ -286,13 +288,14 @@ def cleanup(capture, deadlines, overall_end):
 
 
 def execute(directory, run, config, executables, paths, suspend_file, stop,
-            started=None, deadlines=Deadlines()):
+            started=None, deadlines=Deadlines(), storage_guard=False):
     started = time.monotonic() if started is None else started
     overall_end = started + deadlines.overall
     work_end = overall_end - deadlines.graceful - deadlines.force
     children = Capture(directory)
     next_sample = started
     records = 0
+    telemetry_bytes = 0
     observation = None
     summary = None
     endpoint = None
@@ -306,13 +309,17 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
 
     with (directory / "resources.jsonl").open("xb") as samples:
         def observe():
-            nonlocal records, next_sample, observation
+            nonlocal records, next_sample, observation, telemetry_bytes
             observation = sample(paths, children.children.get("server"), children.children.get("driver"))
             observation["elapsed_ms"] = max(0, round((time.monotonic() - started) * 1000))
             raw = canonical(observation)
-            if records >= 256 or len(raw) > 65536:
+            if records >= SAMPLE_COUNT_LIMIT or len(raw) > SAMPLE_BYTES // SAMPLE_COUNT_LIMIT:
                 raise ResourceInvalid("resource telemetry exceeded its bounds")
+            if storage_guard:
+                check_free(directory, observation["disks"]["output"]["available_bytes"],
+                           policy["disk_floor_bytes"], ATTEMPT_RESERVE + TERMINAL_RESERVE - telemetry_bytes)
             samples.write(raw)
+            telemetry_bytes += len(raw)
             samples.flush()
             records += 1
             next_sample = time.monotonic() + policy["sample_interval_seconds"]

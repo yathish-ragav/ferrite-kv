@@ -7,8 +7,9 @@ import re
 from . import DRIVER_SCHEMA
 from .configuration import Invalid, U64, exact, fields, integer, require, strict_json
 from .schedule import GAMMA, SplitMix64, mix64
+from .storage import REPORT_RESERVATION
 
-REPORT_LIMIT = 3 * (1 << 20)
+REPORT_LIMIT = REPORT_RESERVATION
 MAX_NS = 5_000_000_000
 BUCKETS = 1739
 SET_COUNTS = {"100/0": 0, "95/5": 1, "50/50": 10}
@@ -79,7 +80,7 @@ def fnv(state, data):
     return state
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=4096)
 def client_fingerprint(seed, client, mix, distribution, length):
     """Independently reconstruct a driver stream identity from the written contract."""
     client_id = mix64((client + GAMMA) & U64)

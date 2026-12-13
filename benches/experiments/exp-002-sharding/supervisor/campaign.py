@@ -7,11 +7,15 @@ import platform
 import subprocess
 import time
 
-from .artifacts import Campaign
+from .artifacts import MAX_EVENTS, Campaign
 from .configuration import Invalid, exact, fields, identity, read_json, require
 from .lifecycle import AttemptError, Stop, execute
 from .provenance import capture, source, verify_executables
 from .resources import ResourceInvalid, disks, host, memory, require_resources
+
+from .storage import (ATTEMPT_RESERVE, REPLACEMENT_RESERVE, SESSION_OPEN_RESERVE,
+                      TERMINAL_RESERVE, StorageSuspended, admit, check_free, inventory,
+                      policy, retained)
 
 REPO = Path(__file__).resolve().parents[4]
 
@@ -75,6 +79,16 @@ def cooldown(seconds, check):
         time.sleep(min(0.2, max(0, end - time.monotonic())))
 
 
+def storage_admission(campaign, config, manifest, paths, reserve, event_slots):
+    if campaign.seq + event_slots > MAX_EVENTS:
+        raise StorageSuspended("insufficient journal slots for publication")
+    storage = manifest.get("storage_policy")
+    require(storage is not None, "historical campaign has no frozen admission policy")
+    used = retained(inventory(campaign.path))
+    available = disks(paths)["output"]["available_bytes"]
+    admit(campaign.path, storage, used, available, config["resources"]["disk_floor_bytes"], reserve)
+
+
 def execute_smoke(campaign, config, schedule, manifest, history, replace_group=None, reason=None):
     require(config["campaign_mode"] == "smoke", "timed execution is gated pending qualification")
     history.resumable()
@@ -95,6 +109,9 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
     if not replacement and not any(history.remaining()):
         return "valid"
     preflight(paths, config, campaign.suspend)
+    storage_admission(campaign, config, manifest, paths, SESSION_OPEN_RESERVE + TERMINAL_RESERVE +
+                      ATTEMPT_RESERVE + (REPLACEMENT_RESERVE if replacement else 0),
+                      4 + bool(replacement))
 
     status, detail = "valid", None
     number = history.session + 1
@@ -108,11 +125,13 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
             for run in list(history.remaining()):
                 stop.check()
                 verify_attempt_identity(campaign, config, schedule, manifest)
+                preflight(paths, config, campaign.suspend)
+                storage_admission(campaign, config, manifest, paths, ATTEMPT_RESERVE + TERMINAL_RESERVE, 3)
                 started = time.monotonic()
                 attempt = history.attempt(run)
                 path = campaign.start(attempt, run, utc())
                 outcome = execute(path, run, config, provenance["executables"], paths,
-                                  campaign.suspend, stop, started=started)
+                                  campaign.suspend, stop, started=started, storage_guard=True)
                 verified = False
                 try:
                     verify_attempt_identity(campaign, config, schedule, manifest)
@@ -135,6 +154,8 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
                 cooldown(config["cooldown_seconds"], monitor)
         except AttemptError as error:
             status, detail = error.category, str(error)
+        except StorageSuspended as error:
+            status, detail = "storage_suspended", str(error)
         except ResourceInvalid as error:
             status, detail = "resource_invalid", str(error)
         try:
@@ -143,31 +164,44 @@ def execute_smoke(campaign, config, schedule, manifest, history, replace_group=N
                 stop.check()
         except AttemptError as error:
             status, detail = error.category, str(error)
-        campaign.session_end(number, status, detail, boundary(paths, provenance))
+        terminal = boundary(paths, provenance)
+        # The floor stops new work. Under outside consumption, still try to
+        # preserve an open session if its emergency publication space remains.
+        check_free(campaign.path, terminal["disks"]["output"]["available_bytes"], 0, TERMINAL_RESERVE)
+        campaign.session_end(number, status, detail, terminal)
     return status
 
 
-def new_smoke(parent, server, driver, config, schedule, on_created):
+def new_smoke(parent, server, driver, config, schedule, on_created, budget=None):
     parent = external(parent)
     paths = disk_paths(parent)
     preflight(paths, config, parent / "SUSPEND")
     provenance = capture(REPO, server, driver, config, schedule)
     observations = host(paths, config["server_workers"], [run["driver_workers"] for run in schedule["runs"]])
-    campaign = Campaign.initialize(parent, config, schedule, provenance, observations)
+    storage = policy(config["resources"]["planning_evidence_bytes"] if budget is None else budget)
+    campaign = Campaign.initialize(parent, config, schedule, provenance, observations, storage,
+                                   observations["disks"]["output"]["available_bytes"])
     on_created(campaign.path)
     with campaign.lock():
         config, schedule, manifest = campaign.read_frozen()
         return execute_smoke(campaign, config, schedule, manifest, campaign.replay(schedule, config))
 
 
-def resume(path, expected_config=None, replace_group=None, reason=None):
+def resume(path, expected_config=None, replace_group=None, reason=None, expected_budget=None):
     campaign = Campaign(external(path))
     with campaign.lock():
         config, schedule, manifest = campaign.read_frozen()
         if expected_config is not None:
             exact(expected_config, config, "resume configuration")
+        storage = manifest.get("storage_policy")
+        if expected_budget is not None:
+            exact(storage, policy(expected_budget), "resume retained storage policy")
+        used = retained(inventory(campaign.path))
+        if storage is not None and used.logical_bytes > storage["budget_bytes"]:
+            raise StorageSuspended("existing retained evidence exceeds the frozen campaign budget")
         history = campaign.replay(schedule, config)
         history.resumable()
+        require(config["campaign_mode"] == "smoke", "timed execution is gated pending qualification")
         provenance = manifest["provenance"]
         recheck(provenance, config, schedule)
         images = provenance["executables"]

@@ -21,8 +21,9 @@ eight for pilot qualification.
 Task #017B2A implements the deterministic Rust driver and its correctness
 checks. Task #017B2B adds the experiment supervisor and correctness-only
 verification. **The pilot and primary performance campaigns remain
-unexecuted.** Pilot qualification and statistical analysis are later
-increments.
+unexecuted.** Task #017B2C adds retained-evidence admission and the
+[analysis methodology and tools](METHODOLOGY.md). Pilot qualification
+and timed authorization remain pending.
 
 ## Supervisor
 
@@ -160,8 +161,8 @@ using read-only interfaces. Observations include sampled server and driver
 RSS and can miss peaks. Unavailable measurements are explicit. The 3 GiB
 free-disk stop floor applies to development and campaign work. The
 preferred 10 GiB free-disk margin for primary execution and 250 MiB raw
-evidence budget are provisional planning values. Development smoke does
-not require these margins. Record sizes, sampling, cooldown, warm-up,
+evidence budget are provisional planning values. Smoke uses the 3 GiB floor and
+[retained storage policy](schema/results-v1.md#retained-storage-admission). Record sizes, sampling, cooldown, warm-up,
 measurement duration, worker capacity, shared client/server CPU
 contention and thermal behavior all need pilot qualification. Throughput
 alone cannot establish server saturation.
@@ -187,8 +188,8 @@ The future `pilot` and `primary` subcommands require a corresponding
 the frozen primary config, schedule and build evidence. The current gate
 rejects timed execution even when these fields match. No qualification
 decision is included. Pilot evidence is excluded from the primary
-statistical dataset. The verified bibliography and final statistical
-methodology are pending.
+statistical dataset. The [frozen contrasts and research references](METHODOLOGY.md)
+are available for review before performance data are collected.
 
 | Exit | Meaning |
 | ---: | --- |

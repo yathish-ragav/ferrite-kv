@@ -15,7 +15,10 @@ from . import DRIVER_SCHEMA, RESULTS_SCHEMA
 from .configuration import canonical, exact, fields, identity, integer, require, strict_json, validate
 from .lifecycle import STREAMS, readiness
 from .provenance import runtime_settings, sha256
-from .schedule import verify
+from .schedule import generate, verify
+from .storage import (EVENT_LIMIT as MAX_EVENTS, LINE_LIMIT as MAX_LINE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
+                      SESSION_OPEN_RESERVE, TERMINAL_RESERVE,
+                      admit, inventory, policy, retained, validate_policy)
 from .validation import REPORT_LIMIT, invocation, validate_report
 
 FROZEN = ("configuration.json", "manifest.json", "schedule.json")
@@ -23,8 +26,7 @@ ATTEMPT_FILES = ("metadata.json", "outcome.json", "resources.jsonl", *STREAMS)
 STATUSES = frozenset(("valid", "correctness_failure", "execution_failure", "invalid_driver_report",
                       "provenance_mismatch", "resource_invalid", "timeout", "interrupted",
                       "incomplete", "cleanup_failure"))
-MAX_EVENTS = 16384
-MAX_LINE = 65536
+SESSION_STATUSES = STATUSES | {"storage_suspended"}
 MAX_FROZEN = 4 * (1 << 20)
 ZERO_HASH = "0" * 64
 SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,127}")
@@ -163,7 +165,7 @@ class History:
     def resumable(self):
         require(not self.open_session and self.pending is None,
                 "incomplete/unknown outcome; operator must verify ownership and investigate")
-        require(self.final_status in (None, "valid", "resource_invalid", "interrupted"),
+        require(self.final_status in (None, "valid", "resource_invalid", "interrupted", "storage_suspended"),
                 "campaign stopped for investigation; execution resume is blocked")
         require(not self.last or self.last["status"] in ("valid", "resource_invalid", "interrupted"),
                 "attempt stopped for investigation; execution resume is blocked")
@@ -189,32 +191,45 @@ class Campaign:
         self.event_hash = ZERO_HASH
         self.run_hash = ZERO_HASH
         self.run_count = 0
+        self.storage_policy = None
 
     @classmethod
-    def initialize(cls, parent, config, schedule, provenance, host):
+    def initialize(cls, parent, config, schedule, provenance, host, storage_policy=None, available=None):
         campaign_id = f"{schedule['plan_id']}-{uuid4().hex}"
         path = parent / campaign_id
-        mkdir(path)
-        campaign = cls(path)
-        for child in (campaign.attempts, campaign.seals):
-            mkdir(child)
-        for child in (path / ".lock", campaign.events, campaign.runs):
-            empty_file(child)
+        if storage_policy is None:
+            storage_policy = policy(config["resources"]["planning_evidence_bytes"])
         manifest = {
             "schema": RESULTS_SCHEMA, "driver_schema": DRIVER_SCHEMA,
             "campaign_id": campaign_id, "performance_eligible": False,
             "campaign_mode": config["campaign_mode"], "provenance": provenance, "host": host,
+            "storage_policy": validate_policy(storage_policy),
         }
-        for name, value in (("manifest.json", manifest), ("configuration.json", config),
-                            ("schedule.json", schedule)):
-            publish(path / name, canonical(value))
+        frozen = {name: canonical(value) for name, value in
+                  (("manifest.json", manifest), ("configuration.json", config), ("schedule.json", schedule))}
+        require(len(frozen["manifest.json"]) <= MAX_FROZEN and
+                len(frozen["schedule.json"]) <= MAX_FROZEN and
+                len(frozen["configuration.json"]) <= MAX_LINE, "frozen evidence exceeds its bound")
+        if available is not None:
+            admit(parent, storage_policy, retained({}), available,
+                  config["resources"]["disk_floor_bytes"], sum(map(len, frozen.values())) +
+                  MAX_LINE + SESSION_OPEN_RESERVE + TERMINAL_RESERVE)
+        mkdir(path)
+        campaign = cls(path)
+        campaign.storage_policy = storage_policy
+        for child in (campaign.attempts, campaign.seals):
+            mkdir(child)
+        for child in (path / ".lock", campaign.events, campaign.runs):
+            empty_file(child)
+        for name, data in frozen.items():
+            publish(path / name, data)
         publish(path / "SHA256SUMS", checksums(path, FROZEN))
         return campaign
 
     @contextmanager
-    def lock(self):
+    def lock(self, shared=False):
         with regular(self.path / ".lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             try:
                 yield
             finally:
@@ -231,12 +246,17 @@ class Campaign:
         self.seq += 1
         self.event_hash = identity(record)
 
+    def storage_boundary(self, boundary):
+        if self.storage_policy is None:
+            return boundary
+        return boundary | {"storage_policy_sha256": identity(self.storage_policy)}
+
     def session_start(self, number, boundary):
-        self.event("session_start", {"session": number, "boundary": boundary})
+        self.event("session_start", {"session": number, "boundary": self.storage_boundary(boundary)})
 
     def session_end(self, number, status, reason, boundary):
         self.event("session_end", {"session": number, "status": status, "reason": reason,
-                                   "boundary": boundary})
+                                   "boundary": self.storage_boundary(boundary)})
         seal = {"events": self.seq, "events_chain_head": self.event_hash,
                 "runs": self.run_count, "runs_chain_head": self.run_hash,
                 "events_sha256": sha256(self.events), "runs_sha256": sha256(self.runs)}
@@ -257,7 +277,11 @@ class Campaign:
 
     def finish(self, attempt, outcome):
         path = self.attempt_path(attempt)
-        publish(path / "outcome.json", canonical(outcome))
+        if self.storage_policy is not None:
+            outcome = outcome | {"retained_raw_bytes": self.raw_sizes(path)}
+        raw = canonical(outcome)
+        require(len(raw) <= MAX_LINE, "outcome exceeds its publication bound")
+        publish(path / "outcome.json", raw)
         manifest = checksums(path, ATTEMPT_FILES)
         publish(path / "SHA256SUMS", manifest)
         checksum = hashlib.sha256(manifest).hexdigest()
@@ -269,19 +293,32 @@ class Campaign:
             self.run_hash = identity(run)
         self.event("attempt_end", ledger)
 
+    @staticmethod
+    def raw_sizes(path):
+        return {name: regular(path / name).stat().st_size for name in (*STREAMS, "resources.jsonl")}
+
     def replace(self, group, generation, reason):
         self.event("group_superseded", {"group_id": group, "previous_generation": generation,
                                         "active_generation": generation + 1, "reason": reason})
 
     def read_frozen(self):
         directory(self.path)
+        for name in FROZEN:
+            limit = MAX_LINE if name == "configuration.json" else MAX_FROZEN
+            require(regular(self.path / name).stat().st_size <= limit, f"{name} exceeds its bound")
         verify_checksums(self.path, FROZEN)
         config = validate(document(self.path / "configuration.json"))
         schedule = document(self.path / "schedule.json", MAX_FROZEN)
         verify(schedule, config)
-        manifest = fields(document(self.path / "manifest.json", MAX_FROZEN),
-                          "schema driver_schema campaign_id performance_eligible campaign_mode "
-                          "provenance host", "manifest")
+        exact(schedule, generate(config), "deterministic frozen schedule")
+        manifest = document(self.path / "manifest.json", MAX_FROZEN)
+        if type(manifest) is dict and "storage_policy" in manifest:
+            validate_policy(manifest["storage_policy"])
+            extension = " storage_policy"
+        else:
+            extension = ""
+        fields(manifest, "schema driver_schema campaign_id performance_eligible campaign_mode "
+               "provenance host" + extension, "manifest")
         exact(manifest["schema"], RESULTS_SCHEMA, "results schema")
         exact(manifest["driver_schema"], DRIVER_SCHEMA, "manifest driver schema")
         exact(manifest["campaign_id"], self.path.name, "campaign directory identity")
@@ -307,13 +344,28 @@ class Campaign:
         exact(prov["schedule_sha256"], identity(schedule), "schedule SHA-256")
         exact(prov["supervisor_schema"], RESULTS_SCHEMA, "provenance results schema")
         exact(prov["driver_schema"], DRIVER_SCHEMA, "provenance driver schema")
+        self.storage_policy = manifest.get("storage_policy")
         return config, schedule, manifest
 
-    def replay(self, schedule, config):
+    def replay(self, schedule, config, observe_attempt=None, observe_boundary=None):
         """Reconstruct active evidence from exact ledgers and immutable artifacts."""
         require(set(item.name for item in self.path.iterdir()) <=
                 ({".lock", "SHA256SUMS", "attempts", "seals", "events.jsonl", "runs.jsonl", "SUSPEND"}
                  | set(FROZEN)), "unknown or incomplete campaign artifact")
+        self.storage_policy = document(self.path / "manifest.json", MAX_FROZEN).get("storage_policy")
+        if self.storage_policy is not None:
+            validate_policy(self.storage_policy)
+
+        def check_boundary(boundary):
+            require(type(boundary) is dict, "invalid session boundary")
+            if self.storage_policy is not None:
+                exact(boundary.get("storage_policy_sha256"), identity(self.storage_policy),
+                      "session storage policy identity")
+            else:
+                require("storage_policy_sha256" not in boundary, "missing frozen storage policy")
+            if observe_boundary is not None:
+                observe_boundary(boundary)
+
         history = History({row["logical_run_id"]: row for row in schedule["runs"]})
         run_rows = records(self.runs)
         event_digest, run_digest = hashlib.sha256(), hashlib.sha256()
@@ -329,13 +381,14 @@ class Campaign:
             kind, data = event["kind"], event["data"]
             if kind == "session_start":
                 fields(data, "session boundary", kind)
+                check_boundary(data["boundary"])
                 history.start_session(data["session"])
                 continue
             require(history.open_session, "event outside an active session")
             if kind == "attempt_start":
                 self.replay_start(history, data)
             elif kind == "attempt_end":
-                run = self.replay_finish(history, data, run_rows, config)
+                run = self.replay_finish(history, data, run_rows, config, observe_attempt)
                 if run is not None:
                     run_digest.update(canonical(run))
             elif kind == "group_superseded":
@@ -344,7 +397,11 @@ class Campaign:
                 fields(data, "session status reason boundary", kind)
                 exact(data["session"], history.session, "session sequence")
                 require(history.pending is None and type(data["status"]) is str and
-                        data["status"] in STATUSES, "invalid session terminal event")
+                        data["status"] in SESSION_STATUSES, "invalid session terminal event")
+                check_boundary(data["boundary"])
+                if data["status"] == "storage_suspended":
+                    require(not history.failed_in_session and any(history.remaining()),
+                            "storage suspension requires outstanding work and no failed attempt")
                 history.final_status = data["status"]
                 if history.final_status == "valid":
                     require(not history.failed_in_session and not any(history.remaining()),
@@ -400,7 +457,7 @@ class Campaign:
         history.counts[logical] = history.counts.get(logical, 0) + 1
         history.seen.add((logical, attempt["attempt_id"]))
 
-    def replay_finish(self, history, data, run_rows, config):
+    def replay_finish(self, history, data, run_rows, config, observe_attempt=None):
         fields(data, "attempt status attempt_sha256", "attempt end")
         require(history.pending is not None, "terminal event has no corresponding start")
         attempt = history.pending
@@ -411,14 +468,17 @@ class Campaign:
         require({child.name for child in path.iterdir()} == set(ATTEMPT_FILES) | {"SHA256SUMS"},
                 "attempt has missing or unknown artifacts")
         for name in ATTEMPT_FILES:
-            limit = {"driver.stdout": REPORT_LIMIT, "resources.jsonl": 256 * MAX_LINE}.get(name, MAX_LINE)
+            limit = {"driver.stdout": REPORT_LIMIT, "resources.jsonl": SAMPLE_BYTES}.get(name, MAX_LINE)
             require(regular(path / name).stat().st_size <= limit, f"oversized artifact {name}")
         exact(data["attempt_sha256"], verify_checksums(path, ATTEMPT_FILES), "terminal checksum")
+        extension = " retained_raw_bytes" if self.storage_policy is not None else ""
         outcome = fields(document(path / "outcome.json"), "schema attempt status reason prior_result "
                          "elapsed_ms server_runtime_environment endpoint effective_shards "
                          "observed_server_tokio_workers driver_configuration processes output_truncated "
                          "resource_samples report_summary executable_identity_rechecked ended_utc "
-                         "performance_eligible", "outcome")
+                         "performance_eligible" + extension, "outcome")
+        if self.storage_policy is not None:
+            exact(outcome["retained_raw_bytes"], self.raw_sizes(path), "retained raw artifact sizes")
         exact(outcome["schema"], RESULTS_SCHEMA, "outcome schema")
         exact(outcome["status"], status, "outcome status")
         exact(outcome["attempt"], attempt, "outcome attempt identity")
@@ -427,7 +487,7 @@ class Campaign:
         exact(outcome["server_runtime_environment"], runtime_settings(row["shards"], config["server_workers"]),
               "server selectors")
         integer(outcome["elapsed_ms"], "attempt elapsed milliseconds")
-        integer(outcome["resource_samples"], "resource sample count", 0, 256)
+        integer(outcome["resource_samples"], "resource sample count", 0, SAMPLE_COUNT_LIMIT)
         exact(sum(1 for _ in records(path / "resources.jsonl")), outcome["resource_samples"],
               "persisted resource sample count")
         truncated = fields(outcome["output_truncated"], " ".join(STREAMS), "truncation flags")
@@ -437,8 +497,10 @@ class Campaign:
         if status != "valid":
             history.failed_in_session = True
             exact(outcome["report_summary"], None, "failed report summary")
+            if observe_attempt is not None:
+                observe_attempt(path, row, attempt, outcome, None)
             return None
-        self.verify_admitted(path, outcome, row, config)
+        report = self.verify_admitted(path, outcome, row, config)
         expected = data | {"previous_sha256": self.run_hash}
         run = next(run_rows, None)
         exact(run, expected, "accepted run record")
@@ -448,6 +510,8 @@ class Campaign:
         if history.replacement and all(history.complete(row) for row in history.rows.values()
                                        if row["group_id"] == history.replacement):
             history.replacement = None
+        if observe_attempt is not None:
+            observe_attempt(path, row, attempt, outcome, report)
         return run
 
     @staticmethod
@@ -494,3 +558,4 @@ class Campaign:
         summary["workload_fingerprint"] = record["workload"]["fingerprint"]
         summary["measurement_present"] = record["measurement"] is not None
         exact(outcome["report_summary"], summary, "validated report summary")
+        return record

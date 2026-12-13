@@ -25,11 +25,13 @@ def parser():
     smoke.add_argument("--output-root", type=Path, required=True)
     smoke.add_argument("--server", type=Path, required=True)
     smoke.add_argument("--driver", type=Path, required=True)
+    smoke.add_argument("--evidence-budget-bytes", type=int)
     for mode in ("verify", "resume"):
         command = modes.add_parser(mode)
         command.add_argument("--campaign", type=Path, required=True)
         if mode == "resume":
             command.add_argument("--config", type=Path)
+            command.add_argument("--expect-evidence-budget-bytes", type=int)
             command.add_argument("--replace-group")
             command.add_argument("--reason")
     for mode in ("pilot", "primary"):
@@ -64,7 +66,7 @@ def main(argv=None):
             return 0
         if args.mode == "verify":
             campaign = Campaign(external(args.campaign))
-            with campaign.lock():
+            with campaign.lock(shared=True):
                 config, schedule, manifest = campaign.read_frozen()
                 history = campaign.replay(schedule, config)
                 report({"campaign": str(campaign.path), "sessions": history.session,
@@ -77,11 +79,13 @@ def main(argv=None):
             require(bool(args.replace_group) == (args.reason is not None),
                     "--replace-group and --reason must be supplied together")
             expected = validate(read_json(args.config)) if args.config else None
-            status = resume(args.campaign, expected, args.replace_group, args.reason)
+            status = resume(args.campaign, expected, args.replace_group, args.reason,
+                            args.expect_evidence_budget_bytes)
         else:
             config = validate(default_config("smoke"))
             status = new_smoke(args.output_root, args.server, args.driver, config, generate(config),
-                               lambda path: report({"campaign": str(path), "performance_eligible": False}))
+                               lambda path: report({"campaign": str(path), "performance_eligible": False}),
+                               args.evidence_budget_bytes)
         report({"status": status})
         return {"valid": 0, "interrupted": 130}.get(status, 1)
     except ResourceInvalid as error:

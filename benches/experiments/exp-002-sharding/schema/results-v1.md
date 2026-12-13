@@ -220,11 +220,83 @@ observations use `"unavailable"`. This is distinct from a measured zero.
 The hard free-disk floor is at least 3 GiB. An optional available-memory
 floor is applied only when explicitly configured. There are no automatic
 thermal or performance cutoffs. The `SUSPEND` marker requests
-suspension without assigning a thermal threshold. The preferred primary
-free-space margin (10 GiB) and planning evidence budget (250 MiB) are
-provisional. Maximum retained bytes multiplied by 300 give a theoretical
-upper bound above that budget. The pilot must establish realistic
-retention and resource margins before primary authorization.
+suspension without assigning a thermal threshold. The preferred primary free-space margin (10 GiB) remains provisional.
+The pilot must establish realistic retention and resource margins before
+primary authorization.
+
+## Retained storage admission
+
+New campaign manifests include a frozen `storage_policy` object with
+`schema: "exp002-retained-storage-v1"` and a positive integer
+`budget_bytes`. The default is the plan's 250 MiB provisional evidence
+budget. A deliberate override can be chosen only at creation through
+`run.py smoke --evidence-budget-bytes N`. On resume,
+`--expect-evidence-budget-bytes N` verifies the original value.
+There is no in-place extension or deletion policy. The frozen plan
+and schedule keep their original identities. Both session boundaries
+bind `storage_policy_sha256`. New outcomes record `retained_raw_bytes`
+as a map from each stream filename and `resources.jsonl` to its logical
+byte length. Replay compares those lengths with the corresponding files
+after verification of the attempt checksums. Earlier results-v1
+campaigns lack these three additive fields and remain readable. An
+unfinished earlier campaign without a frozen budget cannot launch new
+attempts in this revision.
+
+The logical budget sums apparent byte lengths of all regular campaign
+files, including journals, seals, optional suspension marker, failed
+attempts and superseded generations. It is recalculated from the tree
+on each next-attempt admission and on resume. The separate allocated-byte
+observation sums `st_blocks * 512` for files and directories. Free disk
+comes from the output filesystem and changes independently of either
+total, including when other processes use the same device. The tree
+admits regular files and directories on the output device, with one
+link per file when observed at a boundary. No logical limit can
+guarantee physical allocation.
+
+| Reservation | Logical bytes |
+| --- | ---: |
+| Raw driver report | 3,145,728 |
+| Resource samples (256 × 65,536) | 16,777,216 |
+| Failure diagnostics (three other streams and outcome) | 262,144 |
+| Attempt metadata, checksums, two events and accepted-run row | 327,680 |
+| **Next attempt total** | **20,512,768** |
+| Terminal session event and seal | 131,072 |
+| Session-open event, if needed | 65,536 |
+| Group-replacement event, if needed | 65,536 |
+
+The logical check reserves a full attempt and required journal/seal
+headroom before launching children. Adoption of a replacement
+generation also requires admission for its first attempt. Subsequent
+attempts within that group are admitted separately. The physical check
+requires the configured floor plus the envelope, 1 MiB of slack, and
+32 filesystem allocation units. The live check at each telemetry
+boundary retains the unwritten portion of that envelope. Checks are
+observations. They do not reserve blocks against external writers,
+filesystem quotas, unavailable inodes, delayed allocation, copy-on-write
+metadata amplification or filesystem faults.
+
+At a sealed boundary insufficient space refuses the next session.
+During an open session, an admission failure between attempts publishes
+`storage_suspended` and seals without a new child launch, when physical
+publication remains possible. Free disk dropping during an attempt causes
+a resource-invalid attempt and owned cleanup under the existing
+replacement rules. Resume recalculates retained sizes and admits the
+next attempt afresh. A budget limit is immutable, so permanent budget
+exhaustion leaves an inspectable campaign that cannot make progress
+under that policy. External consumption can pass through the reserve
+between observations. A torn journal, missing seal, abrupt power loss
+or filesystem failure may still leave evidence requiring manual
+investigation.
+
+A 300-attempt all-maxima reservation would require about 5.73 GiB
+including attempt metadata but before session overhead or replacements.
+Admission instead reserves one worst-case attempt at a time under the
+frozen 250 MiB total. This keeps the full accepted 3 MiB report and
+16 MiB telemetry allowance and may stop a campaign before it finishes.
+At 5,098 bytes per sample and 40 samples per attempt, telemetry alone
+would use about 58.3 MiB over 300 attempts. This is a planning estimate.
+Actual retained sizes, replacement headroom and physical margins need
+pilot observations before authorizing the primary.
 
 ## Future timed authorization interface
 
