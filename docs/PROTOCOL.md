@@ -2,7 +2,7 @@
 
 ## Protocol Version
 
-FerriteKV v1 implements a bounded subset of RESP2.
+The M1 executable implements a bounded subset of RESP2.
 
 ## Accepted Request Format
 
@@ -45,28 +45,33 @@ untrusted byte stream.
 Unsupported commands are command-level errors and are handled above the
 protocol decoder.
 
-## Supported Commands
+## Implemented Commands
 
-- PING
-- ECHO
-- SET
-- GET
-- DEL
-- EXISTS
-- EXPIRE
-- TTL
-- DBSIZE
-- INFO
-- QUIT
-- AUTH
-- COMMAND
-- CONFIG GET
+Command names are case-insensitive. Arguments and bulk replies are
+binary-safe.
 
-Compatibility commands will have deliberately limited semantics.
+| Command | Arguments | Reply |
+| --- | --- | --- |
+| `PING` | Zero | Simple string `PONG` |
+| `PING` | One bulk argument | The argument as a bulk string |
+| `ECHO` | Exactly one bulk argument | The argument as a bulk string |
 
-## Responses
+Unsupported commands return `-ERR unsupported command\r\n`. Wrong
+argument counts return a command error. Command errors allow subsequent
+well-formed requests on the same connection.
 
-Responses use RESP2 types:
+## Planned v1 Functionality
+
+The roadmap includes `SET`, `GET`, `DEL`, `EXISTS`, `DBSIZE`, TTL
+commands (`EXPIRE` and `TTL`), authentication (`AUTH`), and limited
+support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`. Sharded
+storage, TTL expiration, eviction, and append-only persistence are
+also planned.
+
+## Encoder Response Types
+
+The encoder supports the following RESP2 types. The temporary M1
+commands emit simple strings, bulk strings, and errors.
 
 - Simple strings.
 - Errors.

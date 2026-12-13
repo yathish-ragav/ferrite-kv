@@ -320,11 +320,12 @@ mod tests {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let server = tokio::spawn(run(listener, config, shutdown_rx, |_stream, _peer| async {}));
-
+        let server = run(listener, config, shutdown_rx, |_stream, _peer| async {});
         shutdown_tx.send(true).unwrap();
 
-        let result = server.await.unwrap();
+        let result = timeout(Duration::from_secs(1), server)
+            .await
+            .expect("listener did not stop after shutdown was signalled");
 
         assert!(result.is_ok());
     }
@@ -345,7 +346,8 @@ mod tests {
         let handler_gate = Arc::new(Semaphore::new(0));
         let server_gate = Arc::clone(&handler_gate);
 
-        let server = tokio::spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
             let accepted_tx = accepted_tx.clone();
             let gate = Arc::clone(&server_gate);
 
@@ -356,14 +358,20 @@ mod tests {
             }
         }));
 
-        let first_client = TcpStream::connect(address).await.unwrap();
+        let first_client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("first client connect timed out")
+            .unwrap();
 
         timeout(Duration::from_secs(1), accepted_rx.recv())
             .await
             .expect("first connection was not admitted")
             .expect("handler channel closed");
 
-        let second_client = TcpStream::connect(address).await.unwrap();
+        let second_client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("second client connect timed out")
+            .unwrap();
 
         // The second TCP connection may enter the operating system's
         // backlog, but its handler must not be admitted yet.
@@ -387,9 +395,10 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
 
-        timeout(Duration::from_secs(1), server)
+        timeout(Duration::from_secs(1), tasks.join_next())
             .await
             .expect("server did not shut down")
+            .expect("listener task missing")
             .unwrap()
             .unwrap();
 
@@ -413,7 +422,8 @@ mod tests {
         let handler_gate = Arc::new(Semaphore::new(0));
         let server_gate = Arc::clone(&handler_gate);
 
-        let mut server = tokio::spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
             let started_tx = started_tx.clone();
             let gate = Arc::clone(&server_gate);
 
@@ -424,7 +434,10 @@ mod tests {
             }
         }));
 
-        let _client = TcpStream::connect(address).await.unwrap();
+        let _client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("client connect timed out")
+            .unwrap();
 
         timeout(Duration::from_secs(1), started_rx.recv())
             .await
@@ -435,7 +448,7 @@ mod tests {
 
         // The server must remain alive while the handler is active.
         assert!(
-            timeout(Duration::from_millis(100), &mut server)
+            timeout(Duration::from_millis(100), tasks.join_next())
                 .await
                 .is_err(),
             "server exited before the active handler finished"
@@ -444,9 +457,10 @@ mod tests {
         // Allow the active handler to finish within the grace period.
         handler_gate.add_permits(1);
 
-        timeout(Duration::from_secs(1), server)
+        timeout(Duration::from_secs(1), tasks.join_next())
             .await
             .expect("server did not finish after the handler completed")
+            .expect("listener task missing")
             .unwrap()
             .unwrap();
     }
@@ -519,7 +533,8 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (started_tx, mut started_rx) = mpsc::channel(1);
 
-        let server = tokio::spawn(run(listener, config, shutdown_rx, move |stream, _peer| {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run(listener, config, shutdown_rx, move |stream, _peer| {
             let started_tx = started_tx.clone();
             async move {
                 started_tx.send(()).await.unwrap();
@@ -540,9 +555,10 @@ mod tests {
         );
 
         shutdown_tx.send(true).unwrap();
-        timeout(Duration::from_secs(2), server)
+        timeout(Duration::from_secs(2), tasks.join_next())
             .await
             .expect("shutdown stalled while waiting for a connection permit")
+            .expect("listener task missing")
             .unwrap()
             .unwrap();
     }
@@ -571,7 +587,8 @@ mod tests {
         let handler_dropped = Arc::new(AtomicBool::new(false));
         let server_dropped = Arc::clone(&handler_dropped);
 
-        let server = tokio::spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run(listener, config, shutdown_rx, move |_stream, _peer| {
             let started_tx = started_tx.clone();
             let dropped = Arc::clone(&server_dropped);
 
@@ -584,7 +601,10 @@ mod tests {
             }
         }));
 
-        let _client = TcpStream::connect(address).await.unwrap();
+        let _client = timeout(Duration::from_secs(1), TcpStream::connect(address))
+            .await
+            .expect("client connect timed out")
+            .unwrap();
 
         timeout(Duration::from_secs(1), started_rx.recv())
             .await
@@ -593,9 +613,10 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
 
-        timeout(Duration::from_secs(2), server)
+        timeout(Duration::from_secs(2), tasks.join_next())
             .await
             .expect("forced shutdown did not finish")
+            .expect("listener task missing")
             .unwrap()
             .unwrap();
 
