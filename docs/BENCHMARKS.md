@@ -5,7 +5,13 @@
 Measure FerriteKV performance reproducibly and compare it with Redis
 under documented, comparable workloads.
 
-## Workloads
+## Recorded experiments
+
+- [EXP-001 — Impact of TCP_NODELAY on RESP2 PING pipelining throughput](../benches/experiments/exp-001-tcp-nodelay/README.md)
+  preserves the historical raw measurements, tested revisions, summary
+  statistics, and reproduction script for the loopback `PING` workload.
+
+## Planned workloads
 
 - GET-heavy.
 - SET-heavy.
