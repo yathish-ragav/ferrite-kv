@@ -110,6 +110,13 @@ does not measure how often they occur. Neither campaign covers all
 interleavings, proves liveness, measures physical memory or resolves
 [ENG-001](PERSISTENCE.md#open-question-for-adr-006). EXP-002 remains planned.
 
+### Task #016 Redis differential correctness
+
+The [M2 compatibility campaign](../tests/differential/README.md) records
+typed RESP2 comparisons against Redis 6.0.16, including three seeded
+workloads and full final-state checks per run. It provides command
+correctness evidence with no throughput or latency measurements.
+
 ## Planned EXP-002 — Storage synchronization
 
 The accepted Task #010 commit `ee85e02` is the historical single-map

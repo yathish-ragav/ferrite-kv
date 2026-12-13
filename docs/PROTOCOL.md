@@ -145,3 +145,13 @@ reply without undoing an applied mutation.
 
 Inline protocol and RESP3 are outside v1 scope.
 Full Redis command compatibility is not a goal.
+
+## Redis differential verification
+
+[Task #016](../tests/differential/README.md) exercised the seven M2 commands
+over RESP2 against Redis 6.0.16. Each of three isolated runs recorded 3,164
+exact typed matches, 10 command-specific wrong-arity matches, and two
+intentional differences. Redis accepts trailing `SET NX` and implements
+`TYPE`, which are outside FerriteKV's M2 command contract. The results
+cover the tested command cases and generated workloads within the limits
+above.
