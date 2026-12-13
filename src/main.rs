@@ -27,8 +27,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run_server() -> Result<(), FerriteError> {
-    let config =
-        ServerConfig::from_bind_override(std::env::var_os("FERRITE_BIND_ADDR").as_deref())?;
+    let config = ServerConfig::from_overrides(
+        std::env::var_os("FERRITE_BIND_ADDR").as_deref(),
+        std::env::var_os("FERRITE_SHARD_COUNT").as_deref(),
+    )?;
     let store = Arc::new(
         Store::with_shard_count(config.storage_limits, config.storage_shards)
             .map_err(ConfigError::Storage)?,

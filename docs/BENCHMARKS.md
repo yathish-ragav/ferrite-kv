@@ -11,6 +11,11 @@ under documented, comparable workloads.
   preserves the historical raw measurements, tested revisions, summary
   statistics, and reproduction script for the loopback `PING` workload.
 
+For EXP-001 reproduction, use the recorded server revisions and clear
+`FERRITE_SHARD_COUNT` in the shell that launches the servers, for example
+with `unset FERRITE_SHARD_COUNT`. The reproduction script benchmarks an
+already-running server. The historical revisions predate the selector.
+
 ## Concurrent correctness baseline
 
 Task #013 adds correctness checks against the accepted Task #012 single-lock
@@ -128,11 +133,12 @@ accounting mutex and checks SET admission twice. Treat historical comparisons
 separately from comparisons across shard counts in the same revision.
 
 Compare 1, 4, 16 and 64 shards with one build. Library callers can select
-the count through `Store::with_shard_count`. A separately approved executable
-startup selector is a prerequisite for varying the count in end-to-end
-EXP-002 runs. The executable currently uses 16. Keep the protocol, executor,
-hardware, OS, binary, dataset, workload generator, concurrency and pipeline
-depth fixed within each comparison. Repeat trials with fresh stores and
+the count through `Store::with_shard_count`. For an end-to-end run,
+set `FERRITE_SHARD_COUNT` before launch and verify the effective
+`storage_shards` in the accept-loop startup event. The default is 16.
+Keep the protocol, executor, hardware, OS, binary, dataset, workload
+generator, concurrency and pipeline depth fixed within each comparison.
+Repeat trials with fresh stores and
 balance run order. A fixed workload seed reproduces logical keys but each
 store randomizes routing, so hot keys may share different shards across
 trials. Preserve the workloads and report variability across placements.
@@ -152,7 +158,9 @@ boundary.
 - End-to-end TCP runs include sockets, decoding, parsing, execution,
   encoding and response delivery. Record client behavior and pipeline depth.
 
-No EXP-002 measurements exist yet.
+EXP-002 remains unexecuted. Selector verification establishes no shard-count
+performance ranking. [ENG-001](PERSISTENCE.md#open-question-for-adr-006)
+remains open for M4.
 
 ## Planned workloads
 

@@ -25,6 +25,11 @@ a validated `ShardCount` from 1 through 64, including non-powers of two.
 from `storage_limits`. The executable uses the default. Construction reserves
 the fixed shard vector fallibly and leaves individual maps empty.
 
+Task #017B1 exposes the existing count through the startup-only
+`FERRITE_SHARD_COUNT` setting. The executable defaults to 16 and uses
+the validated configuration for both store construction and startup
+metadata. See the [runtime configuration contract](../ARCHITECTURE.md#runtime).
+
 Each shard has a Tokio mutex and an independently randomized standard
 map. A separate store-owned `RandomState` hashes byte slices. Modulo the
 fixed shard count gives a stable placement without requiring powers of

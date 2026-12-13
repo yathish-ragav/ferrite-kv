@@ -20,6 +20,13 @@ available port from the OS. The startup log reports the bound address,
 and `RUST_LOG` controls logging. Local clients can connect without
 credentials. See the [security policy](docs/SECURITY.md).
 
+Set `FERRITE_SHARD_COUNT` at startup to select 1 through 64 storage shards.
+The default is 16. Use ASCII decimal digits with a nonzero first digit
+(`[1-9][0-9]*`), including non-power-of-two counts such as `3`. An invalid
+value produces a configuration error on stderr and exits with status 1
+before the server binds. The `TCP accept loop started` event reports the
+effective count as `storage_shards`.
+
 After confirming the startup log shows FerriteKV on port 6379, try these
 commands in another terminal with `redis-cli`. Substitute the logged port
 if you selected a different one. Each invocation opens a new connection.
@@ -52,9 +59,9 @@ redis-cli -p 6379 GET ferrite                # (nil)
 
 ## Storage and compatibility
 
-The executable starts with 16 fixed shards. Each shard has a Tokio mutex.
-Multi-key commands lock all required shards in ascending order. A separate
-mutex protects exact global accounting and supplies `DBSIZE`. The shared
+Each shard has a Tokio mutex. Multi-key commands lock all required shards
+in ascending order. A separate mutex protects exact global accounting
+and supplies `DBSIZE`. The shared
 defaults are 100,000 entries and 64 MiB of live key and value bytes.
 Concurrent SET preparation, retained snapshots, buffers, map capacity and
 allocator overhead can raise RSS above this logical payload limit.
@@ -65,7 +72,7 @@ Library users can pass `ServerConfig::storage_limits` and
 `ServerConfig::storage_shards` to `Store::with_shard_count`. Construct a
 `ShardCount` with `ShardCount::new(n)` for any integer from 1 through 64.
 `Store::new(limits)` uses 16. The shard count is fixed for the store lifetime.
-The executable has no shard-count override.
+FerriteKV has no runtime resharding or production hash-seed override.
 
 This is a limited Redis-compatible command subset. Clients that require
 other commands such as `COMMAND` or `CONFIG` may fail.

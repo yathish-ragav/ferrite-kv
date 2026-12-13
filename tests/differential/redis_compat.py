@@ -335,6 +335,7 @@ def server(name, executable, report):
                 "--databases", "1", "--daemonize", "no", "--supervised", "no",
             ]
         else:
+            env.pop("FERRITE_SHARD_COUNT", None)
             env.update(FERRITE_BIND_ADDR=f"{LOOPBACK}:0", RUST_LOG="info", NO_COLOR="1")
 
         child = subprocess.Popen(args, cwd=directory, env=env, stdout=subprocess.PIPE,

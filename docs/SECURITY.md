@@ -101,8 +101,11 @@ at most one operation per connection at a time (256 connections by
 default). Shutdown cancels queued waiters. Storage releases all guards
 before encoding and writing. The server validates both positive storage
 limits before bind. The validated shard count is fixed at construction
-and ranges from 1 through 64. Embedders supplying a store to the handler
-must construct it with the intended topology and limits. See
+and ranges from 1 through 64. On executable startup, an invalid
+`FERRITE_SHARD_COUNT`, including a non-Unicode value, produces a static
+configuration error without echoing the value and exits with status 1
+before store allocation or network binding. Embedders supplying a store
+to the handler must construct it with the intended topology and limits. See
 [response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Persistence

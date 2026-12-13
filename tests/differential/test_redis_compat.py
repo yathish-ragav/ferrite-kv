@@ -115,6 +115,28 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(compat.EnvironmentFailure, "deadline expired"):
             client.receive(time.monotonic() - 1)
 
+    def test_ferrite_launch_removes_inherited_shard_override(self):
+        inherited = {"FERRITE_SHARD_COUNT": "invalid", "FERRITE_BIND_ADDR": "inherited"}
+        report = compat.Report()
+        startup = b"TCP accept loop started address=127.0.0.1:12345 max_connections=256 storage_shards=16\n"
+        with (
+            patch.object(compat, "os") as environment,
+            patch.object(compat.subprocess, "Popen") as launch,
+            patch.object(compat, "readiness", side_effect=lambda child, name, marker: marker.search(startup)),
+            patch.object(compat, "stop"),
+        ):
+            environment.environ = inherited
+            with compat.server("ferrite", "/ferrite-kv", report) as (_, _, port):
+                self.assertEqual(port, 12345)
+
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args, (["/ferrite-kv"],))
+        self.assertEqual(
+            launch.call_args.kwargs["env"],
+            {"FERRITE_BIND_ADDR": "127.0.0.1:0", "RUST_LOG": "info", "NO_COLOR": "1"},
+        )
+        self.assertEqual(inherited["FERRITE_SHARD_COUNT"], "invalid")
+
     def test_cli_reports_discrepancies_and_harness_failures_with_nonzero_exit(self):
         for failure, category in (
             (compat.Discrepancy({"case": "changed"}), "D"),

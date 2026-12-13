@@ -60,6 +60,7 @@ where
     info!(
         address = %local_addr,
         max_connections = config.max_connections,
+        storage_shards = config.storage_shards.get(),
         "TCP accept loop started"
     );
 

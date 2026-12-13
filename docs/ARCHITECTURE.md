@@ -24,8 +24,13 @@ The executable starts a Tokio multi-thread runtime, initializes tracing
 with `RUST_LOG`, and validates the server configuration. The optional
 `FERRITE_BIND_ADDR` environment variable accepts an IPv4 or IPv6 loopback
 socket address and defaults to `127.0.0.1:6379`. Port zero requests a port
-from the OS. Invalid configuration, signal registration failures, and
-bind failures produce an error on stderr and a nonzero exit status.
+from the OS. Startup validates the bind override first, then the optional
+`FERRITE_SHARD_COUNT`. The shard override accepts ASCII decimal strings
+matching `[1-9][0-9]*` with numeric values from 1 through 64, including
+non-powers of two. It defaults to 16 when absent. Invalid configuration
+exits with status 1 and a static diagnostic on stderr before allocating the
+store, registering shutdown signals or binding. Signal registration and
+bind failures also report an error on stderr and exit with status 1.
 
 After validation the executable constructs one `Arc<Store>` from
 `ServerConfig::storage_limits` and `ServerConfig::storage_shards` before
@@ -40,7 +45,9 @@ servers have separate maps. Dropping the last handle releases the store.
 Startup registers SIGINT and SIGTERM handlers on Unix and a Ctrl+C
 handler on Windows before binding. The executable binds through the
 server listener, which logs the actual address and starts the bounded
-accept loop with the RESP2 connection handler.
+accept loop with the RESP2 connection handler. The `TCP accept loop started`
+event records the address, `max_connections` and the configured
+`storage_shards` used to construct the store.
 
 Network operations must not unnecessarily block runtime workers.
 Storage synchronization must use narrow critical sections.
@@ -130,9 +137,10 @@ Tokio mutex protecting a private, independently randomized
 same implementation, including for one shard. There is no resharding.
 
 One store-owned `RandomState` hashes each binary key as a byte slice.
-The hash modulo the shard count selects the same shard throughout the
-store lifetime. Map lookup hashes the key independently. Equality is
-case-sensitive and empty keys and values are valid.
+There is no production hash-seed override. The hash modulo the shard
+count selects the same shard throughout the store lifetime. Map lookup
+hashes the key independently. Equality is case-sensitive and empty keys
+and values are valid.
 
 The lock order is ascending shard index followed by the accounting mutex.
 DEL and EXISTS build a `u64` mask of distinct indexes and acquire the

@@ -55,6 +55,8 @@ checkout.
 
 Each campaign starts four fresh pairs of children, one for the explicit
 cases and one per seed, with separate temporary working directories.
+The runner removes `FERRITE_SHARD_COUNT` from each FerriteKV child's
+environment so the campaign always uses the default 16-shard topology.
 FerriteKV logs its OS-assigned IPv4 loopback port. Redis 6 requires a
 concrete port, so the runner reserves a free loopback port and releases it
 immediately before launch. The runner waits for its own Redis process's
@@ -179,6 +181,29 @@ All 13 harness self-tests passed under optimized Python. The three
 generated request digests and final database sizes matched the original
 results above. This records the new executable identity without attributing
 it to the earlier Task #016 campaigns.
+
+## Task #017B1 selector regression
+
+One complete correctness campaign ran with
+`FERRITE_SHARD_COUNT=invalid` in the parent environment. It used Redis
+6.0.16 (build `d6ed09173b889769`) via the extracted `redis-server` symlink.
+The harness reaped four FerriteKV and four Redis children cleanly.
+
+| A | B | C | D | E | Total |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,164 | 10 | 2 | 0 | 0 | 3,176 |
+
+All generator digests and final database sizes matched the original
+results. The final entries digests and per-command counts also matched
+the Task #016A reports. All 14 optimized Python self-tests passed both
+with the normal environment and with the invalid inherited selector.
+
+The locked offline release build used the Task #017B1 working tree based on
+`21ec5d1059908ecd2a13b67af4afc3ad43f65a9a`. The campaign report records
+that base revision, the resolved executable path
+`/tmp/ferrite-kv-task016-target/release/ferrite-kv` and its independently
+verified SHA-256
+`a26716fab95e36ea75ff97956db548da32628b1267630e197e20b59c5962bf1d`.
 
 ## References
 
