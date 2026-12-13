@@ -18,6 +18,9 @@ pub struct ServerConfig {
     /// Maximum time allowed to complete an incoming request frame.
     pub frame_assembly_timeout: Duration,
 
+    /// Maximum time allowed to write one complete response.
+    pub response_write_timeout: Duration,
+
     /// Maximum time allowed for graceful server shutdown.
     pub shutdown_grace_period: Duration,
 }
@@ -29,6 +32,7 @@ impl Default for ServerConfig {
             max_connections: 256,
             idle_timeout: Duration::from_secs(300),
             frame_assembly_timeout: Duration::from_secs(15),
+            response_write_timeout: Duration::from_secs(15),
             shutdown_grace_period: Duration::from_secs(10),
         }
     }
@@ -42,6 +46,7 @@ pub enum ConfigError {
     MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
     ZeroFrameAssemblyTimeout,
+    ZeroResponseWriteTimeout,
     ZeroShutdownGracePeriod,
 }
 
@@ -61,6 +66,7 @@ impl std::fmt::Display for ConfigError {
             }
             Self::ZeroIdleTimeout => "idle timeout must be greater than zero",
             Self::ZeroFrameAssemblyTimeout => "frame assembly timeout must be greater than zero",
+            Self::ZeroResponseWriteTimeout => "response write timeout must be greater than zero",
             Self::ZeroShutdownGracePeriod => "shutdown grace period must be greater than zero",
         };
 
@@ -96,6 +102,10 @@ impl ServerConfig {
             return Err(ConfigError::ZeroFrameAssemblyTimeout);
         }
 
+        if self.response_write_timeout.is_zero() {
+            return Err(ConfigError::ZeroResponseWriteTimeout);
+        }
+
         if self.shutdown_grace_period.is_zero() {
             return Err(ConfigError::ZeroShutdownGracePeriod);
         }
@@ -110,7 +120,9 @@ mod tests {
 
     #[test]
     fn default_configuration_is_valid() {
-        assert!(ServerConfig::default().validate().is_ok());
+        let config = ServerConfig::default();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.response_write_timeout, Duration::from_secs(15));
     }
 
     #[test]
@@ -181,6 +193,11 @@ mod tests {
             ..ServerConfig::default()
         };
 
+        let write_config = ServerConfig {
+            response_write_timeout: Duration::ZERO,
+            ..ServerConfig::default()
+        };
+
         let shutdown_config = ServerConfig {
             shutdown_grace_period: Duration::ZERO,
             ..ServerConfig::default()
@@ -191,6 +208,11 @@ mod tests {
         assert_eq!(
             frame_config.validate(),
             Err(ConfigError::ZeroFrameAssemblyTimeout)
+        );
+
+        assert_eq!(
+            write_config.validate(),
+            Err(ConfigError::ZeroResponseWriteTimeout)
         );
 
         assert_eq!(

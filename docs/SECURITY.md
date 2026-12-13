@@ -29,6 +29,21 @@ array elements, connections, buffers and relevant queues.
 
 Timeouts and backpressure must be implemented where appropriate.
 
+The RESP2 connection handler reads at most 8 KiB at a time, further capped
+by the remaining space within the decoder's 2 MiB frame limit. The decoder
+retains incomplete frame bytes and consumes complete frames individually.
+The input backing allocation is capped at the frame limit, with temporary
+overlap during growth. The decoder copies argument payloads within the
+frame limit. Response encoding uses the encoder's 2 MiB wire limit and
+bounded temporary storage. The handler keeps one response buffer and lets
+the operating system apply socket backpressure.
+
+The idle, frame assembly and response write timeouts default to 300, 15
+and 15 seconds, respectively. Timeouts close the connection. Terminal
+framing errors may receive a bounded static error before closure. The
+handler closes the socket when shutdown is signalled or the watch channel
+closes, including during a partially completed response write.
+
 On shutdown, the server closes its listening socket before draining
 active connection handlers. After the configured grace period, it
 requests cancellation of remaining handlers and waits for their tasks
