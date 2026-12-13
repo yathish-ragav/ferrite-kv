@@ -52,22 +52,30 @@ redis-cli -p 6379 GET ferrite                # (nil)
 
 ## Storage and compatibility
 
-One Tokio mutex protects all entries and accounting. The executable uses
-the provisional defaults of 100,000 entries and 64 MiB of live key and
-value bytes. Library users can set `ServerConfig::storage_limits` before
-startup. These logical limits exclude buffers, snapshots and allocator
-overhead, so RSS can be higher. A rejected overwrite leaves the old value
-intact. A lost reply can leave a completed mutation in place.
+The executable starts with 16 fixed shards. Each shard has a Tokio mutex.
+Multi-key commands lock all required shards in ascending order. A separate
+mutex protects exact global accounting and supplies `DBSIZE`. The shared
+defaults are 100,000 entries and 64 MiB of live key and value bytes.
+Concurrent SET preparation, retained snapshots, buffers, map capacity and
+allocator overhead can raise RSS above this logical payload limit.
+A rejected overwrite leaves the old value intact. A lost reply can leave
+a completed mutation in place.
+
+Library users can pass `ServerConfig::storage_limits` and
+`ServerConfig::storage_shards` to `Store::with_shard_count`. Construct a
+`ShardCount` with `ShardCount::new(n)` for any integer from 1 through 64.
+`Store::new(limits)` uses 16. The shard count is fixed for the store lifetime.
+The executable has no shard-count override.
 
 This is a limited Redis-compatible command subset. Clients that require
 other commands such as `COMMAND` or `CONFIG` may fail.
 
 ## Planned for v1
 
-The roadmap includes sharded in-memory storage,
-authentication, TTL expiration, approximate memory accounting and sampled
-LRU eviction, and append-only persistence with configurable durability
-and crash recovery. See the [persistence design](docs/PERSISTENCE.md).
+The roadmap includes authentication, TTL expiration, approximate memory
+accounting and sampled LRU eviction, and append-only persistence with
+configurable durability and crash recovery. See the
+[persistence design](docs/PERSISTENCE.md).
 
 ## Benchmarks
 

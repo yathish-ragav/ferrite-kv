@@ -104,7 +104,7 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 ## Planned v1 Functionality
 
 The roadmap includes TTL commands (`EXPIRE` and `TTL`), authentication
-(`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`. Sharded storage,
+(`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`.
 TTL expiration, eviction, and append-only persistence are also planned.
 
 ## Encoder Response Types

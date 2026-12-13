@@ -6,7 +6,7 @@ use ferrite_kv::config::{ConfigError, ServerConfig};
 use ferrite_kv::error::FerriteError;
 use ferrite_kv::protocol::{DecoderLimits, EncoderLimits};
 use ferrite_kv::server::{connection::handle_connection, listener};
-use ferrite_kv::storage::{StorageError, StorageLimits, Store};
+use ferrite_kv::storage::{ShardCount, StorageError, StorageLimits, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
@@ -42,7 +42,9 @@ impl Connection {
         receiver: watch::Receiver<bool>,
     ) -> Self {
         let (server, _) = within(listener.accept()).await.unwrap();
-        let store = Arc::new(Store::new(config.storage_limits).unwrap());
+        let store = Arc::new(
+            Store::with_shard_count(config.storage_limits, config.storage_shards).unwrap(),
+        );
         let task = tokio::spawn(handle_connection(server, config, store, receiver));
         Self {
             client,
@@ -380,7 +382,8 @@ async fn start_server(
     let address = socket.local_addr().unwrap();
     let (shutdown, receiver) = watch::channel(false);
     let listener_receiver = receiver.clone();
-    let store = Arc::new(Store::new(config.storage_limits).unwrap());
+    let store =
+        Arc::new(Store::with_shard_count(config.storage_limits, config.storage_shards).unwrap());
     let handler_config = config.clone();
     let server = tokio::spawn(listener::run(
         socket,
@@ -434,7 +437,21 @@ async fn command(stream: &mut TcpStream, args: &[&[u8]], expected: &[u8]) {
 
 #[tokio::test]
 async fn mixed_pipeline_preserves_binary_keys_order_and_duplicate_counts() {
-    let mut conn = Connection::open(ServerConfig::default()).await;
+    for storage_shards in [
+        ShardCount::default(),
+        ShardCount::new(1).unwrap(),
+        ShardCount::new(64).unwrap(),
+    ] {
+        check_mixed_pipeline(ServerConfig {
+            storage_shards,
+            ..ServerConfig::default()
+        })
+        .await;
+    }
+}
+
+async fn check_mixed_pipeline(config: ServerConfig) {
+    let mut conn = Connection::open(config).await;
     let key = b"K\x00\xff";
     let pipeline = [
         request(&[b"sEt", key, b"\xff\r\n\0"]),
@@ -528,7 +545,8 @@ async fn maximum_network_bulk_fits_ping_echo_and_get_with_framing() {
 #[tokio::test]
 async fn unencodable_external_value_closes_without_partial_reply_or_later_mutation() {
     let config = ServerConfig::default();
-    let store = Arc::new(Store::new(config.storage_limits).unwrap());
+    let store =
+        Arc::new(Store::with_shard_count(config.storage_limits, config.storage_shards).unwrap());
     let value = vec![0xff; EncoderLimits::default().max_response_bytes];
     within(store.set(b"k", &value)).await.unwrap();
     let listener = within(TcpListener::bind("127.0.0.1:0")).await.unwrap();

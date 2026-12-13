@@ -29,7 +29,10 @@ async fn main() -> ExitCode {
 async fn run_server() -> Result<(), FerriteError> {
     let config =
         ServerConfig::from_bind_override(std::env::var_os("FERRITE_BIND_ADDR").as_deref())?;
-    let store = Arc::new(Store::new(config.storage_limits).map_err(ConfigError::Storage)?);
+    let store = Arc::new(
+        Store::with_shard_count(config.storage_limits, config.storage_shards)
+            .map_err(ConfigError::Storage)?,
+    );
     // Register before binding, since bind logs the actual address.
     let signal = shutdown_signal().map_err(|error| {
         io::Error::new(

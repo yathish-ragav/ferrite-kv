@@ -49,7 +49,10 @@ are individually plausible but incompatible in one execution.
 
 See [the architecture guide](ARCHITECTURE.md#task-013-concurrency-verification)
 for TCP and cancellation coverage. Only completed storage calls enter
-the search. Finite observations give bounded linearizability evidence.
+the search. Task #014B runs each history with 1, 16 and 64 shards.
+`cargo test --locked sharding::` selects the additional focused tests
+including controlled key placement and progress with a held shard.
+Finite observations give bounded linearizability evidence.
 Schedules are not exhaustively explored. Passing tests provide no formal
 proof of linearizability, starvation freedom or deadlock freedom.
 The tests do not inject allocator failures.
@@ -58,15 +61,28 @@ The tests do not inject allocator failures.
 
 The accepted Task #010 commit `ee85e02` is the historical single-map
 library storage reference. Task #011 (`14d315a`) added typed command
-execution. Task #012 established the first integrated M2 TCP execution
-path. Future comparisons should use one and multiple shards in the same
-revision to separate routing and coordination costs from revision changes.
+execution. Task #012 (`98bead6`) established the integrated single-lock
+TCP path and Task #013 (`48f8bdd`) its concurrency verification checkpoint.
+The Task #014B one-shard control still routes keys, takes a separate
+accounting mutex and checks SET admission twice. Treat historical comparisons
+separately from comparisons across shard counts in the same revision.
+
+Compare 1, 4, 16 and 64 shards with one build. Library callers can select
+the count through `Store::with_shard_count`. A separately approved executable
+startup selector is a prerequisite for varying the count in end-to-end
+EXP-002 runs. The executable currently uses 16. Keep the protocol, executor,
+hardware, OS, binary, dataset, workload generator, concurrency and pipeline
+depth fixed within each comparison. Repeat trials with fresh stores and
+balance run order. A fixed workload seed reproduces logical keys but each
+store randomizes routing, so hot keys may share different shards across
+trials. Preserve the workloads and report variability across placements.
+Keep production hashing randomized.
 
 Hold the ownership policy, admission checks, limits and Tokio runtime
 configuration constant. Record worker count, mutex type, key skew, key
 and value sizes, insert versus overwrite mix, multi-key frequency and
-rejection rate. Copying new keys and values under the lock, map growth,
-global accounting and retained GET handles can affect contention and
+rejection rate. Routing and map hashing, copying under a shard guard,
+map growth, global accounting and retained GET handles can affect contention and
 memory use. Record any changes to those factors and the measurement
 boundary.
 

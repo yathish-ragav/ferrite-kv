@@ -1,10 +1,11 @@
 # ADR-005 — Bounded storage admission
 
-**Implemented for M2.** `ServerConfig::storage_limits` and `Store::new`
-share validation. The executable uses the provisional defaults. Embedders
-can set limits programmatically. All clients share both ceilings.
+**Implemented for M2 and extended in Task #014B.**
+`ServerConfig::storage_limits` and both store constructors share validation.
+The executable uses the provisional defaults. Embedders can set limits
+programmatically. All clients share both ceilings.
 
-## Decision
+## Original single-lock decision
 
 `Store::new` requires positive `usize` limits. Zero is invalid for either
 bound to avoid ambiguity between disabled storage and unlimited capacity.
@@ -25,6 +26,29 @@ for new entries and fallible buffer reservations for retained payloads.
 All fallible steps precede logical mutation. A failure can leave spare map
 capacity but preserves entries and accounting. There is no eviction.
 Sharding must maintain both limits across all writers and shards.
+
+## Task #014B decision
+
+A single Tokio mutex protects the authoritative committed entry and
+logical payload totals across all shards. The entry count equals the sum
+of map lengths. There are no per-shard quotas or secondary payload counters.
+DEL subtracts actual stored charges on each successful removal and publishes
+one pair of totals for the entire batch.
+
+SET inspects the key under its shard and keeps that guard through commitment.
+Check admission under accounting, checking entries before bytes on insertion.
+On success release accounting while reserving map space and copying a new
+pair or just the replacement value. Other shards may commit in this interval.
+Reacquire accounting and recompute the full decision with fresh totals,
+including after a reportable preparation failure. A deterministic rejection
+takes precedence. If admission still succeeds, return any reservation error
+or apply the prepared change and publish both counters without suspension.
+
+Neither check reserves future capacity. Cancellation or rejection can leave
+spare buckets. Concurrent preparation can temporarily exceed the committed
+payload limit in physical memory. See [resource limits](../SECURITY.md#library-commands-and-storage).
+The first check cannot authorize a future durable append. ENG-001 remains
+open under the [persistence contract](../PERSISTENCE.md#open-question-for-adr-006).
 
 ## Rationale and checks
 

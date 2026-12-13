@@ -8,7 +8,7 @@ use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 
 use super::{check_usage, within};
-use crate::storage::{StorageError, StorageLimits, Store};
+use crate::storage::{ShardCount, StorageError, StorageLimits, Store};
 use checker::{Entries, MAX_OPS, Op, Op::*, Record, Reply};
 
 async fn observe(db: &Store, clock: &AtomicUsize, op: Op) -> Record {
@@ -36,10 +36,22 @@ async fn observe(db: &Store, clock: &AtomicUsize, op: Op) -> Record {
     }
 }
 
-async fn run(limits: StorageLimits, initial: Entries, clients: Vec<Vec<Op>>) {
+async fn run(limits: StorageLimits, initial: Entries, clients: impl Fn() -> Vec<Vec<Op>>) {
+    for count in [1, 16, 64] {
+        let shards = ShardCount::new(count).unwrap();
+        run_once(limits, initial.clone(), clients(), shards).await;
+    }
+}
+
+async fn run_once(
+    limits: StorageLimits,
+    initial: Entries,
+    clients: Vec<Vec<Op>>,
+    shards: ShardCount,
+) {
     let count: usize = clients.iter().map(Vec::len).sum();
     assert!((1..=MAX_OPS).contains(&count) && clients.iter().all(|ops| !ops.is_empty()));
-    let db = Arc::new(Store::new(limits).unwrap());
+    let db = Arc::new(Store::with_shard_count(limits, shards).unwrap());
     for (key, value) in &initial {
         db.set(key, value).await.unwrap();
     }
@@ -85,7 +97,7 @@ async fn run(limits: StorageLimits, initial: Entries, clients: Vec<Vec<Op>>) {
     check_usage(&db, observed.len(), checker::payload(&observed)).await;
     assert!(
         checker::admits(limits, &initial, &history, &observed),
-        "no legal ordering for {limits:?}, {initial:?}, {history:?}, {observed:?}"
+        "no legal ordering for {shards:?}, {limits:?}, {initial:?}, {history:?}, {observed:?}"
     );
 }
 
@@ -103,11 +115,13 @@ async fn conflicting_binary_writes_and_snapshots() {
     within(run(
         limits(2, 16),
         Entries::from([(other, Bytes::new())]),
-        vec![
-            vec![Set(key, b"\xff\0"), Get(key)],
-            vec![Set(key, b"\0long\r\n\xfe"), Get(key)],
-            vec![Get(key), Get(b"k\0\xff"), DbSize],
-        ],
+        || {
+            vec![
+                vec![Set(key, b"\xff\0"), Get(key)],
+                vec![Set(key, b"\0long\r\n\xfe"), Get(key)],
+                vec![Get(key), Get(b"k\0\xff"), DbSize],
+            ]
+        },
     ))
     .await;
 }
@@ -118,16 +132,18 @@ async fn snapshots_survive_replacement_and_delete_of_empty_key() {
     within(run(
         limits(1, 2),
         Entries::from([(Bytes::new(), Bytes::new())]),
-        vec![
+        || {
             vec![
-                Get(b""),
-                Set(b"", b"\xff\0"),
-                Get(b""),
-                Del(vec![Bytes::new(), Bytes::new()]),
-                Get(b""),
-            ],
-            vec![Get(b""), Get(b"")],
-        ],
+                vec![
+                    Get(b""),
+                    Set(b"", b"\xff\0"),
+                    Get(b""),
+                    Del(vec![Bytes::new(), Bytes::new()]),
+                    Get(b""),
+                ],
+                vec![Get(b""), Get(b"")],
+            ]
+        },
     ))
     .await;
 }
@@ -152,16 +168,14 @@ async fn intersecting_deletes_and_duplicate_exists_are_atomic() {
             "c".into(),
         ])
     };
-    within(run(
-        limits(3, 6),
-        initial,
+    within(run(limits(3, 6), initial, || {
         vec![
             vec![Del(vec!["a".into(), "b".into(), "b".into()])],
             vec![Del(vec!["c".into(), "b".into()])],
             vec![snapshot(), DbSize, snapshot()],
             vec![Get(b"b")],
-        ],
-    ))
+        ]
+    }))
     .await;
 }
 
@@ -169,16 +183,14 @@ async fn intersecting_deletes_and_duplicate_exists_are_atomic() {
 async fn duplicate_delete_releases_capacity_for_exactly_one_insert() {
     for limits in [limits(2, 10), limits(3, 5)] {
         let initial = Entries::from([("a".into(), "1".into()), ("b".into(), "22".into())]);
-        within(run(
-            limits,
-            initial,
+        within(run(limits, initial, || {
             vec![
                 vec![Del(vec!["a".into(), "a".into()]), Set(b"c", b"3")],
                 vec![Set(b"d", b"4"), DbSize],
                 vec![Set(b"b", b"\0\xff")],
                 vec![DbSize, Exists(vec!["a".into(), "c".into(), "d".into()])],
-            ],
-        ))
+            ]
+        }))
         .await;
     }
 }
@@ -190,15 +202,13 @@ async fn shrinking_growing_and_rejected_overwrites_share_a_full_budget() {
         ("b".into(), Bytes::new()),
         ("x".into(), "old".into()),
     ]);
-    within(run(
-        limits(4, 10),
-        initial,
+    within(run(limits(4, 10), initial, || {
         vec![
             vec![Set(b"a", b""), Set(b"b", b"\0\xff")],
             vec![Set(b"b", b"1234"), Get(b"b")],
             vec![Set(b"x", b"0123456789"), Get(b"x")],
             vec![Set(b"", b"")],
-        ],
-    ))
+        ]
+    }))
     .await;
 }

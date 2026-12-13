@@ -28,8 +28,10 @@ from the OS. Invalid configuration, signal registration failures, and
 bind failures produce an error on stderr and a nonzero exit status.
 
 After validation the executable constructs one `Arc<Store>` from
-`ServerConfig::storage_limits` before binding. Configuration validation
-and store construction use the same positive-limit check. The listener's
+`ServerConfig::storage_limits` and `ServerConfig::storage_shards` before
+binding. Configuration validation and store construction use the same
+positive-limit check. The private representation of `ShardCount` restricts
+the programmatic setting to 1 through 64, with a default of 16. The listener's
 handler closure owns the shared handle and clones it once per admitted
 connection. Each command borrows that store. Closing one connection leaves
 the database available to others, including new clients. Independent
@@ -59,9 +61,10 @@ serve loop, including execution. An already true value or channel closure
 stops the handler. It also checks between requests and before executing
 a parsed command. If shutdown and a queued lock are both ready when polled,
 shutdown wins and dropping the waiter leaves storage unchanged. A signal
-arriving after the check can race a ready operation. Once the operation holds
-the lock, it completes synchronously, including accounting, before
-cancellation can take effect. No execution task or separate execution deadline is needed.
+arriving after the check can race a ready operation. A waiter may already
+hold some shards or a prepared SET. Dropping it releases guards and temporary
+buffers. No other task continues its work. Once a mutation begins it
+completes synchronously, including accounting, before cancellation can take effect.
 
 The listener allows a default 10-second grace period for handlers to
 exit, then aborts and joins any remaining tasks. Tokio cancellation
@@ -111,7 +114,7 @@ key and value bytes and leaves normalization to storage. See
 [ADR-001](adr/001-command-boundaries.md) and [ADR-002](adr/002-binary-ownership.md).
 
 Storage calls are the executor's only suspension points. Storage releases
-its guard before the executor constructs the response. Dropping a command
+its guards before the executor constructs the response. Dropping a command
 future while it waits for storage leaves the data and accounting intact.
 Once a mutation is applied, it remains applied even if the response is
 discarded. Response construction, encoding and a complete socket write are
@@ -120,34 +123,52 @@ the reply. See [response limits](PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Storage
 
-The library provides a bounded single-lock `storage::Store`. Each instance
-owns a private `HashMap<Bytes, Entry>` with standard randomized hashing.
-Each entry holds an immutable `Bytes` value. One Tokio mutex protects the
-map and its logical payload counter.
+Each `storage::Store` owns a fixed vector of shards. A shard contains one
+Tokio mutex protecting a private, independently randomized
+`HashMap<Bytes, Entry>`. Each entry holds an immutable `Bytes` value.
+`Store::new(limits)` and `Store::with_shard_count(limits, count)` use the
+same implementation, including for one shard. There is no resharding.
 
-Keys use case-sensitive byte equality. Empty keys and values are valid.
+One store-owned `RandomState` hashes each binary key as a byte slice.
+The hash modulo the shard count selects the same shard throughout the
+store lifetime. Map lookup hashes the key independently. Equality is
+case-sensitive and empty keys and values are valid.
 
-| Operation | Behavior under the lock |
+The lock order is ascending shard index followed by the accounting mutex.
+DEL and EXISTS build a `u64` mask of distinct indexes and acquire the
+lowest remaining bit first. A fixed array holds guards by shard index.
+The operations route the original arguments again while all required
+shards are held. No path holding accounting waits for a shard.
+
+| Operation | Protected effect or observation |
 | --- | --- |
-| GET | Clone the value handle, returning `None` only for a missing key. |
-| SET | Admit and copy a new pair or replace only the value of an existing key. |
-| DEL | Remove present keys and count actual removals. Repeated or missing keys add nothing. |
-| EXISTS | Count every present argument, including repetitions. |
-| DBSIZE | Read the exact map length. |
+| GET | Clone the value handle under one shard, returning `None` only for a missing key. |
+| SET | Retain one shard through both accounting checks and publish the admitted write. |
+| DEL | Hold the required shards and accounting through the entire batch. Count actual removals once. |
+| EXISTS | Count every present argument, including repetitions, in one simultaneous shard snapshot. |
+| DBSIZE | Read the committed entry count under accounting alone. |
 
 Empty DEL and EXISTS slices return zero at the storage API. The parser and
 executor require at least one key. [ADR-005](adr/005-storage-admission.md)
 describes construction limits, checked accounting and rejection behavior.
 
-Lock acquisition is the only suspension point. Each operation observes or
-commits one consistent state before unlocking, including the entire key
-list for DEL or EXISTS. Cancellation while queued has no effect. Once
-acquired, the guard stays local through the synchronous operation and drops
-before the caller can encode a reply or perform I/O.
+SET checks global admission, releases accounting for fallible reservation
+and copying, then recomputes admission from fresh counters. Other shards
+can consume or release capacity between checks. Neither the first check
+nor preparation reserves logical capacity. A failed check determines the
+rejection at that instant. A reservation failure is returned only if the
+final check still permits the write.
 
-The API exposes no guards or shard identities. Future sharding will fix
-the shard count at startup without dynamic rebalancing. It must preserve
-global admission, exact size and atomic multi-key operations.
+Mutations change the map and publish both committed counters synchronously
+under all affected shards and accounting. Publication is the linearization
+point. A reader of an affected key cannot enter until the shard is released.
+DBSIZE and other admission checks cannot observe intermediate counters.
+GET and EXISTS need no accounting because their queried entries are stable
+while the required shards are held. Separate commands can interleave.
+
+Lock acquisition is the only suspension point. Cancellation while waiting
+can leave spare map capacity but preserves logical contents and accounting.
+The API exposes no guards or shard identities.
 See [ADR-003](adr/003-shared-storage.md) and
 [ADR-004](adr/004-command-atomicity.md) for routing and lock ordering.
 Multi-command transactions remain outside v1 scope.
@@ -187,10 +208,19 @@ Cancellation stays separate from completed histories. Existing tests in
 [`src/storage/tests.rs`](../src/storage/tests.rs) drop queued mutations,
 check accounting and subsequent progress, and poll an actual TCP handler
 with shutdown pending while locked, at release, and after application.
-After sharding, rerun the workloads, model, command tests and TCP cases
-unchanged. Adapt private accounting, ownership inspection and deterministic
-lock control to the new representation, including cancellation during
-partial lock acquisition as described in [ADR-004](adr/004-command-atomicity.md).
+
+### Task #014B sharding verification
+
+The same six history scenarios now run on 1, 16 and 64 shards with the
+Task #013 checker unchanged. After clients finish, `check_usage` checks
+public size, locks all shards in order and takes accounting last. It checks
+each key's placement and independently reconstructs both committed totals.
+The [sharding tests](../src/storage/tests/sharding.rs) discover equal-length
+keys for selected indexes using the actual store. They hold a shard while
+observing unrelated progress, check duplicate acquisition, and exercise
+cross-shard admission and batch visibility. Timeouts bound waits.
+Partial-acquisition cancellation and controlled contention between the
+two SET checks remain follow-up verification work.
 
 ## Persistence
 

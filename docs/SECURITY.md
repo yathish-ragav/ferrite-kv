@@ -63,24 +63,47 @@ SET copies visible bytes into store-owned buffers so even tiny slices of
 large caller allocations cannot pin those allocations in the map.
 Replacements reuse the stored key. Capacity errors contain no input bytes.
 
-These caps exclude map buckets retained after deletion, allocator overhead,
-temporary overlap during copies and outstanding GET snapshots. Callers can
-keep old values alive after overwrite or deletion. The caps provide no RSS
-guarantee. Fallible reservations cover map growth and payload buffers.
-Other allocations can still terminate the process on exhaustion.
+The two counters cover committed entries only. SET retains one shard
+through preparation and the final admission check. Different shards can
+prepare copies concurrently, including writes that ultimately lose a race
+for capacity. The following bounds describe visible bytes in those copies.
+
+- For a store with S shards and payload limit P, at most S SETs can hold
+  their respective shards in preparation or waiting to commit. Each passed
+  initial admission, so each can prepare at most P visible bytes. S times P
+  is a conservative allowance for these copies in addition to committed
+  data. At the defaults this allowance alone is 1 GiB for library calls.
+- With only TCP writers and C admitted connections, at most min(S, C)
+  such copies coexist. Each new pair fits within a 2 MiB request frame
+  and a replacement copies at most one 1 MiB bulk value. At the defaults,
+  16 times 2 MiB gives a conservative 32 MiB allowance for TCP preparation.
+
+Neither estimate bounds RSS. Callers can retain immutable GET snapshots
+after overwrite or deletion. Each shard can retain its own high-water
+map capacity, even after deletion or a failed SET. Bucket growth,
+allocator overhead, decoded inputs, TCP buffers, connection tasks and
+runtime allocations are separate. DEL and EXISTS futures carry space for
+64 optional guards regardless of the argument count. These slots also
+contribute to the size of enclosing command and connection futures.
+
+Fallible reservations cover the shard vector, map growth and payload
+buffers. A reported reservation failure leaves logical state intact.
+The tests do not inject allocator failures. Other allocations can still
+terminate the process on exhaustion.
 
 `command::execute` validates command semantics independently of TCP. Direct
 library callers must bound argument counts, key and value sizes, per-command
 work, concurrent waits and retained replies. A `PING` or `ECHO` reply retains
-the caller's original message backing allocation. Hashing, copying and
-processing multi-key lists run synchronously under the mutex, so large
-inputs can delay other operations. TCP bounds each request and admits
+the caller's original message backing allocation. Routing, hashing, copying
+and processing multi-key lists run synchronously. Large inputs can delay
+other operations and cooperative shutdown. TCP bounds each request and admits
 at most one operation per connection at a time (256 connections by
-default). Shutdown cancels queued waiters. The storage lock is released
+default). Shutdown cancels queued waiters. Storage releases all guards
 before encoding and writing. The server validates both positive storage
-limits before bind. Embedders supplying a store to the handler must
-construct it with the intended limits, since admission uses the store's
-own limits. See [response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
+limits before bind. The validated shard count is fixed at construction
+and ranges from 1 through 64. Embedders supplying a store to the handler
+must construct it with the intended topology and limits. See
+[response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Persistence
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::storage::{StorageError, StorageLimits};
+use crate::storage::{ShardCount, StorageError, StorageLimits};
 
 /// Runtime configuration for the FerriteKV server.
 #[derive(Debug, Clone)]
@@ -14,6 +14,9 @@ pub struct ServerConfig {
 
     /// Inclusive entry and logical payload limits for the shared database.
     pub storage_limits: StorageLimits,
+
+    /// Validated shard count, fixed when the shared database is created.
+    pub storage_shards: ShardCount,
 
     /// Maximum number of simultaneously active connections.
     pub max_connections: usize,
@@ -36,6 +39,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 6379)),
             storage_limits: StorageLimits::default(),
+            storage_shards: ShardCount::default(),
             max_connections: 256,
             idle_timeout: Duration::from_secs(300),
             frame_assembly_timeout: Duration::from_secs(15),
@@ -146,6 +150,7 @@ mod tests {
     fn default_configuration_is_valid() {
         let config = ServerConfig::default();
         assert!(config.validate().is_ok());
+        assert_eq!(config.storage_shards.get(), 16);
         assert_eq!(config.response_write_timeout, Duration::from_secs(15));
     }
 

@@ -8,6 +8,7 @@ use tokio::time::timeout;
 use super::*;
 
 mod concurrency;
+mod sharding;
 
 fn store(max_entries: usize, max_payload_bytes: usize) -> Store {
     Store::new(StorageLimits {
@@ -23,19 +24,27 @@ async fn within(test: impl Future<Output = ()>) {
         .expect("storage test timed out");
 }
 
-// Check the public count and independently reconstruct the private byte counter
-// after all competing operations have completed.
+// After competitors finish, compare public size and both committed counters
+// against the actual contents. Take accounting last, even in test code.
 async fn check_usage(store: &Store, entries: usize, bytes: usize) {
     assert_eq!(store.dbsize().await, entries);
-    let state = store.state.lock().await;
-    let actual: usize = state
-        .entries
-        .iter()
-        .map(|(key, entry)| key.len() + entry.value.len())
-        .sum();
-    assert_eq!(state.payload_bytes, actual);
-    assert_eq!(actual, bytes);
-    assert!(actual <= store.limits.max_payload_bytes);
+    let mask = u64::MAX >> (MAX_SHARD_COUNT - store.shards.len());
+    let guards = store.lock_shards(mask).await;
+    let usage = store.accounting.lock().await;
+    let mut actual_entries = 0;
+    let mut actual_bytes = 0;
+    for (i, guard) in guards[..store.shards.len()].iter().enumerate() {
+        for (key, entry) in &guard.as_ref().unwrap().entries {
+            assert_eq!(store.shard_index(key), i);
+            actual_entries += 1;
+            actual_bytes += key.len() + entry.value.len();
+        }
+    }
+    assert_eq!(usage.entries, actual_entries);
+    assert_eq!(actual_entries, entries);
+    assert_eq!(usage.payload_bytes, actual_bytes);
+    assert_eq!(actual_bytes, bytes);
+    assert!(actual_bytes <= store.limits.max_payload_bytes);
     assert!(entries <= store.limits.max_entries);
 }
 
@@ -246,15 +255,16 @@ async fn get_shares_the_stored_value_and_snapshots_survive_replacement_and_delet
         let db = store(1, 4);
         db.set(b"k", b"old").await.unwrap();
         let old = db.get(b"k").await.unwrap();
+        let shard = &db.shards[db.shard_index(b"k")];
         let key_ptr = {
-            let state = db.state.lock().await;
+            let state = shard.state.lock().await;
             let (key, entry) = state.entries.get_key_value(b"k".as_slice()).unwrap();
             assert_eq!(entry.value.as_ptr(), old.as_ptr());
             key.as_ptr()
         };
         db.set(b"k", b"new").await.unwrap();
         {
-            let state = db.state.lock().await;
+            let state = shard.state.lock().await;
             let (key, _) = state.entries.get_key_value(b"k".as_slice()).unwrap();
             assert_eq!(key.as_ptr(), key_ptr);
         }
@@ -380,7 +390,7 @@ async fn reversed_deletions_and_readers_observe_whole_batches() {
     .await;
 }
 
-// Poll once while the test holds the only lock, then drop the queued future.
+// Poll once while the test holds the first required shard, then drop the waiter.
 fn cancel_waiter(future: impl Future) {
     let mut future = std::pin::pin!(future);
     assert!(
@@ -398,7 +408,8 @@ async fn cancelling_queued_mutations_preserves_all_entries_and_capacity() {
         db.set(b"a", b"1").await.unwrap();
         db.set(b"b", b"2").await.unwrap();
         {
-            let _guard = db.state.lock().await;
+            let mask = db.shard_mask(&["a".into(), "b".into(), "c".into()]);
+            let _guards = db.lock_shards(mask).await;
             cancel_waiter(db.set(b"c", b"3"));
             cancel_waiter(db.set(b"a", b"xyz"));
             cancel_waiter(db.del(&["a".into(), "b".into()]));
@@ -448,8 +459,11 @@ async fn tcp_shutdown_cancels_waiting_set_but_preserves_applied_set() {
             }
 
             let config = ServerConfig::default();
-            let db = Arc::new(Store::new(config.storage_limits).unwrap());
-            let guard = db.state.lock().await;
+            let db = Arc::new(
+                Store::with_shard_count(config.storage_limits, config.storage_shards).unwrap(),
+            );
+            let shard = &db.shards[db.shard_index(b"k")];
+            let guard = shard.state.lock().await;
             let (stop, receiver) = watch::channel(false);
             let mut handler =
                 std::pin::pin!(handle_connection(stream, config, Arc::clone(&db), receiver));
@@ -463,7 +477,7 @@ async fn tcp_shutdown_cancels_waiting_set_but_preserves_applied_set() {
             } else {
                 drop(guard);
                 // The FIFO mutex reserved the released permit for the handler.
-                assert!(db.state.try_lock().is_err(), "SET was not queued");
+                assert!(shard.state.try_lock().is_err(), "SET was not queued");
                 if matches!(when, Shutdown::AfterApplication) {
                     assert!(handler.as_mut().poll(&mut cx).is_pending());
                     assert_eq!(db.get(b"k").await, Some("v".into()));
