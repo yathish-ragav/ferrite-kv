@@ -24,6 +24,15 @@ impl Default for StorageLimits {
     }
 }
 
+impl StorageLimits {
+    pub(crate) fn validate(self) -> Result<(), StorageError> {
+        if self.max_entries == 0 || self.max_payload_bytes == 0 {
+            return Err(StorageError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+
 /// Construction and admission failures contain no caller-supplied data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
@@ -69,9 +78,7 @@ pub struct Store {
 impl Store {
     /// Reject either zero limit. Capacity grows on demand.
     pub fn new(limits: StorageLimits) -> Result<Self, StorageError> {
-        if limits.max_entries == 0 || limits.max_payload_bytes == 0 {
-            return Err(StorageError::InvalidLimits);
-        }
+        limits.validate()?;
         Ok(Self {
             limits,
             state: Mutex::new(State::default()),

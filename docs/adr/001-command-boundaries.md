@@ -1,7 +1,8 @@
 # ADR-001 — Typed commands and subsystem boundaries
 
-**Accepted for M2.** The library parser, executor and store are implemented.
-TCP uses the M1 dispatcher. Task #012 covers shared-store TCP integration.
+**Implemented for M2.** Task #012 connects TCP to the typed parser,
+executor and store. The handler converts parser errors to static responses
+and encodes each reply under the [TCP limits](../PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Decision
 

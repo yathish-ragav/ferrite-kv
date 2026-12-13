@@ -283,3 +283,35 @@ fn assert_clean_shutdown(server: &mut TestServer, signal: &str) {
     );
     assert!(log.contains("FerriteKV shutdown complete"), "{log}");
 }
+
+#[test]
+fn binary_shares_writes_overwrites_and_deletes_across_connections() {
+    let mut server = TestServer::spawn("127.0.0.1:0");
+    let address = server.ready_address();
+    let mut first = connect(address);
+    let mut second = connect(address);
+    let get = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
+    expect_response(
+        &mut first,
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n",
+        b"+OK\r\n",
+    );
+    expect_response(&mut second, get, b"$1\r\nv\r\n");
+    expect_response(
+        &mut second,
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nw\r\n",
+        b"+OK\r\n",
+    );
+    drop(second);
+    expect_response(&mut first, get, b"$1\r\nw\r\n");
+    let mut third = connect(address);
+    expect_response(&mut third, get, b"$1\r\nw\r\n");
+    expect_response(
+        &mut third,
+        b"*3\r\n$6\r\nEXISTS\r\n$1\r\nk\r\n$1\r\nk\r\n",
+        b":2\r\n",
+    );
+    expect_response(&mut first, b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n", b":1\r\n");
+    expect_response(&mut third, get, b"$-1\r\n");
+    expect_response(&mut third, b"*1\r\n$6\r\nDBSIZE\r\n", b":0\r\n");
+}

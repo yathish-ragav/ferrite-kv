@@ -1,7 +1,8 @@
 # ADR-005 — Bounded storage admission
 
-**Accepted for M2.** The library enforces both limits. The executable
-has no storage settings yet.
+**Implemented for M2.** `ServerConfig::storage_limits` and `Store::new`
+share validation. The executable uses the provisional defaults. Embedders
+can set limits programmatically. All clients share both ceilings.
 
 ## Decision
 

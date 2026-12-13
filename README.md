@@ -1,9 +1,11 @@
 # FerriteKV
 
 FerriteKV is a Rust project building a single-node, concurrent in-memory
-key-value server. M1 provides its RESP2 and TCP foundation.
+key-value server. It serves seven commands over a bounded RESP2 subset.
+Each server starts with an empty database shared by all its clients.
+Stopping the server loses all data.
 
-## Run M1
+## Run FerriteKV
 
 Build and run from the repository root with stable Rust and Cargo.
 
@@ -18,7 +20,21 @@ available port from the OS. The startup log reports the bound address,
 and `RUST_LOG` controls logging. Local clients can connect without
 credentials. See the [security policy](docs/SECURITY.md).
 
-## Implemented in M1
+After confirming the startup log shows FerriteKV on port 6379, try these
+commands in another terminal with `redis-cli`. Substitute the logged port
+if you selected a different one. Each invocation opens a new connection.
+
+```sh
+redis-cli -p 6379 PING                       # PONG
+redis-cli -p 6379 SET ferrite smoke          # OK
+redis-cli -p 6379 GET ferrite                # "smoke"
+redis-cli -p 6379 EXISTS ferrite ferrite     # 2
+redis-cli -p 6379 DBSIZE                     # 1 on a fresh server
+redis-cli -p 6379 DEL ferrite ferrite        # 1
+redis-cli -p 6379 GET ferrite                # (nil)
+```
+
+## Implemented
 
 - Bounded RESP2 request decoding and response encoding with binary-safe
   bulk arguments and replies.
@@ -26,22 +42,29 @@ credentials. See the [security policy](docs/SECURITY.md).
   bounded buffers, and separate idle, frame assembly, and response write
   timeouts.
 - Ordered pipelining with backpressure and `TCP_NODELAY` on accepted sockets.
-- `PING` with zero or one argument and `ECHO` with exactly one argument.
-  Unsupported commands return an error. See the [protocol guide](docs/PROTOCOL.md).
+- `PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXISTS` and `DBSIZE`. Command names
+  ignore ASCII case. Keys are case-sensitive. Unsupported commands and
+  `SET` options return recoverable errors. See the [protocol guide](docs/PROTOCOL.md).
 - Graceful shutdown on SIGINT or SIGTERM on Unix and Ctrl+C on Windows.
   The listener stops admitting clients and waits for handlers to exit.
   Cancellation is cooperative, and a reply in progress may be truncated.
   See the [runtime and shutdown design](docs/ARCHITECTURE.md).
 
-## Implemented in the M2 library
+## Storage and compatibility
 
-`ferrite_kv::command::execute` runs `PING`, `ECHO`, `SET`, `GET`, `DEL`,
-`EXISTS` and `DBSIZE` against a bounded in-memory store. Task #012 will
-connect it to TCP. See the [library command contract](docs/PROTOCOL.md#m2-library-commands).
+One Tokio mutex protects all entries and accounting. The executable uses
+the provisional defaults of 100,000 entries and 64 MiB of live key and
+value bytes. Library users can set `ServerConfig::storage_limits` before
+startup. These logical limits exclude buffers, snapshots and allocator
+overhead, so RSS can be higher. A rejected overwrite leaves the old value
+intact. A lost reply can leave a completed mutation in place.
+
+This is a limited Redis-compatible command subset. Clients that require
+other commands such as `COMMAND` or `CONFIG` may fail.
 
 ## Planned for v1
 
-The roadmap includes sharded in-memory storage, storage commands over TCP,
+The roadmap includes sharded in-memory storage,
 authentication, TTL expiration, approximate memory accounting and sampled
 LRU eviction, and append-only persistence with configurable durability
 and crash recovery. See the [persistence design](docs/PERSISTENCE.md).

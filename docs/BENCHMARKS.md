@@ -14,10 +14,10 @@ under documented, comparable workloads.
 ## Planned EXP-002 — Storage synchronization
 
 The accepted Task #010 commit `ee85e02` is the historical single-map
-library storage reference. Future comparisons of shard counts
-should use one and multiple shards in the same revision so routing,
-coordination and any later TCP integration can be distinguished from
-changes between revisions.
+library storage reference. Task #011 (`14d315a`) added typed command
+execution. Task #012 establishes the first integrated M2 TCP execution
+path. Future comparisons should use one and multiple shards in the same
+revision to separate routing and coordination costs from revision changes.
 
 Hold the ownership policy, admission checks, limits and Tokio runtime
 configuration constant. Record worker count, mutex type, key skew, key
@@ -25,10 +25,15 @@ and value sizes, insert versus overwrite mix, multi-key frequency and
 rejection rate. Copying new keys and values under the lock, map growth,
 global accounting and retained GET handles can affect contention and
 memory use. Record any changes to those factors and the measurement
-boundary. Direct `Store` calls, typed command execution (including response
-construction), and future end-to-end TCP runs exercise different paths.
-Record parsing and encoding separately when a library workload includes
-either. No EXP-002 measurements exist yet.
+boundary.
+
+- Direct `Store` calls cover storage operations and synchronization.
+- Typed `command::execute` calls also include response construction.
+  Record parsing and encoding separately if added to either library workload.
+- End-to-end TCP runs include sockets, decoding, parsing, execution,
+  encoding and response delivery. Record client behavior and pipeline depth.
+
+No EXP-002 measurements exist yet.
 
 ## Planned workloads
 

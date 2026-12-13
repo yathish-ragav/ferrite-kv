@@ -410,3 +410,76 @@ async fn cancelling_queued_mutations_preserves_all_entries_and_capacity() {
     })
     .await;
 }
+
+// Keep the lock private. Poll the real connection here so the test controls
+// exactly when its pending SET can acquire the mutex.
+#[tokio::test]
+async fn tcp_shutdown_cancels_waiting_set_but_preserves_applied_set() {
+    use crate::config::ServerConfig;
+    use crate::server::connection::handle_connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    enum Shutdown {
+        WhileLocked,
+        WithLockReady,
+        AfterApplication,
+    }
+
+    within(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for when in [
+            Shutdown::WhileLocked,
+            Shutdown::WithLockReady,
+            Shutdown::AfterApplication,
+        ] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let set = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+            client.write_all(set).await.unwrap();
+            let mut peek = [0; 64];
+            while stream.peek(&mut peek).await.unwrap() < set.len() {
+                tokio::task::yield_now().await;
+            }
+
+            let config = ServerConfig::default();
+            let db = Arc::new(Store::new(config.storage_limits).unwrap());
+            let guard = db.state.lock().await;
+            let (stop, receiver) = watch::channel(false);
+            let mut handler =
+                std::pin::pin!(handle_connection(stream, config, Arc::clone(&db), receiver));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(handler.as_mut().poll(&mut cx).is_pending());
+
+            if matches!(when, Shutdown::WhileLocked) {
+                stop.send(true).unwrap();
+                handler.await;
+                drop(guard);
+            } else {
+                drop(guard);
+                // The FIFO mutex reserved the released permit for the handler.
+                assert!(db.state.try_lock().is_err(), "SET was not queued");
+                if matches!(when, Shutdown::AfterApplication) {
+                    assert!(handler.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(db.get(b"k").await, Some("v".into()));
+                }
+                stop.send(true).unwrap();
+                handler.await;
+            }
+
+            if matches!(when, Shutdown::AfterApplication) {
+                // The client has not read a reply. Application is independent.
+                assert_eq!(db.get(b"k").await, Some("v".into()));
+                check_usage(&db, 1, 2).await;
+            } else {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                check_usage(&db, 0, 0).await;
+                db.set(b"k", b"later").await.unwrap();
+            }
+        }
+    })
+    .await;
+}

@@ -2,7 +2,7 @@
 
 ## Protocol Version
 
-The M1 executable implements a bounded subset of RESP2.
+The executable implements a bounded subset of RESP2.
 
 ## Accepted Request Format
 
@@ -45,38 +45,31 @@ untrusted byte stream.
 Unsupported commands are command-level errors and are handled above the
 protocol decoder.
 
-## M1 TCP Commands
+## M2 commands
 
-Command names are case-insensitive. Arguments and bulk replies are
-binary-safe.
+TCP and library execution use the same parser and executor for decoded
+requests. Only command names ignore ASCII case. Keys use byte equality.
+Arguments and bulk replies are binary-safe.
 
 | Command | Arguments | Reply |
 | --- | --- | --- |
 | `PING` | Zero | Simple string `PONG` |
 | `PING` | One bulk argument | The argument as a bulk string |
 | `ECHO` | Exactly one bulk argument | The argument as a bulk string |
-
-Unsupported commands return `-ERR unsupported command\r\n`. Wrong
-argument counts return a command error. Command errors allow subsequent
-well-formed requests on the same connection.
-
-## M2 Library Commands
-
-The library parses and executes all seven M2 commands. Task #012 will
-connect this executor to the TCP server. `PING` and `ECHO` produce the same
-replies as the M1 dispatcher. Storage keys use case-sensitive byte equality.
-
-| Command | Arguments | Reply |
-| --- | --- | --- |
 | `SET` | One key and one value | Simple string `OK` after successful application, or a static error on rejection |
 | `GET` | One key | Bulk string for a present value, including an empty value, or null bulk string for a missing key |
 | `DEL` | One or more keys | Integer count of actual removals. Missing and repeated keys add no removals |
 | `EXISTS` | One or more keys | Integer count of present arguments, including each occurrence of a duplicate |
 | `DBSIZE` | Zero | Integer count of all live entries in one storage snapshot |
 
-The parser rejects trailing `SET` options. The executor also rejects
-directly constructed `DEL` and `EXISTS` commands with empty key lists
-before accessing storage. Their error bodies are
+Unsupported commands return `-ERR unsupported command\r\n`. Empty requests,
+wrong argument counts and trailing `SET` options also return static errors.
+These and storage rejections allow later requests in the same pipeline.
+Each connection executes one command and writes its reply before starting
+the next. Other clients can interleave operations between commands.
+
+The executor also rejects directly constructed `DEL` and `EXISTS` commands
+with empty key lists before accessing storage. Their error bodies are
 `ERR wrong number of arguments for DEL` and
 `ERR wrong number of arguments for EXISTS`. The other variants encode their
 arity in their shape. Empty keys, values and messages are valid payloads.
@@ -110,16 +103,13 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 
 ## Planned v1 Functionality
 
-The roadmap includes TCP exposure of the M2 library commands, TTL
-commands (`EXPIRE` and `TTL`), authentication (`AUTH`), and limited
-support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`. Sharded storage,
+The roadmap includes TTL commands (`EXPIRE` and `TTL`), authentication
+(`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`. Sharded storage,
 TTL expiration, eviction, and append-only persistence are also planned.
 
 ## Encoder Response Types
 
-The encoder supports the following RESP2 types. The M1 dispatcher emits
-simple strings, bulk strings, and errors. The M2 library executor also
-returns integers and null bulk strings.
+The encoder supports the following RESP2 types. M2 uses all except arrays.
 
 - Simple strings.
 - Errors.
@@ -127,6 +117,29 @@ returns integers and null bulk strings.
 - Bulk strings.
 - Null bulk strings.
 - Arrays.
+
+## TCP response limits (ENG-010)
+
+The TCP handler fixes both codecs at their defaults for every valid
+`ServerConfig`. Storage limits can restrict admission further. They cannot
+increase the maximum network bulk payload. The 2 MiB request frame can hold a
+1,048,576-byte `PING` or `ECHO` message, or a short key and a `SET` value
+of that size. The largest bulk reply, including a later `GET`, adds 12 bytes
+(`$`, seven digits and two CRLF pairs). Its 1,048,588 bytes fit within
+the 2,097,152-byte encoder limit. Integer replies take at most 23 bytes
+even for signed `i64`. Null and `+OK` take five bytes each, `+PONG` seven,
+and every current static error fits within 43 bytes including framing.
+Both mutation replies therefore fit independently of the stored data.
+
+Library callers can configure codecs independently. Validating each codec
+alone does not guarantee that replies fit. Callers choosing custom limits
+must budget for the encoded replies, including framing, before executing
+mutations. The public handler also accepts an externally populated store
+whose values can exceed the network bulk limit. A `GET` still returns the
+whole value if encodable. On any encoding failure the handler closes without
+writing that reply or executing later frames. No value is truncated to fit.
+Network failure or shutdown during delivery can lose part or all of a
+reply without undoing an applied mutation.
 
 ## Exclusions
 

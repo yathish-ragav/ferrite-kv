@@ -1,13 +1,17 @@
 # ADR-004 — Linearizable commands and lock ordering
 
-**Accepted M2 target.** The library serializes each operation with one
-mutex. The multi-lock rules apply to future fixed sharding.
+**Implemented for one lock.** All clients use the same mutex per server.
+The handler polls shutdown before resuming a waiting command. Dropping
+a waiter cancels it. After acquisition the operation runs to completion
+without suspension. Shutdown can still interrupt delivery of its reply.
 
 ## Decision
 
 Each command must appear to take effect at one instant between invocation
 and completion, even across shards. Multi-command transactions are excluded.
 DBSIZE must return an exact count from one consistent state.
+
+## Future fixed sharding
 
 1. Determine the distinct required shard indexes. Acquire each lock once
    in ascending order before evaluating the operation or mutating data.

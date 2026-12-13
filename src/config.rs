@@ -4,11 +4,16 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use crate::storage::{StorageError, StorageLimits};
+
 /// Runtime configuration for the FerriteKV server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// TCP address on which the server listens.
     pub bind_addr: SocketAddr,
+
+    /// Inclusive entry and logical payload limits for the shared database.
+    pub storage_limits: StorageLimits,
 
     /// Maximum number of simultaneously active connections.
     pub max_connections: usize,
@@ -30,6 +35,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 6379)),
+            storage_limits: StorageLimits::default(),
             max_connections: 256,
             idle_timeout: Duration::from_secs(300),
             frame_assembly_timeout: Duration::from_secs(15),
@@ -42,6 +48,7 @@ impl Default for ServerConfig {
 /// Errors produced while validating server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
+    Storage(StorageError),
     InvalidBindAddress,
     NonLoopbackBindAddress,
     ZeroMaxConnections,
@@ -55,6 +62,7 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
+            Self::Storage(error) => return error.fmt(f),
             Self::InvalidBindAddress => "FERRITE_BIND_ADDR must be a valid socket address",
             Self::NonLoopbackBindAddress => {
                 "non-loopback binding is disabled until authentication is implemented"
@@ -126,7 +134,7 @@ impl ServerConfig {
             return Err(ConfigError::ZeroShutdownGracePeriod);
         }
 
-        Ok(())
+        self.storage_limits.validate().map_err(ConfigError::Storage)
     }
 }
 

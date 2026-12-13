@@ -14,7 +14,8 @@ predictable failure behavior.
   startup with a nonzero exit status.
 - Until authentication is implemented, the server validates both the
   configured address and the actual bound socket against the loopback
-  policy. Local processes can connect without credentials.
+  policy. Local processes can connect without credentials and
+  can read, overwrite or delete any key in the shared database.
 - TLS is outside v1 scope.
 
 ## Authentication
@@ -73,8 +74,13 @@ library callers must bound argument counts, key and value sizes, per-command
 work, concurrent waits and retained replies. A `PING` or `ECHO` reply retains
 the caller's original message backing allocation. Hashing, copying and
 processing multi-key lists run synchronously under the mutex, so large
-inputs can delay other operations. Future network integration must preserve
-the protocol limits and backpressure.
+inputs can delay other operations. TCP bounds each request and admits
+at most one operation per connection at a time (256 connections by
+default). Shutdown cancels queued waiters. The storage lock is released
+before encoding and writing. The server validates both positive storage
+limits before bind. Embedders supplying a store to the handler must
+construct it with the intended limits, since admission uses the store's
+own limits. See [response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Persistence
 

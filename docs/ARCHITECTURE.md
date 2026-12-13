@@ -2,8 +2,8 @@
 
 ## Overview
 
-FerriteKV is a single-node, concurrent, Redis-compatible in-memory
-key-value server written in Rust.
+FerriteKV is a single-node, concurrent in-memory key-value server written
+in Rust. It supports a subset of Redis commands.
 
 The architecture prioritizes correctness, predictable concurrency,
 data integrity, recoverability, security and measurable performance.
@@ -13,8 +13,8 @@ data integrity, recoverability, security and measurable performance.
 - Protocol: RESP2 framing and parsing.
 - Server: TCP connections, networking and connection lifecycle.
 - Command: Command validation, semantics and dispatch.
-- Storage: Key-value state, TTL and eviction.
-- Persistence: Append-only file operations and recovery.
+- Storage: Key-value state and admission. TTL and eviction are planned.
+- Persistence: Planned append-only file operations and recovery.
 - Configuration: Runtime configuration and validation.
 - Error: Application and subsystem error handling.
 
@@ -26,6 +26,14 @@ with `RUST_LOG`, and validates the server configuration. The optional
 socket address and defaults to `127.0.0.1:6379`. Port zero requests a port
 from the OS. Invalid configuration, signal registration failures, and
 bind failures produce an error on stderr and a nonzero exit status.
+
+After validation the executable constructs one `Arc<Store>` from
+`ServerConfig::storage_limits` before binding. Configuration validation
+and store construction use the same positive-limit check. The listener's
+handler closure owns the shared handle and clones it once per admitted
+connection. Each command borrows that store. Closing one connection leaves
+the database available to others, including new clients. Independent
+servers have separate maps. Dropping the last handle releases the store.
 
 Startup registers SIGINT and SIGTERM handlers on Unix and a Ctrl+C
 handler on Windows before binding. The executable binds through the
@@ -46,6 +54,15 @@ listener stops admitting connections and closes the listening socket
 before waiting for active handlers. Shutdown cancels pending connection
 I/O, so responses already being written may be truncated.
 
+The handler's biased select polls the watch receiver before the entire
+serve loop, including execution. An already true value or channel closure
+stops the handler. It also checks between requests and before executing
+a parsed command. If shutdown and a queued lock are both ready when polled,
+shutdown wins and dropping the waiter leaves storage unchanged. A signal
+arriving after the check can race a ready operation. Once the operation holds
+the lock, it completes synchronously, including accounting, before
+cancellation can take effect. No execution task or separate execution deadline is needed.
+
 The listener allows a default 10-second grace period for handlers to
 exit, then aborts and joins any remaining tasks. Tokio cancellation
 requires handlers to yield. The executable logs shutdown initiation and
@@ -65,9 +82,9 @@ releases its admission permit and logs a warning while the listener
 continues accepting connections.
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
-The temporary command set consists of `PING` (optionally with one bulk
-argument) and `ECHO` (with one bulk argument). Bulk arguments and replies
-are binary-safe.
+Each complete frame passes through the [seven-command path](PROTOCOL.md#m2-commands).
+Bulk arguments and replies are binary-safe. The handler drains complete
+buffered requests before reading again. EOF discards an incomplete tail.
 
 The handler decodes and writes one response at a time, preserving order and
 applying TCP backpressure while a client is slow to read. It checks shutdown
@@ -76,7 +93,7 @@ between requests and yields to Tokio after every 32 completed responses.
 An idle deadline applies when the input buffer is empty and the handler
 is ready to receive a request. A partial frame gets an absolute assembly
 deadline based on when its first byte was read. Buffered partial pipeline
-bytes keep that deadline even while an earlier response is being written.
+bytes keep that deadline during earlier command execution and writes.
 Complete buffered frames can still be handled in order. Each complete
 response write has its own deadline, including any waits for socket capacity.
 
@@ -85,8 +102,8 @@ response write has its own deadline, including any waits for socket capacity.
 `Command::parse` consumes a `Request` and validates the seven M2 command
 forms. `command::execute` consumes the typed command, borrows a `&Store`,
 and returns a typed RESP2 `Response`. The caller handles encoding and I/O.
-The executable uses the M1 `PING` and `ECHO` dispatcher. Task #012 will
-connect the executor to TCP with one shared `Arc<Store>` per server.
+The handler turns parser errors into static error responses. The executor
+maps storage failures. Both allow the next request on the same connection.
 
 `PING` with a message and `ECHO` move the argument handle into the reply.
 `GET` moves the immutable snapshot returned by storage. `SET` borrows the
@@ -97,7 +114,9 @@ Storage calls are the executor's only suspension points. Storage releases
 its guard before the executor constructs the response. Dropping a command
 future while it waits for storage leaves the data and accounting intact.
 Once a mutation is applied, it remains applied even if the response is
-discarded.
+discarded. Response construction, encoding and a complete socket write are
+separate steps. Even a successful write cannot confirm the client read
+the reply. See [response limits](PROTOCOL.md#tcp-response-limits-eng-010).
 
 ## Storage
 
@@ -147,9 +166,8 @@ behavior are documented in PERSISTENCE.md.
 
 FerriteKV v1 is single-node.
 
-The current executable serves the M1 commands over loopback TCP. TCP
-support for storage commands, authentication, persistence, expiration and
-eviction are planned.
+The current executable serves M2 commands over loopback TCP.
+Authentication, persistence, expiration and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

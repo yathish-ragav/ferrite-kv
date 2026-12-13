@@ -1,10 +1,12 @@
 use std::future::Future;
 use std::io;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use ferrite_kv::config::ServerConfig;
+use ferrite_kv::config::{ConfigError, ServerConfig};
 use ferrite_kv::error::FerriteError;
 use ferrite_kv::server::{connection::handle_connection, listener};
+use ferrite_kv::storage::Store;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -27,6 +29,7 @@ async fn main() -> ExitCode {
 async fn run_server() -> Result<(), FerriteError> {
     let config =
         ServerConfig::from_bind_override(std::env::var_os("FERRITE_BIND_ADDR").as_deref())?;
+    let store = Arc::new(Store::new(config.storage_limits).map_err(ConfigError::Storage)?);
     // Register before binding, since bind logs the actual address.
     let signal = shutdown_signal().map_err(|error| {
         io::Error::new(
@@ -39,7 +42,12 @@ async fn run_server() -> Result<(), FerriteError> {
     let (shutdown, receiver) = watch::channel(false);
     let handler_config = config.clone();
     let server = listener::run(socket, config, receiver.clone(), move |stream, _| {
-        handle_connection(stream, handler_config.clone(), receiver.clone())
+        handle_connection(
+            stream,
+            handler_config.clone(),
+            Arc::clone(&store),
+            receiver.clone(),
+        )
     });
     tokio::pin!(server);
 

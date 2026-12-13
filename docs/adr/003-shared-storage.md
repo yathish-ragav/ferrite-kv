@@ -1,17 +1,18 @@
 # ADR-003 — Shared storage and fixed sharding
 
-**Accepted M2 target.** The single-map Tokio mutex baseline is implemented
-in the library. TCP integration and fixed sharding are pending.
+**Implemented through Task #012.** TCP shares the single-map Tokio mutex
+store. Fixed sharding remains a future target.
 
 ## Decision
 
-Construct exactly one bounded store per server instance. Migrate the
-connection handler signature to take a shared handle. Pass a clone of
-the same `Arc<Store>` to each connection. A wrapper constructing a store
-per client would break cross-client visibility.
+Startup constructs one bounded store per server instance. The generic
+listener's closure retains the `Arc<Store>` and passes a clone to each
+connection. The handler borrows it during execution. This preserves data
+across reconnects without sharing state between independent servers.
 
-Start with a single protected hash map to establish correctness. Then
-configure a fixed shard count at startup, including one shard. Validate
+## Future sharding
+
+Configure a fixed shard count at startup, including one shard. Validate
 the count before allocation and route equal keys consistently for the
 store lifetime. The provisional default is 16 shards with an allowed
 range of 1 to 64. These engineering choices have not been benchmarked.

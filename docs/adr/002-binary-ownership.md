@@ -1,7 +1,8 @@
 # ADR-002 — Independent binary payload ownership
 
-**Accepted for M2.** The decoder, parser and library store implement
-their respective ownership boundaries.
+**Implemented for M2.** TCP uses the same ownership boundaries as the
+library. The executor moves PING and ECHO messages and GET snapshots
+into responses. The handler drops the response after encoding.
 
 ## Decision
 
