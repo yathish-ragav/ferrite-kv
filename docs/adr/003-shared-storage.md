@@ -1,6 +1,7 @@
 # ADR-003 — Shared storage and fixed sharding
 
-**Accepted M2 target.** Storage and TCP integration are pending.
+**Accepted M2 target.** The single-map Tokio mutex baseline is implemented
+in the library. TCP integration and fixed sharding are pending.
 
 ## Decision
 

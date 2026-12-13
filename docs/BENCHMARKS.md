@@ -11,6 +11,23 @@ under documented, comparable workloads.
   preserves the historical raw measurements, tested revisions, summary
   statistics, and reproduction script for the loopback `PING` workload.
 
+## Planned EXP-002 — Storage synchronization
+
+Preserve the Task #010 single-map implementation in Git history and
+record its accepted commit when reproducing the baseline. It provides a
+library-only correctness reference. Future comparisons of shard counts
+should use one and multiple shards in the same revision so routing,
+coordination and any later TCP integration can be distinguished from
+changes between revisions.
+
+Hold the ownership policy, admission checks, limits and Tokio runtime
+configuration constant. Record worker count, mutex type, key skew, key
+and value sizes, insert versus overwrite mix, multi-key frequency and
+rejection rate. Copying new keys and values under the lock, map growth,
+global accounting and retained GET handles can affect contention and
+memory use. Record any changes to those factors and the measurement
+boundary (library or TCP). No EXP-002 measurements exist yet.
+
 ## Planned workloads
 
 - GET-heavy.

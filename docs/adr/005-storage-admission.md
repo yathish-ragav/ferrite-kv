@@ -1,19 +1,29 @@
 # ADR-005 — Bounded storage admission
 
-**Accepted M2 target.** Enforce both limits before enabling storage commands
-over TCP. No storage settings are active yet.
+**Accepted for M2.** The library enforces both limits. The executable
+has no storage settings yet.
 
 ## Decision
 
-Validate finite positive entry and logical payload limits before allocating
-the store. Provisional defaults are 100,000 entries and 64 MiB of key plus
-value bytes across the database. These values are subject to review.
+`Store::new` requires positive `usize` limits. Zero is invalid for either
+bound to avoid ambiguity between disabled storage and unlimited capacity.
+All positive values are inclusive ceilings. The map grows on demand, so
+construction neither allocates the maximum nor promises it will fit.
+Provisional defaults are 100,000 entries and 64 MiB (67,108,864 bytes).
 
-Use checked arithmetic and synchronize admission with mutation across all
-writers. Charge a new entry for both key and value. On overwrite replace
-only the old value charge. Release the entry and its bytes exactly once
-on removal. Reject growth beyond either limit without changing existing
-data or counters. No eviction is required for this policy.
+The entry count is the map length. Logical payload is the sum of
+`key.len() + value.len()` over live entries. Under the same lock as mutation,
+check the entry ceiling before adding a key and charge both lengths.
+For replacement subtract the old value length before adding the new one.
+Checked addition overflow exceeds any representable limit. Checked
+subtraction uses lengths from charged entries only. DEL releases each
+removed pair exactly once.
+
+SET checks capacity before copying. It uses `HashMap::try_reserve(1)`
+for new entries and fallible buffer reservations for retained payloads.
+All fallible steps precede logical mutation. A failure can leave spare map
+capacity but preserves entries and accounting. There is no eviction.
+Sharding must maintain both limits across all writers and shards.
 
 ## Rationale and checks
 

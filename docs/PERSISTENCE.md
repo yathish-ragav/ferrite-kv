@@ -18,6 +18,19 @@ The intended mutation sequence is:
 
 The durability policy determines the synchronization guarantees.
 
+### Open question for ADR-006
+
+The current in-memory store admits and applies a mutation in one operation.
+It exposes no reservation that survives unlocking. Appending before SET
+could record a later rejection. A separate capacity check can race another
+writer, and applying first would violate the intended append order.
+
+Before integration, ADR-006 must define how admission stays valid through
+append and application, including allocation failure, append failure and
+cancellation. Rejected mutations must never enter the AOF. Accepted mutations
+must apply in append order so replay observes the same sequence. No AOF
+coordination is implemented yet.
+
 ## Durability Policies
 
 ### always

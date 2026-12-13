@@ -1,7 +1,8 @@
 # ADR-001 — Typed commands and subsystem boundaries
 
 **Accepted for M2.** The library parser is implemented. TCP still uses
-the M1 dispatcher. Storage and the M2 executor are planned.
+the M1 dispatcher. Library storage is available separately. The M2
+executor is planned.
 
 ## Decision
 

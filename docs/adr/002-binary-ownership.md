@@ -1,7 +1,7 @@
 # ADR-002 — Independent binary payload ownership
 
-**Accepted for M2.** The decoder and parser implement this handoff.
-Storage retention is a future requirement.
+**Accepted for M2.** The decoder, parser and library store implement
+their respective ownership boundaries.
 
 ## Decision
 
@@ -10,11 +10,13 @@ decoder bounds each request and copies each payload into independent
 backing storage. The parser moves these handles unchanged, preserving
 empty strings, NUL, CRLF and invalid UTF-8.
 
-`Request::new` does not enforce this contract. Future ingestion paths
-must validate equivalent resource limits and establish independent payload
-ownership before retention. If backing size or origin is unknown, copy
-the visible bytes into a dedicated allocation at that boundary. Apply the
-same rule if the decoder ever starts returning shared frame slices.
+`Request::new` does not enforce this contract. Future ingestion paths must
+validate equivalent limits and establish independent ownership before
+retention, including if the decoder ever returns shared frame slices.
+Public SET borrows byte slices and copies the
+visible bytes of each new key and value into independent storage after
+admission checks. Overwrites copy only the replacement value. This costs
+an additional copy even for independently decoded payloads.
 
 ## Rationale and checks
 
@@ -23,6 +25,13 @@ handle retains the same allocation. Recopying every decoder payload in
 the parser would duplicate work. Test that parsed SET arguments reuse
 decoded payloads and point outside the original input frame.
 
-A future GET can clone a stored value handle under the lock and encode
-after unlocking. An outstanding reply can keep an overwritten value alive
+Neither a `Bytes` handle nor its length establishes backing size. A trusted
+transfer path would need to restrict construction or carry proof of origin
+through the parser. A single copying boundary avoids both changes. Tests
+use a weak reference to verify the original large owner can expire while
+the stored data remains readable. This establishes independence from that
+owner without measuring allocator capacity or RSS.
+
+GET clones the stored value handle under the lock. Encoding can happen
+after unlocking. A snapshot can keep a replaced or deleted value alive
 beyond its removal from [logical accounting](005-storage-admission.md).

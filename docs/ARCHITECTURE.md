@@ -85,18 +85,42 @@ response write has its own deadline, including any waits for socket capacity.
 The library parses all seven M2 commands. TCP dispatch still handles only
 `PING` and `ECHO`. See [ADR-001](adr/001-command-boundaries.md) for the
 execution boundary and [ADR-002](adr/002-binary-ownership.md) for the
-ownership contract between the decoder and future storage.
+ownership contract between the decoder, parser and store.
 
 ## Storage
 
-M2 will establish a bounded single-lock baseline, then partition the
-store into a fixed number of hash maps configured at startup. The server
-will not rebalance shards dynamically. See [ADR-003](adr/003-shared-storage.md)
-and [ADR-005](adr/005-storage-admission.md) for synchronization and capacity.
+The library provides a bounded single-lock `storage::Store`. Each instance
+owns a private `HashMap<Bytes, Entry>` with standard randomized hashing.
+Each entry holds an immutable `Bytes` value. One Tokio mutex protects the
+map and its logical payload counter. The executable has no store or M2
+executor yet. Future handlers will share one `Arc<Store>` per server.
 
-Each individual command must be atomic, including commands spanning
-multiple shards. Multi-command transactions remain outside v1 scope.
-[ADR-004](adr/004-command-atomicity.md) defines lock ordering and cancellation.
+Keys use case-sensitive byte equality. Empty keys and values are valid.
+
+| Operation | Behavior under the lock |
+| --- | --- |
+| GET | Clone the value handle, returning `None` only for a missing key. |
+| SET | Admit and copy a new pair or replace only the value of an existing key. |
+| DEL | Remove present keys and count actual removals. Repeated or missing keys add nothing. |
+| EXISTS | Count every present argument, including repetitions. |
+| DBSIZE | Read the exact map length. |
+
+Empty DEL and EXISTS slices return zero. The command parser independently
+requires at least one key. [ADR-005](adr/005-storage-admission.md) describes
+construction limits, checked accounting and rejection behavior.
+
+Lock acquisition is the only suspension point. Each operation observes or
+commits one consistent state before unlocking, including the entire key
+list for DEL or EXISTS. Cancellation while queued has no effect. Once
+acquired, the guard stays local through the synchronous operation and drops
+before the caller can encode a reply or perform I/O.
+
+The API exposes no guards or shard identities. Future sharding will fix
+the shard count at startup without dynamic rebalancing. It must preserve
+global admission, exact size and atomic multi-key operations.
+See [ADR-003](adr/003-shared-storage.md) and
+[ADR-004](adr/004-command-atomicity.md) for routing and lock ordering.
+Multi-command transactions remain outside v1 scope.
 
 The planned expiration design uses lazy expiration and periodic sampled
 cleanup. The planned eviction design uses approximate memory accounting

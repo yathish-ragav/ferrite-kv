@@ -1,6 +1,7 @@
 # ADR-004 — Linearizable commands and lock ordering
 
-**Accepted M2 target.** These guarantees await storage implementation.
+**Accepted M2 target.** The library serializes each operation with one
+mutex. The multi-lock rules apply to future fixed sharding.
 
 ## Decision
 

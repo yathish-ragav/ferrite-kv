@@ -54,6 +54,26 @@ and waits for their tasks to exit. Cancellation depends on cooperative
 asynchronous handlers yielding to Tokio. A blocking handler can delay
 shutdown indefinitely.
 
+### Library storage
+
+Each store independently caps live entries (default 100,000) and the sum
+of key and value lengths (default 64 MiB). An empty pair consumes an entry.
+SET copies visible bytes into store-owned buffers so even tiny slices of
+large caller allocations cannot pin those allocations in the map.
+Replacements reuse the stored key. Capacity errors contain no input bytes.
+
+These caps exclude map buckets retained after deletion, allocator overhead,
+temporary overlap during copies and outstanding GET snapshots. Callers can
+keep old values alive after overwrite or deletion. The caps provide no RSS
+guarantee. Fallible reservations cover map growth and payload buffers.
+Other allocations can still terminate the process on exhaustion.
+
+Storage is independent of TCP. Callers must bound inputs, concurrent waits
+and retained replies separately. Hashing, copying and processing multi-key
+lists run synchronously under the mutex, so large inputs can delay other
+operations. Future network integration must preserve the protocol limits
+and backpressure.
+
 ## Persistence
 
 Persistence is planned. Persistence files must receive appropriate
