@@ -20,19 +20,47 @@ data integrity, recoverability, security and measurable performance.
 
 ## Runtime
 
-FerriteKV will use the Tokio multi-thread runtime.
+The executable starts a Tokio multi-thread runtime, initializes tracing
+with `RUST_LOG`, and validates the server configuration. The optional
+`FERRITE_BIND_ADDR` environment variable accepts an IPv4 or IPv6 loopback
+socket address and defaults to `127.0.0.1:6379`. Port zero requests a port
+from the OS. Invalid configuration, signal registration failures, and
+bind failures produce an error on stderr and a nonzero exit status.
+
+Startup registers SIGINT and SIGTERM handlers on Unix and a Ctrl+C
+handler on Windows before binding. The executable binds through the
+server listener, which logs the actual address and starts the bounded
+accept loop with the RESP2 connection handler.
 
 Network operations must not unnecessarily block runtime workers.
 Storage synchronization must use narrow critical sections.
 No synchronous storage lock may be held across an await point.
 
+### Shutdown
+
+The executable polls the signal and listener futures together. A signal
+sets a shared watch state observed by the listener and all connection
+handlers. Tokio retains notifications received after registration, and
+the watch state stays set even if the listener has yet to poll it. The
+listener stops admitting connections and closes the listening socket
+before waiting for active handlers. Shutdown cancels pending connection
+I/O, so responses already being written may be truncated.
+
+The listener allows a default 10-second grace period for handlers to
+exit, then aborts and joins any remaining tasks. Tokio cancellation
+requires handlers to yield. The executable logs shutdown initiation and
+completion and waits for listener cleanup before returning. If the
+listener returns first, the signal future is dropped with it.
+
+The Unix executable shutdown tests require the `kill` utility on `PATH`
+to send signals to the child process.
+
 ### RESP2 connections
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
-It exposes an async entry point for the listener's handler closure. The
-binary's startup path will wire these together in the runtime integration
-increment. The networking layer currently handles temporary PING and ECHO
-commands with binary-safe bulk arguments.
+The temporary command set consists of `PING` (optionally with one bulk
+argument) and `ECHO` (with one bulk argument). Bulk arguments and replies
+are binary-safe.
 
 The handler decodes and writes one response at a time, preserving order and
 applying TCP backpressure while a client is slow to read. It checks shutdown
@@ -47,13 +75,14 @@ response write has its own deadline, including any waits for socket capacity.
 
 ## Storage
 
-Storage will use sharded HashMaps.
+Storage is planned and will use sharded HashMaps.
 
 Sharding is configured at startup and is not dynamically rebalanced.
 Cross-shard operations are not transactional in v1.
 
-Expiration uses lazy expiration and periodic sampled cleanup.
-Eviction uses approximate memory accounting and sampled LRU.
+The planned expiration design uses lazy expiration and periodic sampled
+cleanup. The planned eviction design uses approximate memory accounting
+and sampled LRU.
 
 ## Persistence
 
@@ -64,6 +93,9 @@ behavior are documented in PERSISTENCE.md.
 ## Scope
 
 FerriteKV v1 is single-node.
+
+The current executable serves RESP2 over loopback TCP. Storage commands,
+authentication, persistence, expiration and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ impl Default for ServerConfig {
 /// Errors produced while validating server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
+    InvalidBindAddress,
     NonLoopbackBindAddress,
     ZeroMaxConnections,
     MaxConnectionsExceedsSemaphoreLimit,
@@ -53,6 +55,7 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
+            Self::InvalidBindAddress => "FERRITE_BIND_ADDR must be a valid socket address",
             Self::NonLoopbackBindAddress => {
                 "non-loopback binding is disabled until authentication is implemented"
             }
@@ -77,6 +80,19 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl ServerConfig {
+    /// Apply the optional executable bind address and validate the configuration.
+    pub fn from_bind_override(bind_addr: Option<&OsStr>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+        if let Some(address) = bind_addr {
+            config.bind_addr = address
+                .to_str()
+                .and_then(|address| address.parse().ok())
+                .ok_or(ConfigError::InvalidBindAddress)?;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Validate configuration before starting the server.
     ///
     /// Non-loopback addresses are deliberately rejected until the
@@ -123,6 +139,18 @@ mod tests {
         let config = ServerConfig::default();
         assert!(config.validate().is_ok());
         assert_eq!(config.response_write_timeout, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn missing_bind_override_preserves_the_default_address() {
+        let config = ServerConfig::from_bind_override(None).unwrap();
+        assert_eq!(config.bind_addr, "127.0.0.1:6379".parse().unwrap());
+    }
+
+    #[test]
+    fn accepts_ipv6_loopback_with_an_ephemeral_port() {
+        let config = ServerConfig::from_bind_override(Some(OsStr::new("[::1]:0"))).unwrap();
+        assert_eq!(config.bind_addr, "[::1]:0".parse().unwrap());
     }
 
     #[test]
