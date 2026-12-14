@@ -1,5 +1,6 @@
 """Immutable qualification inputs. Current execution checks are separate from historical replay."""
 
+from copy import deepcopy
 from datetime import datetime, timedelta
 import hashlib
 import os
@@ -8,6 +9,7 @@ import re
 
 from .configuration import GIB, MIB, canonical, default_config, exact, fields, identity, integer, require
 from .provenance import BUILD_COMMANDS, BUILD_ENVIRONMENT, environment_digests, git, sha256
+from .resources import validate_thermal
 from .schedule import generate
 from .storage import ATTEMPT_RESERVE, SESSION_OPEN_RESERVE, TERMINAL_RESERVE, policy
 
@@ -16,7 +18,7 @@ REAL = "operator-approved"
 PILOT = default_config("pilot")
 PRIMARY = default_config("primary")
 STORAGE = policy(PILOT["resources"]["planning_evidence_bytes"])
-POLICY = {
+POLICY_V1 = {
     "schema": "exp002-qualification-policy-v1",
     "evaluator": "exp002-evaluator-v1",
     "pilot_configuration_sha256": identity(PILOT),
@@ -40,6 +42,24 @@ POLICY = {
                 "per_attempt_metadata_bytes": 32768, "safety_percent": 125,
                 "extra_samples": 12, "report_percent": 200},
 }
+
+
+# Only the thermal reduction and its decision diagnostics differ.
+POLICY = deepcopy(POLICY_V1) | {
+    "schema": "exp002-qualification-policy-v2",
+    "evaluator": "exp002-evaluator-v2",
+}
+DECISION_SCHEMA = {
+    POLICY_V1["evaluator"]: "exp002-pilot-decision-v1",
+    POLICY["evaluator"]: "exp002-pilot-decision-v2",
+}
+
+
+def replay_evaluator(policy_record):
+    require(type(policy_record) is dict, "missing qualification policy")
+    expected = POLICY_V1 if policy_record.get("schema") == POLICY_V1["schema"] else POLICY
+    exact(policy_record, expected, "frozen qualification policy")
+    return expected["evaluator"]
 
 
 def digest(value, label, width=64):
@@ -149,8 +169,13 @@ def authorization(build, mode, destination, operator, approved_utc, decision=Non
               "policy_sha256": identity(POLICY), "storage_policy": STORAGE}
     if mode == "primary":
         require(type(decision) is dict and decision.get("status") == "PASS" and
-                decision.get("eligible_for_primary_approval") is True and build["kind"] == "release",
+                decision.get("eligible_for_primary_approval") is True and build["kind"] == "release" and
+                decision.get("evidence_class") == "pilot",
                 "primary requires a qualifying real pilot")
+        exact(decision.get("schema"), DECISION_SCHEMA[POLICY["evaluator"]], "current decision schema")
+        exact(decision.get("evaluator"), POLICY["evaluator"], "current evaluator")
+        require(type(decision.get("inputs")) is dict, "missing decision inputs")
+        exact(decision["inputs"].get("policy_sha256"), identity(POLICY), "current decision policy")
         require(timestamp(approved_utc) >= timestamp(decision["inputs"]["sealed_utc"]),
                 "primary approval predates pilot evidence")
         record.update(decision_sha256=identity(decision), pilot_evidence_sha256=decision["evidence_sha256"],
@@ -161,9 +186,16 @@ def authorization(build, mode, destination, operator, approved_utc, decision=Non
 
 def binding(build, policy_record, approval):
     exact(policy_record, POLICY, "frozen qualification policy")
+    return _checked_binding(build, policy_record, approval)
+
+
+def _checked_binding(build, policy_record, approval):
+    replay_evaluator(policy_record)
     require(type(approval) is dict, "pilot approval required")
     expected = authorization(build, "pilot", approval.get("destination"), approval.get("operator"),
                              approval.get("approved_utc"))
+    # The approval envelope is unchanged. Its digest binds the entire versioned policy.
+    expected["policy_sha256"] = identity(policy_record)
     exact(approval, expected, "pilot authorization")
     result = {"build": build, "policy": policy_record, "approval": approval}
     require(all(len(canonical(value)) <= 65536 for value in result.values()), "oversized qualification input")
@@ -172,7 +204,13 @@ def binding(build, policy_record, approval):
 
 def validate_binding(manifest, config, schedule):
     bundle = fields(manifest["qualification"], "build policy approval", "pilot qualification binding")
-    binding(bundle["build"], bundle["policy"], bundle["approval"])
+    _checked_binding(bundle["build"], bundle["policy"], bundle["approval"])
+    require(type(manifest.get("host")) is dict, "missing pilot host")
+    thermal = manifest["host"].get("thermal")
+    if bundle["policy"]["evaluator"] == POLICY["evaluator"]:
+        validate_thermal(thermal, discovery=True)
+    else:
+        require(type(thermal) is dict and "throttle_discovery" not in thermal, "invalid v1 thermal evidence")
     exact(config, PILOT, "accepted pilot configuration")
     exact(identity(schedule), POLICY["pilot_schedule_sha256"], "accepted pilot schedule")
     exact(manifest.get("storage_policy"), STORAGE, "authorized budget")

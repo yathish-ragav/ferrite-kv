@@ -1,8 +1,11 @@
+from contextlib import closing
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from _support import smoke_plan
+from supervisor import resources
 from supervisor.configuration import GIB
 from supervisor.resources import (UNAVAILABLE, ResourceInvalid, host, kib_fields, require_resources)
 
@@ -43,3 +46,69 @@ class ResourceTests(unittest.TestCase):
             for field in ("affinity_cpu_ids", "frequency_policy", "cgroups", "load_1_5_15_minutes",
                           "power_supply", "thermal", "limits", "physical_topology"):
                 self.assertIn(field, result)
+
+
+class CounterDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.base = self.root / "devices/system/cpu"
+        self.base.mkdir(parents=True)
+        sysfs = patch.object(resources, "SYS", self.root)
+        sysfs.start()
+        self.addCleanup(sysfs.stop)
+
+    def counter(self, cpu, kind):
+        path = self.base / f"cpu{cpu}/thermal_throttle/{kind}_throttle_count"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("7")
+        return str(path)
+
+    def test_core_and_package_capacity_and_sorted_selection(self):
+        limit = resources.MAX_SENSOR_FILES
+        self.assertEqual(limit, 64)
+        self.assertEqual(resources.throttle_counters(), (UNAVAILABLE, "complete"))
+        for kind in ("core", "package"):
+            paths = []
+            for i in reversed(range(limit + 20)):
+                paths.append(self.counter(i, kind))
+                if len(paths) in (1, limit, limit + 1, limit + 20):
+                    with self.subTest(kind=kind, count=len(paths)), patch.object(
+                            resources, "text", wraps=resources.text) as read:
+                        counts, state = resources.throttle_counters()
+                        self.assertEqual(list(counts), sorted(paths)[:limit])
+                        self.assertEqual(read.call_count, min(len(paths), limit))
+                        self.assertEqual(state, "complete" if len(paths) <= limit else "truncated")
+            for path in paths:
+                Path(path).unlink()
+
+    def test_core_and_package_share_the_read_limit(self):
+        for cpu in range(32):
+            self.counter(cpu, "package")
+            self.counter(cpu, "core")
+        self.assertEqual(resources.throttle_counters()[1], "complete")
+        self.counter(32, "core")
+        counts, state = resources.throttle_counters()
+        self.assertEqual((len(counts), state), (64, "truncated"))
+
+    def test_directory_scan_budget_marks_unknown(self):
+        self.counter(0, "core")
+        for index in range(4):
+            (self.base / f"other{index}").touch()
+        with patch.object(resources, "MAX_CPUS", 3):
+            self.assertEqual(resources.throttle_counters()[1], "unknown")
+
+    def test_partial_enumeration_keeps_readable_entries(self):
+        path = self.counter(0, "core")
+        scandir = resources.os.scandir
+
+        def broken(directory):
+            with scandir(directory) as entries:
+                yield next(entries)
+                raise PermissionError
+
+        with patch.object(resources.os, "scandir", side_effect=lambda directory: closing(broken(directory))):
+            self.assertEqual(resources.throttle_counters(), ({path: "7"}, "unknown"))
+        with patch.object(resources.os, "scandir", side_effect=PermissionError):
+            self.assertEqual(resources.throttle_counters(), (UNAVAILABLE, "unknown"))

@@ -1,5 +1,8 @@
 # ENG-014 pilot qualification and authorization
 
+V1 is retained for historical replay. [ENG-015](qualification-v2.md)
+specifies the policy for new pilots and documents the v1 thermal limitations.
+
 This is a pre-measurement policy for the accepted Linux host and EXP-002
 plans. No operator approval, host qualification or performance result is
 included. The [research estimands](../METHODOLOGY.md) are unchanged.
@@ -29,7 +32,7 @@ shape is in [analysis/qualification.py](../analysis/qualification.py).
 | Schema | Contents and checks |
 | --- | --- |
 | `exp002-build-evidence-v2` | `kind`, `source`, `experiment_sha256`, `executables`, `build`, `target`, `started_utc`, `completed_utc`, `exit_codes`. A release needs a clean index, tracked and nonignored untracked state, branch `m2/command-storage`, HEAD equal to the local upstream and zero divergence. Refresh and review upstream before starting. The source includes the lockfile digest. Experiment identity hashes the path-to-file-digest map for the tracked experiment tree and `examples/exp002.rs`. |
-| `exp002-qualification-policy-v1` | Exact exported `POLICY`, including both configuration and schedule digests, evaluator v1, correctness rule, worker, window, late, environment, memory and storage thresholds. No runtime policy override. |
+| `exp002-qualification-policy-v1` | Historical `POLICY_V1`, including both configuration and schedule digests, evaluator v1, correctness rule, worker, window, late, environment, memory and storage thresholds. No runtime policy override. |
 | `exp002-pilot-authorization-v1` | `mode`, `approval`, `operator`, `approved_utc`, `campaign_id`, `destination`, `source_revision`, `build_sha256`, `executables`, `configuration_sha256`, `schedule_sha256`, `policy_sha256`, `storage_policy`. The operator explicitly approves a pilot and output root. The issuer binds one fresh plan ID with a UUID suffix and its absolute destination. The approval must be `operator-approved` for execution. |
 | `exp002-pilot-decision-v1` | `evaluator`, `evidence_class`, `inputs`, `evidence_sha256`, `criteria`, `projection`, `primary_configuration_sha256`, `primary_schedule_sha256`, `status`, `eligible_for_primary_approval`. Inputs identify the campaign, active logical/group/attempt/generation tuples, source revision, final session time, final seal and digest of all seal identities, frozen checksums, both journals, build, authorization, policy, configuration and schedule. Each criterion records its ID, rule, observations, availability, status, evidence digest and reason. |
 | `exp002-primary-authorization-v1` | Same approval fields for a separate primary destination, operator decision, mode and plan, plus `decision_sha256`, `pilot_evidence_sha256`, `projected_bytes` and `headroom`. Validation replays the pilot and requires an identical recomputed real PASS, the same live build and current identities, approval after the pilot, and physical projection headroom. There is no primary issuer or launch route. |
@@ -155,7 +158,8 @@ can exhaust disk between checks. No automatic budget extension is allowed.
 
 ## Operator procedure
 
-**Future pilot task only.** Start at the repository root after review,
+**Future pilot task only.** These commands now export and require
+[policy v2](qualification-v2.md). V1 campaigns cannot resume. Start at the repository root after review,
 acceptance, baseline CI and explicit permission. Use a durable external
 filesystem with sufficient space for a fresh target and evidence. Keep
 this shell and its environment for the entire procedure. The example

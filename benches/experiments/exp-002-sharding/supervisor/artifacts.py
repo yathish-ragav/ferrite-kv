@@ -15,7 +15,8 @@ from . import DRIVER_SCHEMA, RESULTS_SCHEMA
 from .configuration import canonical, exact, fields, identity, integer, require, strict_json, validate
 from .lifecycle import STREAMS, readiness
 from .provenance import runtime_settings, sha256
-from .qualification import validate_binding
+from .qualification import POLICY, validate_binding
+from .resources import validate_thermal
 from .schedule import generate, verify
 from .storage import (EVENT_LIMIT as MAX_EVENTS, LINE_LIMIT as MAX_LINE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
                       SESSION_OPEN_RESERVE, TERMINAL_RESERVE,
@@ -509,8 +510,13 @@ class Campaign:
               "server selectors")
         integer(outcome["elapsed_ms"], "attempt elapsed milliseconds")
         integer(outcome["resource_samples"], "resource sample count", 0, SAMPLE_COUNT_LIMIT)
-        exact(sum(1 for _ in records(path / "resources.jsonl")), outcome["resource_samples"],
-              "persisted resource sample count")
+        count = 0
+        for sample in records(path / "resources.jsonl"):
+            if self.qualification is not None:
+                discovery = self.qualification["policy"]["evaluator"] == POLICY["evaluator"]
+                validate_thermal(sample.get("thermal"), discovery)
+            count += 1
+        exact(count, outcome["resource_samples"], "persisted resource sample count")
         truncated = fields(outcome["output_truncated"], " ".join(STREAMS), "truncation flags")
         require(all(type(flag) is bool for flag in truncated.values()), "invalid truncation flag")
         history.pending = None

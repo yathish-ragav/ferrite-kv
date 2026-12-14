@@ -98,6 +98,7 @@ def primary_contract(args, config):
     exact(document(args.policy), POLICY, "primary qualification policy")
     snapshot = load(args.pilot_campaign)
     decision = evaluate(snapshot)
+    exact(snapshot.manifest["qualification"]["policy"], POLICY, "current pilot policy")
     exact(document(args.pilot_qualification, 262144), decision, "recomputed pilot qualification")
     require(decision["eligible_for_primary_approval"], "primary requires a qualifying real pilot")
     build = document(args.build_evidence)

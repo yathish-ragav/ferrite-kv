@@ -100,6 +100,7 @@ def execute_session(campaign, config, schedule, manifest, history, replace_group
         require(approved is not None and approved["build"]["kind"] == "release",
                 "timed execution is gated pending qualification")
         exact(manifest.get("qualification"), approved, "original pilot approval")
+        exact(approved["policy"], POLICY, "current pilot policy")
         exact(str(campaign.path), approved["approval"]["destination"], "approved destination")
         exact(config, PILOT, "approved pilot")
         require(timestamp(approved["approval"]["approved_utc"]) <= timestamp(utc()),
@@ -225,6 +226,7 @@ def resume(path, expected_config=None, replace_group=None, reason=None, expected
             require(config["campaign_mode"] == timed_mode == "pilot" and approval_path is not None and
                     "qualification" in manifest, "timed execution is gated pending qualification")
             approved = manifest["qualification"]
+            exact(approved["policy"], POLICY, "current pilot policy")
             exact(document(approval_path), approved["approval"], "original pilot authorization")
             exact(str(campaign.path), approved["approval"]["destination"], "resume destination")
             require(approved["build"]["kind"] == "release", "synthetic authorization rejected")
@@ -350,7 +352,8 @@ def new_pilot(args, config, schedule, on_created):
     pilot_start(paths, config, root / "SUSPEND")
     prepare_streams(schedule)
     provenance = verify_current(approved["build"], args.server, args.driver)
-    observations = host(paths, config["server_workers"], [row["driver_workers"] for row in schedule["runs"]])
+    observations = host(paths, config["server_workers"], [row["driver_workers"] for row in schedule["runs"]],
+                        pilot=True)
     observations["platform_profile"] = platform_profile()
     campaign = Campaign.initialize(root, config, schedule, provenance, observations, STORAGE,
                                    observations["disks"]["output"]["available_bytes"], approved)

@@ -5,8 +5,9 @@ from pathlib import Path
 import re
 
 from supervisor.configuration import canonical, exact, fields, identity, require
-from supervisor.qualification import POLICY, STORAGE, SYNTHETIC, digest, timestamp
-from supervisor.resources import UNAVAILABLE, controls
+from supervisor.qualification import (DECISION_SCHEMA, POLICY, POLICY_V1, STORAGE, SYNTHETIC,
+                                      digest, replay_evaluator, timestamp)
+from supervisor.resources import UNAVAILABLE, controls, validate_thermal
 
 from .statistics import describe
 
@@ -98,6 +99,79 @@ def counters(thermal):
     return {name: int(value) for name, value in values.items()}
 
 
+class ThermalCounters:
+    """V2 compares each path with its own baseline and last readable endpoint."""
+
+    def __init__(self, thermal):
+        self.diagnostics = {
+            "max_baseline_delta": None, "max_adjacent_increase": None, "max_gap_increase": None,
+            "resets": 0, "missing_paths": 0, "unreadable_paths": 0, "unexpected_paths": 0,
+            "unavailable_maps": 0, "truncated_maps": 0, "unknown_maps": 0,
+        }
+        self.incomplete = False
+        baseline = self.read(thermal)
+        self.expected = frozenset(baseline)
+        self.initial = {path: value for path, value in baseline.items() if value is not None}
+        self.last = self.initial.copy()
+        self.adjacent = set(self.initial)
+        if not baseline or len(self.initial) != len(baseline):
+            self.incomplete = True
+        self.increased = False
+
+    def read(self, thermal):
+        validate_thermal(thermal, discovery=True)
+        discovery = thermal["throttle_discovery"]
+        if discovery != "complete":
+            self.diagnostics[discovery + "_maps"] += 1
+            self.incomplete = True
+        counts = thermal["throttle_event_counts"]
+        if counts == {} or counts == UNAVAILABLE:
+            self.diagnostics["unavailable_maps"] += 1
+            return {}
+        values = {}
+        for path, raw in counts.items():
+            require(type(path) is str and path.strip(), "invalid thermal counter path")
+            if type(raw) is str and re.fullmatch("[0-9]{1,20}", raw):
+                values[path] = int(raw)
+            else:
+                values[path] = None
+                self.diagnostics["unreadable_paths"] += 1
+        return values
+
+    def maximum(self, name, difference):
+        self.diagnostics[name] = max(self.diagnostics[name] or 0, difference)
+
+    def missing_attempt(self):
+        self.adjacent.clear()
+        self.incomplete = True
+
+    def observe(self, thermal):
+        values = self.read(thermal)
+        self.diagnostics["missing_paths"] += len(self.expected - values.keys())
+        self.diagnostics["unexpected_paths"] += len(values.keys() - self.expected)
+        if values.keys() != self.expected or None in values.values():
+            self.incomplete = True
+        readable = set()
+        for path, value in values.items():
+            if value is None:
+                continue
+            readable.add(path)
+            if path in self.initial:
+                self.maximum("max_baseline_delta", value - self.initial[path])
+            if path in self.last:
+                difference = value - self.last[path]
+                key = "max_adjacent_increase" if path in self.adjacent else "max_gap_increase"
+                self.maximum(key, difference)
+                if difference < 0:
+                    self.diagnostics["resets"] += 1
+                    self.incomplete = True
+                elif difference > POLICY["environment"]["throttle_delta"]:
+                    self.increased = True
+            # A reset starts a new comparison without replacing the original baseline.
+            self.last[path] = value
+        self.adjacent = readable
+
+
 def package_temperature(thermal):
     zones = thermal.get("zone_type")
     temperatures = thermal.get("millidegree_celsius")
@@ -154,17 +228,25 @@ def background(host):
 class Observations:
     """Reduce telemetry while the evidence reader holds the campaign lock."""
 
-    def __init__(self, host):
+    def __init__(self, host, policy=POLICY):
         fields(host["frequency_policy"], "governor driver minimum_khz maximum_khz", "frequency policy")
         fields(host["power_supply"], "type online status", "power supply")
-        fields(host["thermal"], "millidegree_celsius zone_type hwmon_millidegree_celsius "
-               "throttle_event_counts", "host thermal sensors")
         self.reference = controls(host["frequency_policy"], host["power_supply"], host["platform_profile"])
-        self.initial = counters(host["thermal"])
-        self.previous = self.initial
+        self.evaluator = replay_evaluator(policy)
+        if self.evaluator == POLICY_V1["evaluator"]:
+            fields(host["thermal"], "millidegree_celsius zone_type hwmon_millidegree_celsius "
+                   "throttle_event_counts", "host thermal sensors")
+            self.thermal = None
+            self.initial = counters(host["thermal"])
+            self.previous = self.initial
+            self.maximum_delta = None
+            incomplete = not self.initial
+        else:
+            self.thermal = ThermalCounters(host["thermal"])
+            incomplete = self.thermal.incomplete
         self.baseline_temp = package_temperature(host["thermal"])
         self.states = {"controls": control_status(self.reference, self.reference),
-                       "throttle": PASS if self.initial else UNCERTAIN, "load": background(host),
+                       "throttle": UNCERTAIN if incomplete else PASS, "load": background(host),
                        "memory": PASS, "disk": PASS, "cooldown": PASS, "coverage": PASS}
         self.last_time = None
         self.sealed_utc = None
@@ -174,7 +256,6 @@ class Observations:
         self.control_counts = {FAIL: 0, UNCERTAIN: 0}
         self.runs = []
         self.minima = {}
-        self.maximum_delta = None
         self.resources(host, True)
 
     def chronology(self, *times):
@@ -211,6 +292,21 @@ class Observations:
             if type(value) is int:
                 self.minima[name] = min(value, self.minima.get(name, value))
 
+    def legacy_throttle(self, sample):
+        """Preserve v1 whole-map comparison for historical decisions."""
+        values = counters(sample["thermal"])
+        if not values or not self.previous or values.keys() != self.previous.keys():
+            self.update("throttle", UNCERTAIN)
+        else:
+            for name, value in values.items():
+                if value < self.previous[name]:
+                    self.update("throttle", UNCERTAIN)
+                delta = value - self.initial[name]
+                self.maximum_delta = max(delta, self.maximum_delta or 0)
+                if value - self.previous[name] > POLICY_V1["environment"]["throttle_delta"]:
+                    self.update("throttle", FAIL)
+            self.previous = values
+
     def attempt(self, attempt, samples, sizes, valid, duration=None):
         elapsed, largest, count, gap = 0, 0, 0, 0
         final = None
@@ -224,20 +320,19 @@ class Observations:
             if control != PASS:
                 self.control_counts[control] += 1
             self.update("controls", control)
-            values = counters(sample["thermal"])
-            if not values or not self.previous or values.keys() != self.previous.keys():
-                self.update("throttle", UNCERTAIN)
+            if self.thermal is None:
+                self.legacy_throttle(sample)
             else:
-                for name, value in values.items():
-                    if value < self.previous[name]:
-                        self.update("throttle", UNCERTAIN)
-                    delta = value - self.initial[name]
-                    self.maximum_delta = max(delta, self.maximum_delta or 0)
-                    if value - self.previous[name] > POLICY["environment"]["throttle_delta"]:
-                        self.update("throttle", FAIL)
-                self.previous = values
+                self.thermal.observe(sample["thermal"])
             require(final is None or final["cooldown_ms"] is None, "premature cooldown endpoint")
             final = sample
+        if self.thermal is not None:
+            if not count:
+                self.thermal.missing_attempt()
+            if self.thermal.incomplete:
+                self.update("throttle", UNCERTAIN)
+            if self.thermal.increased:
+                self.update("throttle", FAIL)
         rule = POLICY["environment"]
         cooldown = final["cooldown_ms"] if final else None
         temp = package_temperature(final["thermal"]) if final else None
@@ -267,6 +362,9 @@ def evaluate(snapshot):
             snapshot.validation["sessions"] > 0, "qualification requires a sealed, bound pilot")
     bound = manifest["qualification"]
     telemetry = snapshot.observations
+    evaluator = replay_evaluator(bound["policy"])
+    exact(telemetry.evaluator, evaluator, "bound observation evaluator")
+    exact(bound["approval"]["policy_sha256"], identity(bound["policy"]), "approved policy")
     active = snapshot.active
     hashes = snapshot.validation["hashes"]
     seals = hashes["seals"]
@@ -335,7 +433,8 @@ def evaluate(snapshot):
     observations = {
         "memory": telemetry.minima, "disk": telemetry.minima,
         "controls": {"baseline": telemetry.reference, "exceptions": telemetry.control_counts},
-        "throttle": {"max_delta": telemetry.maximum_delta},
+        "throttle": ({"max_delta": telemetry.maximum_delta} if telemetry.thermal is None
+                     else telemetry.thermal.diagnostics.copy()),
         "load": {"averages": manifest["host"]["load_1_5_15_minutes"],
                  "affinity": manifest["host"]["affinity_cpu_ids"]},
         "cooldown": {"endpoints": len(recovered), "baseline_mc": telemetry.baseline_temp,
@@ -350,6 +449,9 @@ def evaluate(snapshot):
                "load": "Initial one-minute load relative to the available logical CPUs.",
                "cooldown": "Compare package temperature after each cooldown to the initial host reading.",
                "coverage": "Require a complete observation interval and bounded gaps."}
+    if telemetry.thermal is not None:
+        reasons["throttle"] = ("Any same-path increase fails. Require complete discovery, "
+                               "unchanged paths and readable counters without resets or gaps.")
     for name, status in telemetry.states.items():
         rule = {"memory": POLICY["memory"], "disk": POLICY["storage"]}.get(name, POLICY["environment"])
         add(name, rule, observations[name], status, reasons[name])
@@ -358,7 +460,7 @@ def evaluate(snapshot):
     add("projection", POLICY["storage"], estimate, status, "Projected primary retention plus publication reserve.")
     overall = combine([criterion["status"] for criterion in criteria])
     synthetic = bound["build"]["kind"] == SYNTHETIC
-    return {"schema": "exp002-pilot-decision-v1", "evaluator": POLICY["evaluator"],
+    return {"schema": DECISION_SCHEMA[evaluator], "evaluator": evaluator,
             "evidence_class": SYNTHETIC if synthetic else "pilot", "inputs": inputs,
             "evidence_sha256": evidence, "criteria": criteria, "projection": estimate,
             "primary_configuration_sha256": POLICY["primary_configuration_sha256"],

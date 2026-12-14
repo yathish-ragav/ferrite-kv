@@ -3,7 +3,7 @@
 `exp002-results-v1` binds supervisor artifacts to a frozen
 `exp002-config-v1` configuration, an `exp002-schedule-v1` schedule and
 the accepted [exp002-driver-v1](driver-v1.md) output. Executable modes are
-correctness smoke and the [authorized pilot](qualification-v1.md). Python 3.10+ is required. Execution and resume use
+correctness smoke and the [authorized pilot](qualification-v2.md). Python 3.10+ is required. Execution and resume use
 Linux procfs for socket ownership, running image identity and worker
 observations, and POSIX advisory locks on a local filesystem that supports
 file and directory synchronization.
@@ -217,6 +217,37 @@ and available CPU throttling event counters. Load is the 1/5/15-minute
 `getloadavg` result in decimal strings. Missing or unsupported
 observations use `"unavailable"`. This is distinct from a measured zero.
 
+### Pilot throttle counter discovery
+
+[Qualification v2](qualification-v2.md) requires `thermal.throttle_discovery`
+beside `thermal.throttle_event_counts` in both the frozen host and every
+`resources.jsonl` sample, including cooldown. The manifest and attempt
+checksums cover these values. The policy bound by the approval and session
+seals selects this extension. Historical v1 and unbound records keep the
+original thermal fields. Missing or malformed v2 metadata invalidates replay.
+
+The collector scans `cpu*/thermal_throttle/*_throttle_count` under
+`/sys/devices/system/cpu`. It processes at most 4,096 directory entries per
+directory with one extra probe to detect overflow. It orders discovered
+CPU names and then matching filenames lexicographically. Core and package
+paths share a 64-file limit. The collector checks for a 65th match without
+reading its value. Each retained read still has a 4,096-byte limit.
+Unreadable values retain their path and the `"unavailable"` marker.
+
+| Discovery state | Meaning |
+| --- | --- |
+| `complete` | Enumeration finished within bounds. A scan with no matches records unavailable counters and cannot qualify. |
+| `truncated` | At least 65 matches were found. The map must contain exactly 64 entries. Known overflow takes precedence over uncertainty about additional paths. |
+| `unknown` | Enumeration failed or exceeded the directory scan budget before overflow could be established. Keep observations obtained from the partial scan. |
+
+A missing throttle directory on a numbered CPU makes discovery unknown.
+Other `cpu*` siblings such as `cpufreq` need not have a throttle directory.
+The scan is non-atomic. Selection is deterministic for the same discovered
+names, but partial scans can expose different subsets. The existing per-line,
+sample-count and retained-storage limits still apply.
+
+### Resource floors
+
 The hard free-disk floor is at least 3 GiB. Bound pilots add the
 qualification policy's memory floor. Otherwise the optional memory floor
 applies only when configured. There are no automatic
@@ -303,6 +334,8 @@ pilot observations before authorizing the primary.
 
 [ENG-014](qualification-v1.md) replaces the proposed build-v1 and pilot
 qualification placeholders. Those proposals cannot authorize execution.
+[ENG-015](qualification-v2.md) versions the policy, evaluator and decision
+within the same evidence format. V1 qualification is replay-only.
 Only bound pilots add the exact `qualification` object to the manifest,
 `platform_profile` to host observations, `qualification_sha256` to both
 session boundaries and `controls` and `cooldown_ms` to every resource

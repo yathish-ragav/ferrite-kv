@@ -20,11 +20,12 @@ eight for pilot qualification.
 
 Task #017B2A implements the deterministic Rust driver and its correctness
 checks. Task #017B2B adds the experiment supervisor and correctness-only
-verification. **The pilot and primary performance campaigns remain
-unexecuted.** Task #017B2C adds retained-evidence admission and the
+verification. Task #017B2C adds retained-evidence admission and the
 [analysis methodology and tools](METHODOLOGY.md). Task #017C1A adds
 [qualification records, thresholds and the operator procedure](schema/qualification-v1.md).
-No pilot approval or qualification is supplied.
+The first sealed pilot failed qualification. [ENG-015](schema/qualification-v2.md)
+corrects thermal diagnostics for future pilots and preserves the original
+decision on replay. Primary execution and public reporting remain disabled.
 
 ## Supervisor
 

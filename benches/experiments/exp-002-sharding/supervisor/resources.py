@@ -1,5 +1,6 @@
 """Bounded Linux observations and campaign resource safeguards."""
 
+from heapq import nsmallest
 from itertools import islice
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import resource
 import shutil
 import sys
 
-from .configuration import identity
+from .configuration import fields, identity, require
 
 UNAVAILABLE = "unavailable"
 PROC = Path("/proc")
@@ -64,13 +65,72 @@ def sys_values(base, pattern):
     return {str(path): text(path, 4096) for path in files} or UNAVAILABLE
 
 
-def thermal():
-    return {
+def throttle_counters():
+    """Bound directory scans separately from the shared counter read budget."""
+    base = SYS / "devices/system/cpu"
+    state = "complete"
+
+    def names(directory, *, optional=False):
+        nonlocal state
+        try:
+            try:
+                scan = os.scandir(directory)
+            except (FileNotFoundError, NotADirectoryError):
+                if optional:
+                    return
+                raise
+            with scan as entries:
+                for index, entry in enumerate(entries):
+                    if index == MAX_CPUS:
+                        state = "unknown"
+                        break
+                    yield entry.name
+        except OSError:
+            # Entries yielded before an enumeration failure still carry evidence.
+            state = "unknown"
+
+    cpus = sorted(name for name in names(base) if name.startswith("cpu"))
+    counts = {}
+    for cpu in cpus:
+        directory = base / cpu / "thermal_throttle"
+        # The cpu* glob also covers siblings such as cpufreq without a throttle directory.
+        entries = names(directory, optional=not cpu[3:].isdigit())
+        matches = (name for name in entries if name.endswith("_throttle_count"))
+        # Select before reading, independently of filesystem enumeration order.
+        for name in nsmallest(MAX_SENSOR_FILES + 1 - len(counts), matches):
+            if len(counts) == MAX_SENSOR_FILES:
+                return counts, "truncated"
+            path = directory / name
+            counts[str(path)] = text(path, 4096)
+    return counts or UNAVAILABLE, state
+
+
+def validate_thermal(thermal, discovery):
+    keys = "millidegree_celsius zone_type hwmon_millidegree_celsius throttle_event_counts"
+    fields(thermal, keys + (" throttle_discovery" if discovery else ""), "thermal observations")
+    for key in keys.split():
+        values = thermal[key]
+        require(values == UNAVAILABLE or (type(values) is dict and len(values) <= MAX_SENSOR_FILES and
+                all(type(item) is str for item in values.values())), "invalid thermal observations")
+    if discovery:
+        state = thermal["throttle_discovery"]
+        require(state in ("complete", "truncated", "unknown"), "invalid throttle discovery")
+        counts = thermal["throttle_event_counts"]
+        require(state != "truncated" or (type(counts) is dict and len(counts) == MAX_SENSOR_FILES),
+                "inconsistent throttle truncation")
+
+
+def thermal(*, pilot=True):
+    counts, state = throttle_counters()
+    readings = {
         "millidegree_celsius": sys_values(SYS / "class/thermal", "thermal_zone*/temp"),
         "zone_type": sys_values(SYS / "class/thermal", "thermal_zone*/type"),
         "hwmon_millidegree_celsius": sys_values(SYS / "class/hwmon", "hwmon*/temp*_input"),
-        "throttle_event_counts": sys_values(SYS / "devices/system/cpu", "cpu*/thermal_throttle/*_throttle_count"),
+        "throttle_event_counts": counts,
     }
+    if pilot:
+        readings["throttle_discovery"] = state
+    return readings
 
 
 def power():
@@ -192,7 +252,7 @@ def platform_profile():
     return text(SYS / "firmware/acpi/platform_profile")
 
 
-def host(paths, server_workers, driver_workers):
+def host(paths, server_workers, driver_workers, *, pilot=False):
     model = UNAVAILABLE
     for line in text(PROC / "cpuinfo", 1024 * 1024).splitlines():
         key, _, value = line.partition(":")
@@ -210,7 +270,7 @@ def host(paths, server_workers, driver_workers):
         "affinity_cpu_ids": affinity, "byte_order": sys.byteorder,
         "frequency_policy": frequency_policy(),
         "disks": disks(paths), "memory": memory(), "power_supply": power(),
-        "thermal": thermal(), "load_1_5_15_minutes": load(), "limits": process_limits(),
+        "thermal": thermal(pilot=pilot), "load_1_5_15_minutes": load(), "limits": process_limits(),
         "cgroups": cgroups(), "server_workers_requested": server_workers,
         "driver_workers_scheduled": sorted(set(driver_workers)),
     }
@@ -222,9 +282,9 @@ def process_rss(child):
     return kib_fields(PROC / str(child.pid) / "status", ("VmRSS",))["VmRSS"]
 
 
-def sample(paths, server=None, driver=None):
+def sample(paths, server=None, driver=None, *, pilot=False):
     return {"disks": disks(paths), "memory": memory(), "server_sampled_rss_bytes": process_rss(server),
-            "driver_sampled_rss_bytes": process_rss(driver), "thermal": thermal(),
+            "driver_sampled_rss_bytes": process_rss(driver), "thermal": thermal(pilot=pilot),
             "load_1_5_15_minutes": load()}
 
 

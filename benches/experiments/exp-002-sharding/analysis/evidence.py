@@ -9,6 +9,8 @@ from supervisor.artifacts import Campaign, document, records
 from supervisor.configuration import exact, fields, identity, integer, read_json, require
 from supervisor.provenance import (BUILD_COMMANDS, BUILD_ENVIRONMENT, INHERITED_RUNTIME,
                                    sha256, verify_executables)
+from supervisor.qualification import POLICY
+from supervisor.resources import validate_thermal
 from supervisor.storage import inventory, retained
 from supervisor.validation import REPORT_LIMIT, invocation
 
@@ -143,7 +145,7 @@ def verify_boundary(boundary, manifest):
     observe_resources(boundary["disks"], boundary["memory"])
 
 
-def telemetry(path, bound=False):
+def telemetry(path, bound=False, discovery=False):
     extension = " controls cooldown_ms" if bound else ""
     previous = -1
     for sample in records(path / "resources.jsonl"):
@@ -156,10 +158,7 @@ def telemetry(path, bound=False):
         observe_resources(sample["disks"], sample["memory"])
         for role in ("server", "driver"):
             observed_bytes(sample[f"{role}_sampled_rss_bytes"], "sampled RSS")
-        for values in fields(sample["thermal"], "millidegree_celsius zone_type hwmon_millidegree_celsius "
-                             "throttle_event_counts", "thermal observations").values():
-            require(values == "unavailable" or (type(values) is dict and len(values) <= 64 and
-                    all(type(item) is str for item in values.values())), "invalid thermal observations")
+        validate_thermal(sample["thermal"], discovery)
         yield sample
 
 
@@ -198,6 +197,7 @@ def pilot_resources(samples, raw_bytes):
             "available_output_disk_bytes")
     observations = {key: [] for key in keys}
     thermal = {}
+    discovery_counts = {}
     count = 0
     for sample in samples:
         count += 1
@@ -206,6 +206,9 @@ def pilot_resources(samples, raw_bytes):
                 sample["disks"]["output"]["available_bytes"])):
             if type(value) is int:
                 observations[key].append(value)
+        if "throttle_discovery" in sample["thermal"]:
+            state = sample["thermal"]["throttle_discovery"]
+            discovery_counts[state] = discovery_counts.get(state, 0) + 1
         for kind, sensors in sample["thermal"].items():
             if kind == "zone_type" or type(sensors) is not dict:
                 continue
@@ -219,7 +222,8 @@ def pilot_resources(samples, raw_bytes):
                 sensor["samples"] += 1
                 sensor["min"] = min(sensor["min"], value)
                 sensor["max"] = max(sensor["max"], value)
-    return {"resource_samples": count, "raw_bytes": raw_bytes,
+    extra = {"throttle_discovery_counts": discovery_counts} if discovery_counts else {}
+    return {**extra, "resource_samples": count, "raw_bytes": raw_bytes,
             "resource_extrema": {key: {"min": min(values), "max": max(values)} if values else None
                                  for key, values in observations.items()},
             "thermal_observed_extrema": thermal}
@@ -252,12 +256,13 @@ def load(path, verify_current=False):
                   sorted({row["driver_workers"] for row in schedule["runs"]}), "host scheduled driver workers")
         attempts = []
         bound = "qualification" in manifest
-        observations = Observations(manifest["host"]) if bound else None
+        observations = Observations(manifest["host"], manifest["qualification"]["policy"]) if bound else None
+        discovery = bound and observations.evaluator == POLICY["evaluator"]
         if bound:
             observations.chronology(utc(manifest["qualification"]["approval"]["approved_utc"]))
 
         def verified_samples(location, outcome, report):
-            for sample in telemetry(location, bound):
+            for sample in telemetry(location, bound, discovery):
                 require(sample["elapsed_ms"] <= outcome["elapsed_ms"], "telemetry outside the attempt")
                 if report is not None:
                     floor = config["resources"]["disk_floor_bytes"]
@@ -321,7 +326,7 @@ def load(path, verify_current=False):
                 seconds.extend(keys | second for second in second_rows)
                 if mode == "pilot":
                     pilot.append(keys | {"warmup_get": report["warmup"][0], "warmup_set": report["warmup"][1]} |
-                                 pilot_resources(telemetry(location, bound), campaign.raw_sizes(location)))
+                                 pilot_resources(telemetry(location, bound, discovery), campaign.raw_sizes(location)))
 
         supersessions = [event["data"] for event in records(campaign.events)
                          if event["kind"] == "group_superseded"]

@@ -64,7 +64,7 @@ run. Performance does not affect inclusion.
 Smoke, pilot, synthetic tests, incomplete primary campaigns and qualified
 primary campaigns are distinct evidence classes. Smoke has a null
 measurement. Pilot diagnostics use only the pilot plan. New pilots bind the
-[qualification records](schema/qualification-v1.md) at creation. Primary
+[qualification records](schema/qualification-v2.md) at creation. Primary
 authorization validation requires an independently recomputed real PASS.
 Public primary reporting and execution remain disabled. A complete marked synthetic primary
 fixture exercises all analysis stages through test code. Its build
@@ -201,13 +201,24 @@ post-cleanup cooldown endpoint. The driver exposes warm-up totals and
 complete measurement bins but no warm-up time series. Unavailable
 observations stay explicit.
 
-The [frozen pilot policy](schema/qualification-v1.md#decision-rules)
-specifies the decision rules and their limits before any measurements.
+The [pilot decision rules](schema/qualification-v1.md#decision-rules)
+and [prospective thermal correction](schema/qualification-v2.md) specify
+the checks before measurement. Replay uses the sealed policy version.
 These operational checks screen the feasibility of the proposed primary
 plan. They do not evaluate the five research hypotheses. A pilot decision
 can support a separate approval request. It cannot select workers,
-revise durations, expand a budget or grant permission. No real pilot
-outcome or qualification is recorded here.
+revise durations, expand a budget or grant permission.
+
+The first genuine pilot failed measurement-window stability, throttling
+and cooldown recovery. It recorded 32 counter paths with no missing
+expected paths or resets. V1 could hide an increase alongside missing
+data, obscure its magnitude after a reset or silently cap discovery at
+64 paths. The recorded evidence does not implicate these cases in the
+historical failure. V2 requires explicit discovery status at baseline
+and throughout sampling. Even complete scans cannot establish continuous
+thermal stability between samples.
+ENG-015 changes no thresholds or sampling conditions. Baseline
+stabilization (ENG-016) remains pending and the host remains unqualified.
 
 ## Threats to validity
 

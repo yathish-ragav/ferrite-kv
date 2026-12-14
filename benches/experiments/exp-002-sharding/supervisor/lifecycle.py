@@ -314,7 +314,8 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
     with (directory / "resources.jsonl").open("xb") as samples:
         def observe(cooldown_start=None):
             nonlocal records, next_sample, observation, telemetry_bytes
-            observation = sample(paths, children.children.get("server"), children.children.get("driver"))
+            observation = sample(paths, children.children.get("server"), children.children.get("driver"),
+                                 pilot=pilot)
             if pilot:
                 observation["controls"] = controls(frequency_policy(), power(), platform_profile())
                 observation["cooldown_ms"] = (None if cooldown_start is None else
