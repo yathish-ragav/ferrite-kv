@@ -20,7 +20,7 @@ from supervisor.artifacts import Campaign, FROZEN, checksums, document
 from supervisor.campaign import match_current, release_build, resume
 from supervisor.cli import main
 from supervisor.configuration import GIB, Invalid, canonical, identity
-from supervisor.qualification import (POLICY, POLICY_V1, SYNTHETIC, authorization, binding, build_record,
+from supervisor.qualification import (POLICY, POLICY_V1, POLICY_V2, SYNTHETIC, authorization, binding, build_record,
                                       validate_build)
 from supervisor.resources import controls
 
@@ -41,6 +41,11 @@ def recorded_inputs(parent):
     return config, schedule, provenance, boundary, build, approval
 
 
+def v2_thermal(reading):
+    """Represent the current collector's readings in the frozen v2 grammar."""
+    return {k: v for k, v in reading.items() if k != "zone_discovery"}
+
+
 def environment(policy=POLICY):
     frequency = {name: {"policy0": setting} for name, setting in
                  (("governor", "powersave"), ("driver", "test"), ("minimum_khz", "100"),
@@ -48,15 +53,22 @@ def environment(policy=POLICY):
     supply = {"type": {"/test/type": "Mains"}, "online": {"/test/online": "1"}, "status": "unavailable"}
     thermal = {"zone_type": {"/cpu/type": "x86_pkg_temp"}, "millidegree_celsius": {"/cpu/temp": "50000"},
                "hwmon_millidegree_celsius": "unavailable", "throttle_event_counts": {"cpu": "7"}}
-    if policy is POLICY:
+    if policy is not POLICY_V1:
         thermal["throttle_discovery"] = "complete"
+    if policy is POLICY:
+        thermal["zone_discovery"] = "complete"
+        frequency = {key: {f"/policy0/{attr}": frequency[key]["policy0"]}
+                     for key, attr in resources.FREQUENCY.items()}
+        frequency["discovery"] = "complete"
+        supply.update(discovery="complete", status={"/test/status": "unavailable"})
     host = dict.fromkeys(("os", "kernel", "architecture", "os_release", "cpu_model", "physical_topology",
                           "byte_order", "limits", "cgroups"), SYNTHETIC)
     host.update(frequency_policy=frequency, power_supply=supply, thermal=thermal,
                 load_1_5_15_minutes=["1.000", "1.000", "1.000"], platform_profile="balanced",
                 memory=MEMORY, disks=DISKS, logical_cpus=4, affinity_cpu_ids=[0, 1, 2, 3],
                 server_workers_requested=16, driver_workers_scheduled=[4, 8])
-    sample = SAMPLES[0] | {"thermal": thermal, "controls": controls(frequency, supply, "balanced"),
+    reduce_controls = controls if policy is POLICY else resources.legacy_controls
+    sample = SAMPLES[0] | {"thermal": thermal, "controls": reduce_controls(frequency, supply, "balanced"),
                            "cooldown_ms": None}
     samples = [deepcopy(sample | {"elapsed_ms": i * 1000}) for i in range(21)]
     samples[-1]["cooldown_ms"] = 5000
@@ -73,20 +85,26 @@ def stable_report(report):
     report["measurement"]["per_second"] = [[get // 10, sets // 10]] * 10 + [[0, 0]] * 5
 
 
-def synthetic_pilot(root, change=None, limit=14, policy=POLICY, observations=None):
+def synthetic_pilot(root, change=None, limit=14, policy=POLICY_V2, observations=None):
     config, schedule, provenance, boundary, build, approval = recorded_inputs(root)
     host, samples = observations or environment(policy)
     if change:
         change(samples)
-    if policy is POLICY_V1:
+    if policy is not POLICY:
         # Reconstruct a historical fixture without an obsolete issuance path.
         bundle = {"build": build, "policy": policy, "approval": approval | {"policy_sha256": identity(policy)}}
     else:
         bundle = binding(build, policy, approval)
+    if policy is POLICY:
+        from _preparation import prepare, split_host
+        host, reading = split_host(host)
     campaign = Campaign.initialize(root, config, schedule, provenance, host, qualification=bundle)
     campaign.session_start(1, boundary)
+    launch = prepare(campaign, 1, reading) if policy is POLICY else None
     for row in schedule["runs"][:limit]:
-        attempt(campaign, config, row, counts=100, change_report=stable_report, samples=samples, elapsed_ms=20001)
+        attempt(campaign, config, row, counts=100, change_report=stable_report, samples=samples,
+                elapsed_ms=20001, launch=launch)
+        launch = None
     campaign.session_end(1, "valid" if limit == 14 else "interrupted", None, boundary)
     return campaign
 
@@ -141,7 +159,7 @@ class ThresholdTests(unittest.TestCase):
                 ("7", 4999, "55000", ("PASS", "FAIL")),
                 ("7", 5000, "55001", ("PASS", "FAIL")),
                 ("7", None, "55000", ("PASS", "INCONCLUSIVE"))):
-            host, samples = environment()
+            host, samples = environment(POLICY_V2)
             samples[-1]["cooldown_ms"] = milliseconds
             samples[-1]["thermal"]["millidegree_celsius"]["/cpu/temp"] = temperature
             samples[-1]["thermal"]["throttle_event_counts"]["cpu"] = reading
@@ -151,7 +169,7 @@ class ThresholdTests(unittest.TestCase):
             self.assertEqual((observations.states["throttle"], observations.states["cooldown"]), expected)
 
     def test_load_frequency_ac_and_missing_platform(self):
-        host, samples = environment()
+        host, samples = environment(POLICY_V2)
         self.assertEqual(background(host), "PASS")
         host["load_1_5_15_minutes"][0] = "1.001"
         self.assertEqual(background(host), "FAIL")
@@ -163,7 +181,7 @@ class ThresholdTests(unittest.TestCase):
 
     def test_observation_gap_and_span(self):
         for delta, expected in ((0, "PASS"), (1, "INCONCLUSIVE")):
-            host, samples = environment()
+            host, samples = environment(POLICY_V2)
             samples[1]["elapsed_ms"] = 2500 + delta
             del samples[2]
             sizes = dict.fromkeys(("driver.stdout", "server.stdout", "driver.stderr", "server.stderr"), 1)
@@ -190,7 +208,7 @@ class ThresholdTests(unittest.TestCase):
 
 
 class ThermalTests(unittest.TestCase):
-    def reduce_counts(self, baseline, readings, policy=POLICY):
+    def reduce_counts(self, baseline, readings, policy=POLICY_V2):
         host, samples = environment(policy)
         host["thermal"]["throttle_event_counts"] = baseline
         self.assertLessEqual(len(readings), len(samples))
@@ -269,10 +287,10 @@ class ThermalTests(unittest.TestCase):
                         path = base / f"cpu{index}/thermal_throttle/core_throttle_count"
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_text("0")
-                    host, samples = environment()
-                    host["thermal"] = resources.thermal()
+                    host, samples = environment(POLICY_V2)
+                    host["thermal"] = v2_thermal(resources.thermal())
                     self.assertEqual(host["thermal"]["throttle_discovery"], "complete")
-                    samples[0]["thermal"] = resources.thermal()
+                    samples[0]["thermal"] = v2_thermal(resources.thermal())
                     sizes = dict.fromkeys(("driver.stdout", "server.stdout", "driver.stderr", "server.stderr"), 1)
                     obs = Observations(host)
                     obs.attempt({}, samples[:1], sizes, True)
@@ -284,16 +302,16 @@ class ThermalTests(unittest.TestCase):
             base.mkdir(parents=True)
             for i in range(64):
                 (base / f"core{i}_throttle_count").write_text("7")
-            stable = resources.thermal()
+            stable = v2_thermal(resources.thermal())
             overflow = base / "package_throttle_count"
             overflow.write_text("7")
-            truncated = resources.thermal()
+            truncated = v2_thermal(resources.thermal())
             overflow.unlink()
             # A second CPU whose throttle directory cannot be enumerated.
             (base.parents[1] / "cpu1").mkdir()
-            unknown = resources.thermal()
+            unknown = v2_thermal(resources.thermal())
             (base / "core0_throttle_count").write_text("8")
-            increase = resources.thermal()
+            increase = v2_thermal(resources.thermal())
         self.assertEqual(stable["throttle_discovery"], "complete")
         self.assertEqual(unknown["throttle_discovery"], "unknown")
         sizes = dict.fromkeys(("driver.stdout", "server.stdout", "driver.stderr", "server.stderr"), 1)
@@ -303,7 +321,7 @@ class ThermalTests(unittest.TestCase):
                 (stable, [unknown, stable], "INCONCLUSIVE"), (stable, [increase, truncated], "FAIL")):
             with self.subTest(first=first["throttle_discovery"], next=readings[0]["throttle_discovery"],
                               status=status):
-                host, samples = environment()
+                host, samples = environment(POLICY_V2)
                 host["thermal"] = first
                 for sample, thermal in zip(samples, readings):
                     sample["thermal"] = thermal
@@ -315,7 +333,7 @@ class ThermalTests(unittest.TestCase):
     def test_empty_attempt_breaks_adjacency_without_losing_last_reading(self):
         obs = self.reduce_counts({"cpu": "6"}, [])
         self.assertEqual(obs.states["throttle"], "INCONCLUSIVE")
-        _, samples = environment()
+        _, samples = environment(POLICY_V2)
         sizes = dict.fromkeys(("driver.stdout", "server.stdout", "driver.stderr", "server.stderr"), 1)
         obs.attempt({}, samples[:1], sizes, True)
         self.assertEqual(obs.states["throttle"], "FAIL")
@@ -343,7 +361,7 @@ class RecordTests(unittest.TestCase):
 
     def test_frozen_versions_and_prospective_binding(self):
         self.assertEqual(identity(POLICY_V1), "df00d70662a9e17d7b333f3413224bca378888277ecf0cf3a98600eaa4fbce9b")
-        self.assertEqual(identity(POLICY), "7af7ab77de99eca25598354deb12da9ba0af7920d9d4cca4e7f66bac1636ef07")
+        self.assertEqual(identity(POLICY_V2), "7af7ab77de99eca25598354deb12da9ba0af7920d9d4cca4e7f66bac1636ef07")
         old = self.approval | {"policy_sha256": identity(POLICY_V1)}
         for policy, approval in ((POLICY_V1, old), (POLICY_V1, self.approval), (POLICY, old)):
             with self.subTest(policy=policy["schema"]), self.assertRaises(Invalid):
@@ -446,19 +464,19 @@ class DecisionTests(unittest.TestCase):
         zone.mkdir(parents=True)
         (zone / "type").write_text("x86_pkg_temp")
         (zone / "temp").write_text("50000")
-        host, samples = environment()
+        host, samples = environment(POLICY_V2)
         with patch.object(resources, "SYS", self.root), patch.object(resources, "PROC", self.root):
-            baseline = resources.host({}, 16, [4, 8], pilot=True)["thermal"]
+            baseline = v2_thermal(resources.host({}, 16, [4, 8], pilot=True)["thermal"])
             host["thermal"] = baseline
             retained = baseline["throttle_event_counts"]
             omitted, = paths - retained.keys()
             Path(omitted).write_text("8")
-            later = resources.sample({}, pilot=True)["thermal"]
+            later = v2_thermal(resources.sample({}, pilot=True)["thermal"])
             self.assertEqual(retained, later["throttle_event_counts"])
             self.assertEqual(baseline["throttle_discovery"], "truncated")
             self.assertEqual(later["throttle_discovery"], "truncated")
             Path(min(retained)).write_text("8")
-            increase = resources.sample({}, pilot=True)["thermal"]
+            increase = v2_thermal(resources.sample({}, pilot=True)["thermal"])
 
         for status in ("INCONCLUSIVE", "FAIL"):
             with self.subTest(status=status):
@@ -480,9 +498,9 @@ class DecisionTests(unittest.TestCase):
                         self.assertEqual(criterion["status"], "PASS", criterion["criterion"])
 
     def test_discovery_is_required_and_version_bound(self):
-        for index, (policy, value) in enumerate(((POLICY, "missing"), (POLICY, None), (POLICY, True),
-                                                 (POLICY, "partial"), (POLICY, "truncated"),
-                                                 (POLICY_V1, "complete"))):
+        cases = [(policy, value) for policy in (POLICY_V2, POLICY)
+                 for value in ("missing", None, True, "partial", "truncated")]
+        for index, (policy, value) in enumerate(cases + [(POLICY_V1, "complete")]):
             for location in ("baseline", "sample"):
                 with self.subTest(value=value, location=location):
                     parent = self.root / f"{index}-{location}"
@@ -501,7 +519,7 @@ class DecisionTests(unittest.TestCase):
         def mixed(samples):
             samples[-1]["thermal"]["throttle_event_counts"] = {"cpu": "8", "extra": "unavailable"}
 
-        for version, policy, status in ((1, POLICY_V1, "INCONCLUSIVE"), (2, POLICY, "FAIL")):
+        for version, policy, status in ((1, POLICY_V1, "INCONCLUSIVE"), (2, POLICY_V2, "FAIL")):
             with self.subTest(version=version):
                 parent = self.root / str(version)
                 parent.mkdir()
@@ -524,7 +542,7 @@ class DecisionTests(unittest.TestCase):
                 else:
                     self.assertEqual(throttle["observed"]["max_adjacent_increase"], 1)
                     self.assertEqual(throttle["observed"]["unexpected_paths"], 1)
-                snapshot.manifest["qualification"]["policy"] = POLICY if version == 1 else POLICY_V1
+                snapshot.manifest["qualification"]["policy"] = POLICY_V2 if version == 1 else POLICY_V1
                 with self.assertRaisesRegex(Invalid, "observation evaluator"):
                     evaluate(snapshot)
 
@@ -542,7 +560,7 @@ class DecisionTests(unittest.TestCase):
                     load(campaign.path)
 
     def test_pass_is_synthetic_and_never_admits_primary(self):
-        campaign = synthetic_pilot(self.root)
+        campaign = synthetic_pilot(self.root, policy=POLICY)
         snapshot = load(campaign.path)
         decision = evaluate(snapshot)
         self.assertEqual(decision["status"], "PASS", decision["criteria"])
@@ -604,9 +622,10 @@ class DecisionTests(unittest.TestCase):
 
     def test_verified_failure_is_preserved_without_promoting_remaining_runs(self):
         config, schedule, provenance, boundary, build, approval = recorded_inputs(self.root)
-        host, samples = environment()
+        host, samples = environment(POLICY_V2)
         campaign = Campaign.initialize(self.root, config, schedule, provenance, host,
-                                       qualification=binding(build, POLICY, approval))
+                                       qualification={"build": build, "policy": POLICY_V2,
+                                                      "approval": approval | {"policy_sha256": identity(POLICY_V2)}})
         campaign.session_start(1, boundary)
         attempt(campaign, config, schedule["runs"][0], status="invalid_driver_report",
                 samples=samples, elapsed_ms=20001)
@@ -626,7 +645,7 @@ class DecisionTests(unittest.TestCase):
             load(campaign.path)
 
     def test_resume_requires_original_approval_and_real_evidence(self):
-        campaign = synthetic_pilot(self.root, limit=1)
+        campaign = synthetic_pilot(self.root, limit=1, policy=POLICY)
         approval = self.root / "approval"
         original = campaign.qualification["approval"]
         before = campaign.events.read_bytes()

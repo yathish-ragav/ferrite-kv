@@ -12,10 +12,11 @@ import subprocess
 import sys
 import time
 
-from .configuration import Invalid, canonical
+from .configuration import Invalid, canonical, require
 from .provenance import base_environment, runtime_settings
 from .resources import ResourceInvalid, controls, frequency_policy, platform_profile, power, require_resources, sample
-from .qualification import POLICY
+from .qualification import POLICY, PREPARATION
+from .readiness import DENIED, NS, PASS, UNCERTAIN, elapsed_ms, guard_status
 from .storage import (ATTEMPT_RESERVE, LOG_ALLOWANCE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
                       TERMINAL_RESERVE, check_free)
 from .validation import REPORT_LIMIT, DriverFailure, arguments, invocation, validate_report
@@ -68,6 +69,34 @@ class Stop:
             raise AttemptError("interrupted", f"received {signal.Signals(self.signum).name}")
 
 
+class LaunchGuard:
+    """One preparation per session. Only its first server consumes the guard."""
+
+    def __init__(self, rows, seal, verify, poll, clock=time.monotonic_ns):
+        self.rows = rows
+        self.seal = seal
+        self.verify = verify
+        self.poll = poll
+        self.clock = clock
+        self.record = None
+        self.start = self.end = None
+
+    def admit(self, sample, attempt_ns):
+        self.verify()
+        status = guard_status(self.rows, sample, attempt_ns, self.start, self.end, self.end)
+        self.poll()
+        # No publication or validation I/O between this clock read and Popen.
+        admission = self.clock()
+        deadline = self.rows[-1]["end_ns"] + PREPARATION["max_launch_ms"] * NS
+        if status == PASS and not self.end <= admission <= deadline:
+            status = UNCERTAIN
+        self.record = {"attempt_ns": attempt_ns, "start_ns": self.start, "end_ns": self.end,
+                       "admission_ns": admission,
+                       "preparation_sha256": self.seal, "status": status}
+        if status != PASS:
+            raise AttemptError(DENIED[status], "first-child launch guard rejected")
+
+
 class Capture:
     """Pump both pipes of every live child with a per-stream retained byte cap."""
 
@@ -79,7 +108,9 @@ class Capture:
         self.pipes = {}
         self.children = {}
 
-    def spawn(self, role, args, env):
+    def spawn(self, role, args, env, before_spawn=None):
+        if before_spawn:
+            before_spawn()
         child = subprocess.Popen(args, cwd=self.directory, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
@@ -289,11 +320,12 @@ def cleanup(capture, deadlines, overall_end):
 
 
 def execute(directory, run, config, executables, paths, suspend_file, stop,
-            started=None, deadlines=Deadlines(), storage_guard=False):
-    started = time.monotonic() if started is None else started
+            started_ns=None, deadlines=Deadlines(), storage_guard=False, launch_guard=None):
+    clock = launch_guard.clock if launch_guard else time.monotonic_ns
+    started_ns = clock() if started_ns is None else started_ns
+    started = started_ns / 1_000_000_000
     overall_end = started + deadlines.overall
     work_end = overall_end - deadlines.graceful - deadlines.force
-    children = Capture(directory)
     next_sample = started
     records = 0
     telemetry_bytes = 0
@@ -308,19 +340,31 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
     overrides = runtime_settings(run["shards"], config["server_workers"])
     policy = config["resources"]
     pilot = config["campaign_mode"] == "pilot"
+    guard = None
     if pilot:
+        require(launch_guard is not None, "missing session preparation")
+        if launch_guard.record is None:
+            guard = launch_guard
+        else:
+            require(launch_guard.record["status"] == PASS, "rejected session launch")
         policy = policy | {"minimum_available_memory_bytes": POLICY["memory"]["minimum_bytes"]}
 
+    children = Capture(directory)
     with (directory / "resources.jsonl").open("xb") as samples:
         def observe(cooldown_start=None):
             nonlocal records, next_sample, observation, telemetry_bytes
+            if guard and not records:
+                guard.start = clock()
             observation = sample(paths, children.children.get("server"), children.children.get("driver"),
                                  pilot=pilot)
             if pilot:
-                observation["controls"] = controls(frequency_policy(), power(), platform_profile())
+                observation["controls"] = controls(frequency_policy(), power(), platform_profile() or "unavailable")
                 observation["cooldown_ms"] = (None if cooldown_start is None else
                                               int((time.monotonic() - cooldown_start) * 1000))
-            observation["elapsed_ms"] = max(0, round((time.monotonic() - started) * 1000))
+            completed = clock()
+            if guard and not records:
+                guard.end = completed
+            observation["elapsed_ms"] = elapsed_ms(started_ns, completed)
             raw = canonical(observation)
             if records >= SAMPLE_COUNT_LIMIT or len(raw) > SAMPLE_BYTES // SAMPLE_COUNT_LIMIT:
                 raise ResourceInvalid("resource telemetry exceeded its bounds")
@@ -343,9 +387,16 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
                 observe()
                 require_resources(observation, policy, suspend_file)
 
+        def before_spawn():
+            if guard:
+                guard.admit(observation, started_ns)
+            else:
+                launch_guard.poll()
+
         try:
             check()
-            server = children.spawn("server", [executables["server"]["path"]], env | overrides)
+            server = children.spawn("server", [executables["server"]["path"]], env | overrides,
+                                    **({"before_spawn": before_spawn} if pilot else {}))
             ready_end = min(work_end, time.monotonic() + deadlines.readiness)
             while endpoint is None:
                 check(ready_end)
@@ -436,8 +487,9 @@ def execute(directory, run, config, executables, paths, suspend_file, stop,
     else:
         prior = None
     return {
+        **({"launch": guard.record} if guard else {}),
         "status": code, "reason": detail, "prior_result": prior,
-        "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
+        "elapsed_ms": elapsed_ms(started_ns, clock()),
         "server_runtime_environment": overrides,
         "endpoint": endpoint, "effective_shards": run["shards"] if endpoint else None,
         "observed_server_tokio_workers": workers, "driver_configuration": expected,

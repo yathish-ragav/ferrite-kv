@@ -25,7 +25,11 @@ verification. Task #017B2C adds retained-evidence admission and the
 [qualification records, thresholds and the operator procedure](schema/qualification-v1.md).
 The first sealed pilot failed qualification. [ENG-015](schema/qualification-v2.md)
 corrects thermal diagnostics for future pilots and preserves the original
-decision on replay. Primary execution and public reporting remain disabled.
+decision on replay. [ENG-016](schema/qualification-v3.md) requires a
+sealed two-minute passive observation after descriptor preparation and a
+fresh guard before the first server spawn of each working session.
+Host qualification, launch-budget feasibility and independent review
+remain outstanding. Primary execution and public reporting remain disabled.
 
 ## Supervisor
 

@@ -64,7 +64,7 @@ run. Performance does not affect inclusion.
 Smoke, pilot, synthetic tests, incomplete primary campaigns and qualified
 primary campaigns are distinct evidence classes. Smoke has a null
 measurement. Pilot diagnostics use only the pilot plan. New pilots bind the
-[qualification records](schema/qualification-v2.md) at creation. Primary
+[qualification records](schema/qualification-v3.md) at creation. Primary
 authorization validation requires an independently recomputed real PASS.
 Public primary reporting and execution remain disabled. A complete marked synthetic primary
 fixture exercises all analysis stages through test code. Its build
@@ -217,8 +217,14 @@ data, obscure its magnitude after a reset or silently cap discovery at
 historical failure. V2 requires explicit discovery status at baseline
 and throughout sampling. Even complete scans cannot establish continuous
 thermal stability between samples.
-ENG-015 changes no thresholds or sampling conditions. Baseline
-stabilization (ENG-016) remains pending and the host remains unqualified.
+ENG-015 changes no thresholds or sampling conditions.
+[ENG-016](schema/qualification-v3.md) screens preparation readiness using
+25 scheduled readings over two minutes and a five-second launch budget.
+The first accepted endpoint supplies the fixed thermal reference. The
+guard and subsequent sessions cannot move it. These engineering choices
+await independent review and a bounded non-workload rehearsal. Sampling
+cannot establish thermal equilibrium or resolve the earlier failures.
+The host remains unqualified.
 
 ## Threats to validity
 

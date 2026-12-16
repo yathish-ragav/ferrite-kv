@@ -13,7 +13,7 @@ from .lifecycle import AttemptError
 from .schedule import generate
 from .qualification import PILOT, POLICY, PRIMARY, authorization, timestamp
 from .resources import ResourceInvalid, disks
-from .storage import check_free
+from .storage import StorageSuspended, check_free
 
 
 def parser():
@@ -164,6 +164,9 @@ def main(argv=None):
                                args.evidence_budget_bytes)
         report({"status": status})
         return {"valid": 0, "interrupted": 130}.get(status, 1)
+    except StorageSuspended as error:
+        print(f"exp002: storage_suspended: {error}", file=sys.stderr)
+        return 1
     except ResourceInvalid as error:
         print(f"exp002: resource_invalid: {error}", file=sys.stderr)
         return 1

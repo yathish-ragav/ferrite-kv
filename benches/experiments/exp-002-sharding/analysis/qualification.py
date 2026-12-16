@@ -1,28 +1,15 @@
 """Descriptive pilot qualification. No process execution or implicit operator approval."""
 
-from fractions import Fraction
-from pathlib import Path
 import re
 
 from supervisor.configuration import canonical, exact, fields, identity, require
-from supervisor.qualification import (DECISION_SCHEMA, POLICY, POLICY_V1, STORAGE, SYNTHETIC,
-                                      digest, replay_evaluator, timestamp)
-from supervisor.resources import UNAVAILABLE, controls, validate_thermal
+from supervisor.qualification import (DECISION_SCHEMA, POLICY, POLICY_V1, POLICY_V2, STORAGE, SYNTHETIC,
+                                      replay_evaluator, timestamp)
+from supervisor.resources import legacy_controls
+from supervisor.readiness import (FAIL, PASS, UNCERTAIN, ThermalCounters, background, check, combine,
+                                  control_status, package_temperature, reading_controls, resource_status)
 
 from .statistics import describe
-
-PASS, FAIL, UNCERTAIN = "PASS", "FAIL", "INCONCLUSIVE"
-
-
-def combine(statuses):
-    if FAIL in statuses:
-        return FAIL
-    return UNCERTAIN if UNCERTAIN in statuses else PASS
-
-
-def check(condition):
-    return PASS if condition else FAIL
-
 
 def worker_capacity(runs):
     groups = {}
@@ -67,10 +54,10 @@ def late_status(late, total, scope):
     return check(0 <= late <= total and late * 1_000_000 <= total * POLICY["late"][scope + "_per_million"])
 
 
-def projection(observations):
+def projection(observations, policy=POLICY_V2):
     if not observations:
         return None
-    rule = POLICY["storage"]
+    rule = policy["storage"]
     report = max(item["report_bytes"] for item in observations)
     logs = max(item["log_bytes"] for item in observations)
     samples = max(item["samples"] for item in observations) + rule["extra_samples"]
@@ -80,6 +67,7 @@ def projection(observations):
     attempts = rule["primary_runs"] + rule["replacement_runs"]
     projected = rule["fixed_bytes"] + (attempts * per_attempt * rule["safety_percent"] + 99) // 100
     reserve = rule["attempt_bytes"] + rule["terminal_bytes"] + rule["session_open_bytes"]
+    reserve += rule.get("preparation_bytes", 0)
     return {"report_bytes": report, "log_bytes": logs, "samples": samples,
             "max_sample_bytes": sample_size, "per_attempt_bytes": per_attempt,
             "projected_bytes": projected, "reserve_bytes": reserve, "required_bytes": projected + reserve}
@@ -99,140 +87,35 @@ def counters(thermal):
     return {name: int(value) for name, value in values.items()}
 
 
-class ThermalCounters:
-    """V2 compares each path with its own baseline and last readable endpoint."""
-
-    def __init__(self, thermal):
-        self.diagnostics = {
-            "max_baseline_delta": None, "max_adjacent_increase": None, "max_gap_increase": None,
-            "resets": 0, "missing_paths": 0, "unreadable_paths": 0, "unexpected_paths": 0,
-            "unavailable_maps": 0, "truncated_maps": 0, "unknown_maps": 0,
-        }
-        self.incomplete = False
-        baseline = self.read(thermal)
-        self.expected = frozenset(baseline)
-        self.initial = {path: value for path, value in baseline.items() if value is not None}
-        self.last = self.initial.copy()
-        self.adjacent = set(self.initial)
-        if not baseline or len(self.initial) != len(baseline):
-            self.incomplete = True
-        self.increased = False
-
-    def read(self, thermal):
-        validate_thermal(thermal, discovery=True)
-        discovery = thermal["throttle_discovery"]
-        if discovery != "complete":
-            self.diagnostics[discovery + "_maps"] += 1
-            self.incomplete = True
-        counts = thermal["throttle_event_counts"]
-        if counts == {} or counts == UNAVAILABLE:
-            self.diagnostics["unavailable_maps"] += 1
-            return {}
-        values = {}
-        for path, raw in counts.items():
-            require(type(path) is str and path.strip(), "invalid thermal counter path")
-            if type(raw) is str and re.fullmatch("[0-9]{1,20}", raw):
-                values[path] = int(raw)
-            else:
-                values[path] = None
-                self.diagnostics["unreadable_paths"] += 1
-        return values
-
-    def maximum(self, name, difference):
-        self.diagnostics[name] = max(self.diagnostics[name] or 0, difference)
-
-    def missing_attempt(self):
-        self.adjacent.clear()
-        self.incomplete = True
-
-    def observe(self, thermal):
-        values = self.read(thermal)
-        self.diagnostics["missing_paths"] += len(self.expected - values.keys())
-        self.diagnostics["unexpected_paths"] += len(values.keys() - self.expected)
-        if values.keys() != self.expected or None in values.values():
-            self.incomplete = True
-        readable = set()
-        for path, value in values.items():
-            if value is None:
-                continue
-            readable.add(path)
-            if path in self.initial:
-                self.maximum("max_baseline_delta", value - self.initial[path])
-            if path in self.last:
-                difference = value - self.last[path]
-                key = "max_adjacent_increase" if path in self.adjacent else "max_gap_increase"
-                self.maximum(key, difference)
-                if difference < 0:
-                    self.diagnostics["resets"] += 1
-                    self.incomplete = True
-                elif difference > POLICY["environment"]["throttle_delta"]:
-                    self.increased = True
-            # A reset starts a new comparison without replacing the original baseline.
-            self.last[path] = value
-        self.adjacent = readable
-
-
-def package_temperature(thermal):
-    zones = thermal.get("zone_type")
-    temperatures = thermal.get("millidegree_celsius")
-    if not isinstance(zones, dict) or not isinstance(temperatures, dict):
-        return None
-    readings = [temperatures.get(str(Path(path).with_name("temp")))
-                for path, name in zones.items() if name == "x86_pkg_temp" and Path(path).name]
-    if len(readings) != 1 or not isinstance(readings[0], str) or not re.fullmatch("[0-9]{1,6}", readings[0]):
-        return None
-    return int(readings[0])
-
-
-def control_status(current, reference):
-    fields(current, "frequency_sha256 mains platform_profile", "pilot controls")
-    states = []
-    for key in current:
-        value = current[key]
-        require(type(value) is str and 0 < len(value) <= 4096, "invalid control sample")
-        if value == UNAVAILABLE:
-            states.append(UNCERTAIN)
-        elif key == "mains":
-            require(value in ("online", "offline"), "invalid mains state")
-            states.append(check(value == POLICY["environment"]["mains"]))
-        else:
-            if key == "frequency_sha256":
-                digest(value, "frequency policy digest")
-            states.append(UNCERTAIN if reference[key] == UNAVAILABLE else check(value == reference[key]))
-    return combine(states)
-
-
-def resource_status(sample, start=False):
-    memory = sample["memory"]
-    available, swap = memory["available_bytes"], memory["swap_total_bytes"]
-    threshold = POLICY["memory"]["start_bytes" if start else "minimum_bytes"]
-    states = [UNCERTAIN if available == UNAVAILABLE else check(available >= threshold),
-              UNCERTAIN if swap == UNAVAILABLE else check(swap == POLICY["memory"]["swap_bytes"])]
-    disks = [disk["available_bytes"] for disk in sample["disks"].values()]
-    disk = combine([UNCERTAIN if free == UNAVAILABLE else check(free >= POLICY["storage"]["floor_bytes"])
-                    for free in disks])
-    return combine(states), disk
-
-
-def background(host):
-    load, affinity = host["load_1_5_15_minutes"], host["affinity_cpu_ids"]
-    if not isinstance(load, list) or not isinstance(affinity, list) or not affinity or len(load) != 3:
-        return UNCERTAIN
-    require(all(type(cpu) is int and cpu >= 0 for cpu in affinity) and len(set(affinity)) == len(affinity),
-            "invalid CPU affinity")
-    if type(load[0]) is not str or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{3}", load[0]):
-        return UNCERTAIN
-    return check(Fraction(load[0]) * 100 <= len(affinity) * POLICY["environment"]["max_start_load_percent"])
-
-
 class Observations:
     """Reduce telemetry while the evidence reader holds the campaign lock."""
 
-    def __init__(self, host, policy=POLICY):
-        fields(host["frequency_policy"], "governor driver minimum_khz maximum_khz", "frequency policy")
-        fields(host["power_supply"], "type online status", "power supply")
-        self.reference = controls(host["frequency_policy"], host["power_supply"], host["platform_profile"])
+    def __init__(self, host, policy=POLICY_V2):
         self.evaluator = replay_evaluator(policy)
+        self.host = host
+        self.states = {"controls": UNCERTAIN, "throttle": UNCERTAIN, "load": UNCERTAIN,
+                       "memory": PASS, "disk": PASS, "cooldown": PASS, "coverage": PASS}
+        self.reference = self.thermal = self.baseline_temp = self.maximum_delta = None
+        self.last_time = None
+        self.sealed_utc = None
+        self.sessions = 0
+        self.in_session = False
+        self.incomplete = set()
+        self.control_counts = {FAIL: 0, UNCERTAIN: 0}
+        self.runs = []
+        self.minima = {}
+        if self.evaluator != POLICY["evaluator"]:
+            self.baseline(host)
+
+    def baseline(self, endpoint):
+        self.host = host = self.host | endpoint
+        discovery = self.evaluator == POLICY["evaluator"]
+        if discovery:
+            self.reference = reading_controls(host)
+        else:
+            fields(host["frequency_policy"], "governor driver minimum_khz maximum_khz", "frequency policy")
+            fields(host["power_supply"], "type online status", "power supply")
+            self.reference = legacy_controls(host["frequency_policy"], host["power_supply"], host["platform_profile"])
         if self.evaluator == POLICY_V1["evaluator"]:
             fields(host["thermal"], "millidegree_celsius zone_type hwmon_millidegree_celsius "
                    "throttle_event_counts", "host thermal sensors")
@@ -242,20 +125,12 @@ class Observations:
             self.maximum_delta = None
             incomplete = not self.initial
         else:
-            self.thermal = ThermalCounters(host["thermal"])
+            self.thermal = ThermalCounters(host["thermal"], zones=discovery)
             incomplete = self.thermal.incomplete
         self.baseline_temp = package_temperature(host["thermal"])
-        self.states = {"controls": control_status(self.reference, self.reference),
-                       "throttle": UNCERTAIN if incomplete else PASS, "load": background(host),
-                       "memory": PASS, "disk": PASS, "cooldown": PASS, "coverage": PASS}
-        self.last_time = None
-        self.sealed_utc = None
-        self.sessions = 0
-        self.in_session = False
-        self.incomplete = {name for name, status in self.states.items() if status == UNCERTAIN}
-        self.control_counts = {FAIL: 0, UNCERTAIN: 0}
-        self.runs = []
-        self.minima = {}
+        self.states.update(controls=control_status(self.reference, self.reference, discovery=discovery),
+                           throttle=UNCERTAIN if incomplete else PASS, load=background(host))
+        self.incomplete.update(name for name, status in self.states.items() if status == UNCERTAIN)
         self.resources(host, True)
 
     def chronology(self, *times):
@@ -316,7 +191,8 @@ class Observations:
             largest = max(largest, len(canonical(sample)))
             gap = max(gap, sample["elapsed_ms"] - elapsed)
             elapsed = sample["elapsed_ms"]
-            control = control_status(sample["controls"], self.reference)
+            control = control_status(sample["controls"], self.reference,
+                                     discovery=self.evaluator == POLICY["evaluator"])
             if control != PASS:
                 self.control_counts[control] += 1
             self.update("controls", control)
@@ -385,11 +261,25 @@ def evaluate(snapshot):
                          "availability": "incomplete" if missing else "recorded",
                          "status": status, "evidence_sha256": evidence, "reason": reason})
 
+    policy = bound["policy"]
+    if evaluator == POLICY["evaluator"]:
+        exact(len(telemetry.preparations), telemetry.sessions, "session preparations")
+        statuses = telemetry.preparations + telemetry.guards
+        if len(telemetry.guards) != telemetry.sessions:
+            statuses.append(UNCERTAIN)
+        if UNCERTAIN in statuses:
+            telemetry.incomplete.add("preparation")
+        add("preparation", policy["preparation"],
+            {"sessions": telemetry.sessions, "guards": len(telemetry.guards),
+             "passes": telemetry.preparations.count(PASS), "admissions": telemetry.guards.count(PASS)},
+            combine(statuses), "Require sealed stabilization and fresh first-child admission for every session.")
     excluded = snapshot.exclusions["attempts"]
     complete = snapshot.validation["complete"] and len(snapshot.runs) == len(active) == 14
     failures = sorted({entry["status"] for entry in excluded if entry["status"] != "valid"})
     terminal = snapshot.validation["terminal_status"]
     hard = set(failures + [terminal]) - {"valid", "interrupted", "resource_invalid", "storage_suspended"}
+    if evaluator == POLICY["evaluator"]:
+        hard -= {"readiness_failed", "readiness_inconclusive"}
     clean = complete and not excluded and telemetry.sessions == 1
     correctness = FAIL if hard else PASS if clean else UNCERTAIN
     add("correctness", POLICY["correctness"], {"active_count": len(active), "failures": failures,
@@ -435,7 +325,7 @@ def evaluate(snapshot):
         "controls": {"baseline": telemetry.reference, "exceptions": telemetry.control_counts},
         "throttle": ({"max_delta": telemetry.maximum_delta} if telemetry.thermal is None
                      else telemetry.thermal.diagnostics.copy()),
-        "load": {"averages": manifest["host"]["load_1_5_15_minutes"],
+        "load": {"averages": telemetry.host.get("load_1_5_15_minutes"),
                  "affinity": manifest["host"]["affinity_cpu_ids"]},
         "cooldown": {"endpoints": len(recovered), "baseline_mc": telemetry.baseline_temp,
                      "max_rise_mc": max((r["rise_mc"] for r in recovered), default=None),
@@ -453,11 +343,11 @@ def evaluate(snapshot):
         reasons["throttle"] = ("Any same-path increase fails. Require complete discovery, "
                                "unchanged paths and readable counters without resets or gaps.")
     for name, status in telemetry.states.items():
-        rule = {"memory": POLICY["memory"], "disk": POLICY["storage"]}.get(name, POLICY["environment"])
+        rule = {"memory": POLICY["memory"], "disk": policy["storage"]}.get(name, POLICY["environment"])
         add(name, rule, observations[name], status, reasons[name])
-    estimate = projection(telemetry.runs) if complete else None
+    estimate = projection(telemetry.runs, policy) if complete else None
     status = projection_status(estimate)
-    add("projection", POLICY["storage"], estimate, status, "Projected primary retention plus publication reserve.")
+    add("projection", policy["storage"], estimate, status, "Projected primary retention plus publication reserve.")
     overall = combine([criterion["status"] for criterion in criteria])
     synthetic = bound["build"]["kind"] == SYNTHETIC
     return {"schema": DECISION_SCHEMA[evaluator], "evaluator": evaluator,

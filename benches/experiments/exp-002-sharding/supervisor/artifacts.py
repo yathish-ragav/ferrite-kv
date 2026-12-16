@@ -15,11 +15,12 @@ from . import DRIVER_SCHEMA, RESULTS_SCHEMA
 from .configuration import canonical, exact, fields, identity, integer, require, strict_json, validate
 from .lifecycle import STREAMS, readiness
 from .provenance import runtime_settings, sha256
-from .qualification import POLICY, validate_binding
+from .qualification import POLICY, POLICY_V1, PREPARATION, validate_binding
+from .readiness import COUNT, DENIED, preparation_record, validate_controls, validate_launch
 from .resources import validate_thermal
 from .schedule import generate, verify
 from .storage import (EVENT_LIMIT as MAX_EVENTS, LINE_LIMIT as MAX_LINE, SAMPLE_BYTES, SAMPLE_COUNT_LIMIT,
-                      SESSION_OPEN_RESERVE, TERMINAL_RESERVE,
+                      PREPARATION_RESERVE, SESSION_OPEN_RESERVE, TERMINAL_RESERVE,
                       admit, inventory, policy, retained, validate_policy)
 from .validation import REPORT_LIMIT, invocation, validate_report
 
@@ -29,6 +30,7 @@ STATUSES = frozenset(("valid", "correctness_failure", "execution_failure", "inva
                       "provenance_mismatch", "resource_invalid", "timeout", "interrupted",
                       "incomplete", "cleanup_failure"))
 SESSION_STATUSES = STATUSES | {"storage_suspended"}
+READINESS_STATUSES = frozenset(DENIED.values())
 MAX_FROZEN = 4 * (1 << 20)
 ZERO_HASH = "0" * 64
 SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,127}")
@@ -137,6 +139,8 @@ class History:
     open_session: bool = False
     final_status: str | None = None
     failed_in_session: bool = False
+    preparation_results: list = field(default_factory=list)
+    guards: list = field(default_factory=list)
 
     def current_generation(self, group):
         return self.generation.get(group, 1)
@@ -212,6 +216,8 @@ class Campaign:
             "storage_policy": validate_policy(storage_policy),
         }
         if qualification is not None:
+            if qualification["policy"] == POLICY:
+                manifest["baseline"] = PREPARATION["baseline"]
             manifest["qualification"] = qualification
             validate_binding(manifest, config, schedule)
             exact(str(path), qualification["approval"]["destination"], "approved destination")
@@ -223,7 +229,8 @@ class Campaign:
         if available is not None:
             admit(parent, storage_policy, retained({}), available,
                   config["resources"]["disk_floor_bytes"], sum(map(len, frozen.values())) +
-                  MAX_LINE + SESSION_OPEN_RESERVE + TERMINAL_RESERVE)
+                  MAX_LINE + SESSION_OPEN_RESERVE + TERMINAL_RESERVE +
+                  (PREPARATION_RESERVE if "baseline" in manifest else 0))
         mkdir(path)
         campaign = cls(path)
         campaign.storage_policy = storage_policy
@@ -249,10 +256,13 @@ class Campaign:
     def attempt_path(self, attempt):
         return self.attempts / allowed_id(attempt["logical_run_id"]) / allowed_id(attempt["attempt_id"])
 
+    def event_record(self, kind, data):
+        return {"sequence": self.seq + 1, "previous_sha256": self.event_hash,
+                "kind": kind, "data": data}
+
     def event(self, kind, data):
         require(self.seq < MAX_EVENTS, "campaign journal limit reached")
-        record = {"sequence": self.seq + 1, "previous_sha256": self.event_hash,
-                  "kind": kind, "data": data}
+        record = self.event_record(kind, data)
         append(self.events, record)
         self.seq += 1
         self.event_hash = identity(record)
@@ -270,10 +280,42 @@ class Campaign:
     def session_end(self, number, status, reason, boundary):
         self.event("session_end", {"session": number, "status": status, "reason": reason,
                                    "boundary": self.storage_boundary(boundary)})
+        self.seal(f"s{number:04d}.json")
+
+    def seal(self, name):
         seal = {"events": self.seq, "events_chain_head": self.event_hash,
                 "runs": self.run_count, "runs_chain_head": self.run_hash,
                 "events_sha256": sha256(self.events), "runs_sha256": sha256(self.runs)}
-        publish(self.seals / f"s{number:04d}.json", canonical(seal))
+        publish(self.seals / name, canonical(seal))
+        return seal
+
+    def seal_preparation(self, manifest, number, rows, interruption, prefix):
+        record = preparation_record(manifest, number, rows, interruption)
+        self.event("preparation_end", record)
+        name = f"p{number:04d}.json"
+        seal = self.seal(name)
+        # Verify the fsynced prefix against the live chain before admission.
+        exact(document(self.seals / name), seal, "published preparation seal")
+        previous = ZERO_HASH
+        count = 0
+        for count, event in enumerate(records(self.events), 1):
+            if prefix < count <= prefix + len(rows):
+                exact(event["data"], rows[count - prefix - 1], "published observation")
+            exact(event["sequence"], count, "preparation sequence")
+            exact(event["previous_sha256"], previous, "preparation predecessor")
+            previous = identity(event)
+        exact((count, previous), (prefix + len(rows) + 1, self.event_hash), "published preparation")
+        return record, seal
+
+    def verify_preparation(self, number, seal):
+        exact(document(self.seals / f"p{number:04d}.json"), seal, "bound preparation seal")
+        digest = hashlib.sha256()
+        for count, event in enumerate(records(self.events), 1):
+            digest.update(canonical(event))
+            if count == seal["events"]:
+                break
+        exact(digest.hexdigest(), seal["events_sha256"], "bound preparation prefix")
+        exact(sha256(self.runs), seal["runs_sha256"], "bound preparation runs")
 
     def start(self, attempt, row, started_utc):
         path = self.attempt_path(attempt)
@@ -332,6 +374,9 @@ class Campaign:
             extension = ""
         if type(manifest) is dict and "qualification" in manifest:
             extension += " qualification"
+        if type(manifest) is dict and "baseline" in manifest:
+            require("qualification" in manifest, "unbound preparation baseline")
+            extension += " baseline"
         fields(manifest, "schema driver_schema campaign_id performance_eligible campaign_mode "
                "provenance host" + extension, "manifest")
         exact(manifest["schema"], RESULTS_SCHEMA, "results schema")
@@ -363,7 +408,7 @@ class Campaign:
         self.storage_policy = manifest.get("storage_policy")
         return config, schedule, manifest
 
-    def replay(self, schedule, config, observe_attempt=None, observe_boundary=None):
+    def replay(self, schedule, config, observe_attempt=None, observe_boundary=None, observe_baseline=None):
         """Reconstruct active evidence from exact ledgers and immutable artifacts."""
         require(set(item.name for item in self.path.iterdir()) <=
                 ({".lock", "SHA256SUMS", "attempts", "seals", "events.jsonl", "runs.jsonl", "SUSPEND"}
@@ -388,6 +433,18 @@ class Campaign:
             if observe_boundary is not None:
                 observe_boundary(boundary)
 
+        def verify_seal(name):
+            actual = document(directory(self.seals) / name)
+            exact(actual, {"events": self.seq, "events_chain_head": self.event_hash,
+                           "runs": self.run_count, "runs_chain_head": self.run_hash,
+                           "events_sha256": event_digest.hexdigest(),
+                           "runs_sha256": run_digest.hexdigest()}, "session checksum seal")
+            seals.add(name)
+            return identity(actual)
+
+        prepared = "baseline" in manifest
+        session_statuses = SESSION_STATUSES | READINESS_STATUSES if prepared else SESSION_STATUSES
+        baseline = False
         history = History({row["logical_run_id"]: row for row in schedule["runs"]})
         run_rows = records(self.runs)
         event_digest, run_digest = hashlib.sha256(), hashlib.sha256()
@@ -404,13 +461,40 @@ class Campaign:
             if kind == "session_start":
                 fields(data, "session boundary", kind)
                 check_boundary(data["boundary"])
+                if prepared:
+                    require(any(history.remaining()), "preparation after completion")
                 history.start_session(data["session"])
+                rows, preparation, guard = [], None, None
+                denied = None
                 continue
             require(history.open_session, "event outside an active session")
+            if prepared and preparation is None:
+                if kind == "preparation_sample":
+                    require(len(rows) < COUNT, "preparation sample count exceeded")
+                    rows.append(data)
+                    continue
+                require(kind == "preparation_end" and type(data) is dict, "missing preparation")
+                preparation = preparation_record(manifest, history.session, rows, data.get("interruption"))
+                exact(data, preparation, "sealed preparation")
+                seal = verify_seal(f"p{history.session:04d}.json")
+                denied = preparation["interruption"] or DENIED.get(preparation["status"])
+                history.preparation_results.append(preparation["status"])
+                if denied is None:
+                    guard = (rows, seal)
+                    if not baseline:
+                        if observe_baseline:
+                            observe_baseline(rows[-1]["observation"])
+                        baseline = True
+                continue
+            if denied:
+                require(kind == "session_end" and type(data) is dict and
+                        data.get("status") in (denied, "provenance_mismatch"),
+                        "session contradicts rejected preparation")
             if kind == "attempt_start":
                 self.replay_start(history, data)
             elif kind == "attempt_end":
-                run = self.replay_finish(history, data, run_rows, config, observe_attempt)
+                run = self.replay_finish(history, data, run_rows, config, observe_attempt, guard)
+                guard = None
                 if run is not None:
                     run_digest.update(canonical(run))
             elif kind == "group_superseded":
@@ -419,7 +503,10 @@ class Campaign:
                 fields(data, "session status reason boundary", kind)
                 exact(data["session"], history.session, "session sequence")
                 require(history.pending is None and type(data["status"]) is str and
-                        data["status"] in SESSION_STATUSES, "invalid session terminal event")
+                        data["status"] in session_statuses, "invalid session terminal event")
+                if prepared and not denied and data["status"] in READINESS_STATUSES:
+                    require(history.failed_in_session and history.last["status"] == data["status"],
+                            "readiness rejection without a rejected attempt")
                 check_boundary(data["boundary"])
                 if data["status"] == "storage_suspended":
                     require(not history.failed_in_session and any(history.remaining()),
@@ -429,13 +516,7 @@ class Campaign:
                     require(not history.failed_in_session and not any(history.remaining()),
                             "completed session has missing or failed runs")
                 history.open_session = False
-                name = f"s{history.session:04d}.json"
-                actual = document(directory(self.seals) / name)
-                exact(actual, {"events": self.seq, "events_chain_head": self.event_hash,
-                               "runs": self.run_count, "runs_chain_head": self.run_hash,
-                               "events_sha256": event_digest.hexdigest(),
-                               "runs_sha256": run_digest.hexdigest()}, "session checksum seal")
-                seals.add(name)
+                verify_seal(f"s{history.session:04d}.json")
             else:
                 require(False, "unknown journal event type")
         require(next(run_rows, None) is None, "unmatched or duplicate run journal record")
@@ -479,13 +560,14 @@ class Campaign:
         history.counts[logical] = history.counts.get(logical, 0) + 1
         history.seen.add((logical, attempt["attempt_id"]))
 
-    def replay_finish(self, history, data, run_rows, config, observe_attempt=None):
+    def replay_finish(self, history, data, run_rows, config, observe_attempt=None, guard=None):
         fields(data, "attempt status attempt_sha256", "attempt end")
         require(history.pending is not None, "terminal event has no corresponding start")
         attempt = history.pending
         exact(data["attempt"], attempt, "terminal attempt identity")
         status = data["status"]
-        require(type(status) is str and status in STATUSES, "unknown attempt status")
+        statuses = STATUSES | READINESS_STATUSES if guard else STATUSES
+        require(type(status) is str and status in statuses, "unknown attempt status")
         path = self.attempt_path(attempt)
         require({child.name for child in path.iterdir()} == set(ATTEMPT_FILES) | {"SHA256SUMS"},
                 "attempt has missing or unknown artifacts")
@@ -494,6 +576,8 @@ class Campaign:
             require(regular(path / name).stat().st_size <= limit, f"oversized artifact {name}")
         exact(data["attempt_sha256"], verify_checksums(path, ATTEMPT_FILES), "terminal checksum")
         extension = " retained_raw_bytes" if self.storage_policy is not None else ""
+        if guard:
+            extension += " launch"
         outcome = fields(document(path / "outcome.json"), "schema attempt status reason prior_result "
                          "elapsed_ms server_runtime_environment endpoint effective_shards "
                          "observed_server_tokio_workers driver_configuration processes output_truncated "
@@ -511,12 +595,20 @@ class Campaign:
         integer(outcome["elapsed_ms"], "attempt elapsed milliseconds")
         integer(outcome["resource_samples"], "resource sample count", 0, SAMPLE_COUNT_LIMIT)
         count = 0
+        first = None
         for sample in records(path / "resources.jsonl"):
+            if not count:
+                first = sample
             if self.qualification is not None:
-                discovery = self.qualification["policy"]["evaluator"] == POLICY["evaluator"]
-                validate_thermal(sample.get("thermal"), discovery)
+                evaluator = self.qualification["policy"]["evaluator"]
+                validate_thermal(sample.get("thermal"), evaluator != POLICY_V1["evaluator"],
+                                 zones=evaluator == POLICY["evaluator"])
+                if evaluator == POLICY["evaluator"]:
+                    validate_controls(sample.get("controls"), discovery=True)
             count += 1
         exact(count, outcome["resource_samples"], "persisted resource sample count")
+        if guard:
+            history.guards.append(validate_launch(outcome["launch"], *guard, first, outcome))
         truncated = fields(outcome["output_truncated"], " ".join(STREAMS), "truncation flags")
         require(all(type(flag) is bool for flag in truncated.values()), "invalid truncation flag")
         history.pending = None

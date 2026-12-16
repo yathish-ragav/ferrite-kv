@@ -7,17 +7,18 @@ import platform
 import subprocess
 import time
 
-from .artifacts import MAX_EVENTS, Campaign, document, mkdir
-from .configuration import Invalid, exact, fields, identity, read_json, require
-from .lifecycle import AttemptError, Stop, execute
+from .artifacts import MAX_EVENTS, MAX_LINE, Campaign, document, mkdir
+from .configuration import Invalid, canonical, exact, fields, identity, read_json, require
+from .lifecycle import AttemptError, LaunchGuard, Stop, execute
 from .provenance import BUILD_COMMANDS, capture, source, verify_executables
 from .qualification import (PILOT, POLICY, STORAGE, binding, build_record, experiment_digest,
                             timestamp, validate_build)
 from .schedule import generate
-from .validation import workload_fingerprints
-from .resources import ResourceInvalid, disks, host, memory, platform_profile, require_resources
+from .validation import fingerprint_checks, workload_fingerprints
+from .readiness import COUNT, DENIED, PASS, collect, resource_status, scheduled
+from .resources import ResourceInvalid, disks, host, memory, require_resources, static_host
 
-from .storage import (ATTEMPT_RESERVE, REPLACEMENT_RESERVE, SESSION_OPEN_RESERVE,
+from .storage import (ATTEMPT_RESERVE, PREPARATION_RESERVE, REPLACEMENT_RESERVE, SESSION_OPEN_RESERVE,
                       TERMINAL_RESERVE, StorageSuspended, admit, check_free, inventory,
                       policy, retained)
 
@@ -93,8 +94,64 @@ def storage_admission(campaign, config, manifest, paths, reserve, event_slots):
     admit(campaign.path, storage, used, available, config["resources"]["disk_floor_bytes"], reserve)
 
 
+def poll_preparation(campaign, stop):
+    stop.check()
+    if os.path.lexists(campaign.suspend) or os.path.lexists(campaign.path.parent / "SUSPEND"):
+        raise ResourceInvalid("operator suspension marker present")
+
+
+def prepare_session(campaign, config, schedule, manifest, paths, number, stop, images):
+    def poll():
+        poll_preparation(campaign, stop)
+
+    rows = []
+    interruption = None
+    prefix = campaign.seq
+    try:
+        poll()
+        pilot_start(paths, config, campaign.suspend)
+        with fingerprint_checks(poll):
+            prepare_streams(schedule)
+        poll()
+        try:
+            exact(verify_current(manifest["qualification"]["build"], *images), manifest["provenance"],
+                  "post-descriptor provenance")
+        except (Invalid, OSError, subprocess.SubprocessError) as error:
+            raise AttemptError("provenance_mismatch", "post-descriptor provenance changed") from error
+        for row in scheduled(lambda: collect(paths), poll):
+            if len(canonical(campaign.event_record("preparation_sample", row))) > MAX_LINE:
+                break
+            item = row["observation"]
+            available = item["disks"]["output"]["available_bytes"]
+            check_free(campaign.path, available, 0, 3 * MAX_LINE + TERMINAL_RESERVE)
+            campaign.event("preparation_sample", row)
+            rows.append(row)
+            poll()
+            if resource_status(item, len(rows) in (1, COUNT)) != (PASS, PASS):
+                raise ResourceInvalid("preparation resource floor")
+            check_free(campaign.path, available, config["resources"]["disk_floor_bytes"],
+                       PREPARATION_RESERVE - (len(rows) - 1) * MAX_LINE + TERMINAL_RESERVE)
+    except AttemptError as error:
+        interruption = error.category
+    except StorageSuspended:
+        interruption = "storage_suspended"
+    except ResourceInvalid:
+        interruption = "resource_invalid"
+    free = disks(paths)["output"]["available_bytes"]
+    check_free(campaign.path, free, 0, 2 * MAX_LINE + TERMINAL_RESERVE)
+    record, seal = campaign.seal_preparation(manifest, number, rows, interruption, prefix)
+    denied = interruption or DENIED.get(record["status"])
+    if denied:
+        raise AttemptError(denied, "preparation did not admit workload")
+
+    def verify():
+        campaign.verify_preparation(number, seal)
+
+    return LaunchGuard(rows, identity(seal), verify, poll)
+
+
 def execute_session(campaign, config, schedule, manifest, history, replace_group=None, reason=None,
-                    approved=None):
+                    approved=None, images=()):
     pilot = config["campaign_mode"] == "pilot"
     if pilot:
         require(approved is not None and approved["build"]["kind"] == "release",
@@ -124,22 +181,29 @@ def execute_session(campaign, config, schedule, manifest, history, replace_group
                 "resource invalidation requires explicit replacement of the entire matched group")
     if not replacement and not any(history.remaining()):
         return "valid"
-    if pilot:
-        pilot_start(paths, config, campaign.suspend)
-    preflight(paths, config, campaign.suspend)
+    if not pilot:
+        preflight(paths, config, campaign.suspend)
     storage_admission(campaign, config, manifest, paths, SESSION_OPEN_RESERVE + TERMINAL_RESERVE +
-                      ATTEMPT_RESERVE + (REPLACEMENT_RESERVE if replacement else 0),
-                      4 + bool(replacement))
+                      ATTEMPT_RESERVE + (REPLACEMENT_RESERVE if replacement else 0) +
+                      (PREPARATION_RESERVE if pilot else 0),
+                      4 + bool(replacement) + (COUNT + 1 if pilot else 0))
 
     status, detail = "valid", None
     number = history.session + 1
     with Stop() as stop:
         history.start_session(number)
         campaign.session_start(number, boundary(paths, provenance))
-        if replacement:
-            campaign.replace(replace_group, replacement["previous_generation"], replacement["reason"])
-            campaign.replay_replace(history, replacement)
+        guard = None
         try:
+            if pilot:
+                guard = prepare_session(campaign, config, schedule, manifest, paths, number, stop, images)
+                stop.check()
+                pilot_start(paths, config, campaign.suspend)
+                storage_admission(campaign, config, manifest, paths, ATTEMPT_RESERVE + TERMINAL_RESERVE +
+                                  (REPLACEMENT_RESERVE if replacement else 0), 3 + bool(replacement))
+            if replacement:
+                campaign.replace(replace_group, replacement["previous_generation"], replacement["reason"])
+                campaign.replay_replace(history, replacement)
             for run in list(history.remaining()):
                 stop.check()
                 verify_attempt_identity(campaign, config, schedule, manifest)
@@ -147,11 +211,12 @@ def execute_session(campaign, config, schedule, manifest, history, replace_group
                     recheck(provenance, config, schedule)
                 preflight(paths, config, campaign.suspend)
                 storage_admission(campaign, config, manifest, paths, ATTEMPT_RESERVE + TERMINAL_RESERVE, 3)
-                started = time.monotonic()
+                started_ns = guard.clock() if guard else time.monotonic_ns()
                 attempt = history.attempt(run)
                 path = campaign.start(attempt, run, utc())
                 outcome = execute(path, run, config, provenance["executables"], paths,
-                                  campaign.suspend, stop, started=started, storage_guard=True)
+                                  campaign.suspend, stop, started_ns=started_ns, storage_guard=True,
+                                  launch_guard=guard)
                 verified = False
                 try:
                     verify_attempt_identity(campaign, config, schedule, manifest)
@@ -176,6 +241,9 @@ def execute_session(campaign, config, schedule, manifest, history, replace_group
         except AttemptError as error:
             status, detail = error.category, str(error)
         except StorageSuspended as error:
+            if pilot and guard is None:
+                # The preparation seal itself cannot be published safely.
+                raise
             status, detail = "storage_suspended", str(error)
         except ResourceInvalid as error:
             status, detail = "resource_invalid", str(error)
@@ -233,15 +301,18 @@ def resume(path, expected_config=None, replace_group=None, reason=None, expected
             verify_current(approved["build"])
         else:
             require(timed_mode is None and approval_path is None, "unexpected timed smoke authorization")
-        history = campaign.replay(schedule, config)
+        if approved is not None:
+            with Stop() as stop, fingerprint_checks(lambda: poll_preparation(campaign, stop)):
+                history = campaign.replay(schedule, config)
+                stop.check()
+        else:
+            history = campaign.replay(schedule, config)
         history.resumable()
         provenance = manifest["provenance"]
         recheck(provenance, config, schedule)
         images = provenance["executables"]
         current = capture(REPO, images["server"]["path"], images["driver"]["path"], config, schedule)
         exact(current, provenance, "resume provenance")
-        if approved is not None and any(history.remaining()):
-            prepare_streams(schedule)
         return execute_session(campaign, config, schedule, manifest, history, replace_group, reason, approved)
 
 
@@ -348,18 +419,14 @@ def new_pilot(args, config, schedule, on_created):
     exact(str(destination), approved["approval"]["destination"], "approved pilot destination")
     require(not os.path.lexists(destination), "campaign exists, use authorized resume")
     paths = disk_paths(root)
-    verify_current(approved["build"], args.server, args.driver)
-    pilot_start(paths, config, root / "SUSPEND")
-    prepare_streams(schedule)
     provenance = verify_current(approved["build"], args.server, args.driver)
-    observations = host(paths, config["server_workers"], [row["driver_workers"] for row in schedule["runs"]],
-                        pilot=True)
-    observations["platform_profile"] = platform_profile()
+    observations = static_host(config["server_workers"], [row["driver_workers"] for row in schedule["runs"]])
     campaign = Campaign.initialize(root, config, schedule, provenance, observations, STORAGE,
-                                   observations["disks"]["output"]["available_bytes"], approved)
+                                   disks(paths)["output"]["available_bytes"], approved)
     on_created(campaign.path)
     with campaign.lock():
         config, schedule, manifest = campaign.read_frozen()
         history = campaign.replay(schedule, config)
         require(history.session == 0, "campaign already started, use authorized resume")
-        return execute_session(campaign, config, schedule, manifest, history, approved=approved)
+        return execute_session(campaign, config, schedule, manifest, history, approved=approved,
+                               images=(args.server, args.driver))

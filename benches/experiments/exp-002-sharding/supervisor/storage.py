@@ -20,6 +20,10 @@ FAILURE_DIAGNOSTICS = LINE_LIMIT + 3 * LOG_ALLOWANCE
 ATTEMPT_RESERVE = REPORT_RESERVATION + SAMPLE_BYTES + FAILURE_DIAGNOSTICS + 5 * LINE_LIMIT
 TERMINAL_RESERVE = 2 * LINE_LIMIT  # session_end and seal
 SESSION_OPEN_RESERVE = LINE_LIMIT
+# Each scheduled observation is one event. The terminal preparation event
+# and its exclusive prefix seal must fit even when observation stops early.
+PREPARATION_COUNT = 25
+PREPARATION_RESERVE = (PREPARATION_COUNT + 2) * LINE_LIMIT
 REPLACEMENT_RESERVE = LINE_LIMIT
 # An attempt has eight files and at most two new directories. Include slack
 # for journal tails, temporary publication, directory blocks and metadata.

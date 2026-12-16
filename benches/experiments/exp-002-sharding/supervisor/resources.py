@@ -9,7 +9,7 @@ import resource
 import shutil
 import sys
 
-from .configuration import fields, identity, require
+from .configuration import fields, identity, integer, require
 
 UNAVAILABLE = "unavailable"
 PROC = Path("/proc")
@@ -65,13 +65,12 @@ def sys_values(base, pattern):
     return {str(path): text(path, 4096) for path in files} or UNAVAILABLE
 
 
-def throttle_counters():
-    """Bound directory scans separately from the shared counter read budget."""
-    base = SYS / "devices/system/cpu"
+class Discovery:
+    """Bound enumeration separately from the sensor read budget."""
+
     state = "complete"
 
-    def names(directory, *, optional=False):
-        nonlocal state
+    def names(self, directory, *, optional=False):
         try:
             try:
                 scan = os.scandir(directory)
@@ -82,19 +81,23 @@ def throttle_counters():
             with scan as entries:
                 for index, entry in enumerate(entries):
                     if index == MAX_CPUS:
-                        state = "unknown"
+                        self.state = "unknown"
                         break
                     yield entry.name
         except OSError:
             # Entries yielded before an enumeration failure still carry evidence.
-            state = "unknown"
+            self.state = "unknown"
 
-    cpus = sorted(name for name in names(base) if name.startswith("cpu"))
+
+def throttle_counters():
+    base = SYS / "devices/system/cpu"
+    scan = Discovery()
+    cpus = sorted(name for name in scan.names(base) if name.startswith("cpu"))
     counts = {}
     for cpu in cpus:
         directory = base / cpu / "thermal_throttle"
         # The cpu* glob also covers siblings such as cpufreq without a throttle directory.
-        entries = names(directory, optional=not cpu[3:].isdigit())
+        entries = scan.names(directory, optional=not cpu[3:].isdigit())
         matches = (name for name in entries if name.endswith("_throttle_count"))
         # Select before reading, independently of filesystem enumeration order.
         for name in nsmallest(MAX_SENSOR_FILES + 1 - len(counts), matches):
@@ -102,40 +105,81 @@ def throttle_counters():
                 return counts, "truncated"
             path = directory / name
             counts[str(path)] = text(path, 4096)
-    return counts or UNAVAILABLE, state
+    return counts or UNAVAILABLE, scan.state
 
 
-def validate_thermal(thermal, discovery):
+def thermal_zones():
+    base = SYS / "class/thermal"
+    scan = Discovery()
+    matches = (name for name in scan.names(base) if name.startswith("thermal_zone"))
+    names = nsmallest(MAX_SENSOR_FILES + 1, matches)
+    state = "truncated" if len(names) > MAX_SENSOR_FILES else scan.state
+    zones = [base / name for name in names[:MAX_SENSOR_FILES]]
+
+    def readings(attribute):
+        return {str(zone / attribute): text(zone / attribute, 4096) for zone in zones} or UNAVAILABLE
+
+    return {"zone_type": readings("type"), "millidegree_celsius": readings("temp"),
+            "zone_discovery": state}
+
+
+def validate_thermal(thermal, discovery, *, zones=False):
     keys = "millidegree_celsius zone_type hwmon_millidegree_celsius throttle_event_counts"
-    fields(thermal, keys + (" throttle_discovery" if discovery else ""), "thermal observations")
+    extension = " throttle_discovery" if discovery else ""
+    fields(thermal, keys + extension + (" zone_discovery" if zones else ""), "thermal observations")
     for key in keys.split():
         values = thermal[key]
         require(values == UNAVAILABLE or (type(values) is dict and len(values) <= MAX_SENSOR_FILES and
                 all(type(item) is str for item in values.values())), "invalid thermal observations")
+
+    def check_state(kind, *maps):
+        state = thermal[kind + "_discovery"]
+        require(state in ("complete", "truncated", "unknown"), f"invalid {kind} discovery")
+        require(state != "truncated" or all(type(thermal[key]) is dict and
+                len(thermal[key]) == MAX_SENSOR_FILES for key in maps), f"inconsistent {kind} truncation")
+
     if discovery:
-        state = thermal["throttle_discovery"]
-        require(state in ("complete", "truncated", "unknown"), "invalid throttle discovery")
-        counts = thermal["throttle_event_counts"]
-        require(state != "truncated" or (type(counts) is dict and len(counts) == MAX_SENSOR_FILES),
-                "inconsistent throttle truncation")
+        check_state("throttle", "throttle_event_counts")
+    if zones:
+        check_state("zone", "zone_type", "millidegree_celsius")
 
 
 def thermal(*, pilot=True):
     counts, state = throttle_counters()
     readings = {
-        "millidegree_celsius": sys_values(SYS / "class/thermal", "thermal_zone*/temp"),
-        "zone_type": sys_values(SYS / "class/thermal", "thermal_zone*/type"),
         "hwmon_millidegree_celsius": sys_values(SYS / "class/hwmon", "hwmon*/temp*_input"),
         "throttle_event_counts": counts,
     }
     if pilot:
+        readings.update(thermal_zones())
         readings["throttle_discovery"] = state
+    else:
+        readings["millidegree_celsius"] = sys_values(SYS / "class/thermal", "thermal_zone*/temp")
+        readings["zone_type"] = sys_values(SYS / "class/thermal", "thermal_zone*/type")
     return readings
 
 
-def power():
-    base = SYS / "class/power_supply"
-    return {name: sys_values(base, f"*/{name}") for name in ("type", "online", "status")}
+POWER = {key: key for key in ("type", "online", "status")}
+FREQUENCY = {"governor": "scaling_governor", "driver": "scaling_driver",
+             "minimum_khz": "scaling_min_freq", "maximum_khz": "scaling_max_freq"}
+
+
+def control_inventory(base, prefix, attributes, pilot):
+    if not pilot:
+        return {key: sys_values(base, f"{prefix}*/{attr}") for key, attr in attributes.items()}
+    scan = Discovery()
+    matches = (name for name in scan.names(base) if name.startswith(prefix))
+    names = nsmallest(MAX_SENSOR_FILES + 1, matches)
+    state = "truncated" if len(names) > MAX_SENSOR_FILES else scan.state
+    directories = [base / name for name in names[:MAX_SENSOR_FILES]]
+    result = {"discovery": state}
+    for key, attr in attributes.items():
+        result[key] = {str(d / attr): text(d / attr, 4096) for d in directories} or UNAVAILABLE
+    return result
+
+
+def power(*, pilot=True):
+    return control_inventory(SYS / "class/power_supply", "", POWER, pilot)
 
 
 def topology():
@@ -217,16 +261,51 @@ def load():
         return UNAVAILABLE
 
 
-def frequency_policy():
-    return {
-        "governor": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_governor"),
-        "driver": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_driver"),
-        "minimum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_min_freq"),
-        "maximum_khz": sys_values(SYS / "devices/system/cpu/cpufreq", "policy*/scaling_max_freq"),
-    }
+def frequency_policy(*, pilot=True):
+    return control_inventory(SYS / "devices/system/cpu/cpufreq", "policy", FREQUENCY, pilot)
+
+
+def control_maps(reading, attributes):
+    fields(reading, " ".join(attributes) + " discovery", "control inventory")
+    state = reading["discovery"]
+    require(state in ("complete", "truncated", "unknown"), "invalid control discovery")
+    inventory = None
+    complete = state == "complete"
+    for key, attr in attributes.items():
+        values = reading[key]
+        if values == UNAVAILABLE:
+            values = {}
+        require(type(values) is dict and len(values) <= MAX_SENSOR_FILES, "invalid control readings")
+        require(state != "truncated" or len(values) == MAX_SENSOR_FILES, "inconsistent control truncation")
+        parents = set()
+        for path, raw in values.items():
+            require(type(path) is str and type(raw) is str, "invalid control reading")
+            source = Path(path)
+            require(source.is_absolute() and source.name == attr and str(source) == path
+                    and ".." not in source.parts, "invalid control path")
+            parents.add(source.parent)
+            # All device types matter. Only Mains devices require online,
+            # checked during reduction. Battery status is diagnostic.
+            if key not in ("status", "online") and (not raw or raw == UNAVAILABLE or
+                    raw != raw.strip() or not raw.isascii() or not raw.isprintable()):
+                complete = False
+        if inventory is None:
+            inventory = parents
+        if not parents or parents != inventory:
+            complete = False
+    if not complete:
+        return dict.fromkeys(attributes, UNAVAILABLE)
+    return {key: reading[key] for key in attributes}
 
 
 def controls(frequency, supply, profile):
+    settings = control_maps(frequency, FREQUENCY)
+    sources = control_maps(supply, POWER)
+    return legacy_controls(settings, sources, profile) | {
+        "frequency_discovery": frequency["discovery"], "power_discovery": supply["discovery"]}
+
+
+def legacy_controls(frequency, supply, profile):
     """Bound repeated observations by hashing readable policy settings."""
     complete = all(type(values) is dict and values and
                    all(type(v) is str and v not in ("", UNAVAILABLE) for v in values.values())
@@ -252,7 +331,7 @@ def platform_profile():
     return text(SYS / "firmware/acpi/platform_profile")
 
 
-def host(paths, server_workers, driver_workers, *, pilot=False):
+def static_host(server_workers, driver_workers):
     model = UNAVAILABLE
     for line in text(PROC / "cpuinfo", 1024 * 1024).splitlines():
         key, _, value = line.partition(":")
@@ -268,12 +347,20 @@ def host(paths, server_workers, driver_workers, *, pilot=False):
         "os_release": text(Path("/etc/os-release"), 4096), "cpu_model": model,
         "logical_cpus": os.cpu_count() or UNAVAILABLE, "physical_topology": topology(),
         "affinity_cpu_ids": affinity, "byte_order": sys.byteorder,
-        "frequency_policy": frequency_policy(),
-        "disks": disks(paths), "memory": memory(), "power_supply": power(),
-        "thermal": thermal(pilot=pilot), "load_1_5_15_minutes": load(), "limits": process_limits(),
+        "limits": process_limits(),
         "cgroups": cgroups(), "server_workers_requested": server_workers,
         "driver_workers_scheduled": sorted(set(driver_workers)),
     }
+
+
+def environment(paths, *, pilot=True):
+    return {"frequency_policy": frequency_policy(pilot=pilot), "power_supply": power(pilot=pilot),
+            "disks": disks(paths), "memory": memory(), "thermal": thermal(pilot=pilot),
+            "load_1_5_15_minutes": load()}
+
+
+def host(paths, server_workers, driver_workers, *, pilot=False):
+    return static_host(server_workers, driver_workers) | environment(paths, pilot=pilot)
 
 
 def process_rss(child):
@@ -299,3 +386,24 @@ def require_resources(observation, policy, suspend_file):
     available = observation["memory"]["available_bytes"]
     if floor is not None and (type(available) is not int or available < floor):
         raise ResourceInvalid("available memory unavailable or below the configured floor")
+
+
+def observed_bytes(value, label):
+    if value != "unavailable":
+        integer(value, label)
+
+
+def observe_resources(disks, memory):
+    require(type(disks) is dict and {"output", "repository"} <= disks.keys() <=
+            {"output", "repository", "build_target"}, "invalid disk observations")
+    for sample in disks.values():
+        fields(sample, "path capacity_bytes available_bytes", "disk observation")
+        require(type(sample["path"]) is str and sample["path"].strip(), "invalid disk path")
+        require(Path(sample["path"]).is_absolute(), "disk observation path must be absolute")
+        for key in ("capacity_bytes", "available_bytes"):
+            observed_bytes(sample[key], key)
+        if type(sample["capacity_bytes"]) is int and type(sample["available_bytes"]) is int:
+            require(sample["available_bytes"] <= sample["capacity_bytes"], "inconsistent disk capacity")
+    fields(memory, "total_bytes available_bytes swap_total_bytes swap_free_bytes", "memory observation")
+    for key, value in memory.items():
+        observed_bytes(value, key)

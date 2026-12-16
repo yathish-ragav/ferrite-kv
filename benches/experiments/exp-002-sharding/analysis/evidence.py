@@ -9,8 +9,8 @@ from supervisor.artifacts import Campaign, document, records
 from supervisor.configuration import exact, fields, identity, integer, read_json, require
 from supervisor.provenance import (BUILD_COMMANDS, BUILD_ENVIRONMENT, INHERITED_RUNTIME,
                                    sha256, verify_executables)
-from supervisor.qualification import POLICY
-from supervisor.resources import validate_thermal
+from supervisor.qualification import POLICY, POLICY_V1
+from supervisor.resources import observed_bytes, observe_resources, validate_thermal
 from supervisor.storage import inventory, retained
 from supervisor.validation import REPORT_LIMIT, invocation
 
@@ -101,6 +101,9 @@ def provenance(manifest):
     require(images["server"]["sha256"] != images["driver"]["sha256"],
             "server and driver executable bytes coincide")
     host = manifest["host"]
+    if "baseline" in manifest:
+        # validate_binding checked the static context. Replay supplies the endpoint.
+        return synthetic
     if not synthetic or "qualification" in manifest:
         extra = " platform_profile" if "qualification" in manifest else ""
         fields(host, "os kernel architecture os_release cpu_model logical_cpus physical_topology "
@@ -111,27 +114,6 @@ def provenance(manifest):
     else:
         exact(host, {"label": SYNTHETIC}, "synthetic host label")
     return synthetic
-
-
-def observed_bytes(value, label):
-    if value != "unavailable":
-        integer(value, label)
-
-
-def observe_resources(disks, memory):
-    require(type(disks) is dict and {"output", "repository"} <= disks.keys() <=
-            {"output", "repository", "build_target"}, "invalid disk observations")
-    for sample in disks.values():
-        fields(sample, "path capacity_bytes available_bytes", "disk observation")
-        nonempty(sample["path"], "disk path")
-        require(Path(sample["path"]).is_absolute(), "disk observation path must be absolute")
-        for key in ("capacity_bytes", "available_bytes"):
-            observed_bytes(sample[key], key)
-        if type(sample["capacity_bytes"]) is int and type(sample["available_bytes"]) is int:
-            require(sample["available_bytes"] <= sample["capacity_bytes"], "inconsistent disk capacity")
-    fields(memory, "total_bytes available_bytes swap_total_bytes swap_free_bytes", "memory observation")
-    for key, value in memory.items():
-        observed_bytes(value, key)
 
 
 def verify_boundary(boundary, manifest):
@@ -145,20 +127,21 @@ def verify_boundary(boundary, manifest):
     observe_resources(boundary["disks"], boundary["memory"])
 
 
-def telemetry(path, bound=False, discovery=False):
-    extension = " controls cooldown_ms" if bound else ""
+def telemetry(path, evaluator=None):
+    extension = " controls cooldown_ms" if evaluator else ""
     previous = -1
     for sample in records(path / "resources.jsonl"):
         fields(sample, "elapsed_ms disks memory server_sampled_rss_bytes driver_sampled_rss_bytes "
                "thermal load_1_5_15_minutes" + extension, "telemetry sample")
         previous = integer(sample["elapsed_ms"], "telemetry milliseconds", previous)
         require(previous >= 0, "negative telemetry time")
-        if bound and sample["cooldown_ms"] is not None:
+        if evaluator and sample["cooldown_ms"] is not None:
             integer(sample["cooldown_ms"], "cooldown duration", 0, previous)
         observe_resources(sample["disks"], sample["memory"])
         for role in ("server", "driver"):
             observed_bytes(sample[f"{role}_sampled_rss_bytes"], "sampled RSS")
-        validate_thermal(sample["thermal"], discovery)
+        validate_thermal(sample["thermal"], evaluator not in (None, POLICY_V1["evaluator"]),
+                         zones=evaluator == POLICY["evaluator"])
         yield sample
 
 
@@ -257,12 +240,12 @@ def load(path, verify_current=False):
         attempts = []
         bound = "qualification" in manifest
         observations = Observations(manifest["host"], manifest["qualification"]["policy"]) if bound else None
-        discovery = bound and observations.evaluator == POLICY["evaluator"]
+        evaluator = observations.evaluator if bound else None
         if bound:
             observations.chronology(utc(manifest["qualification"]["approval"]["approved_utc"]))
 
         def verified_samples(location, outcome, report):
-            for sample in telemetry(location, bound, discovery):
+            for sample in telemetry(location, evaluator):
                 require(sample["elapsed_ms"] <= outcome["elapsed_ms"], "telemetry outside the attempt")
                 if report is not None:
                     floor = config["resources"]["disk_floor_bytes"]
@@ -295,7 +278,11 @@ def load(path, verify_current=False):
             if observations is not None:
                 observations.boundary(item)
 
-        history = campaign.replay(schedule, config, observe_attempt=observe, observe_boundary=observe_boundary)
+        history = campaign.replay(schedule, config, observe_attempt=observe, observe_boundary=observe_boundary,
+                                  observe_baseline=observations.baseline if bound else None)
+        if "baseline" in manifest:
+            observations.preparations = history.preparation_results
+            observations.guards = history.guards
         missing = [row["logical_run_id"] for row in history.remaining()]
         complete = not missing and history.final_status == "valid"
         active = {}
@@ -326,7 +313,7 @@ def load(path, verify_current=False):
                 seconds.extend(keys | second for second in second_rows)
                 if mode == "pilot":
                     pilot.append(keys | {"warmup_get": report["warmup"][0], "warmup_set": report["warmup"][1]} |
-                                 pilot_resources(telemetry(location, bound, discovery), campaign.raw_sizes(location)))
+                                 pilot_resources(telemetry(location, evaluator), campaign.raw_sizes(location)))
 
         supersessions = [event["data"] for event in records(campaign.events)
                          if event["kind"] == "group_superseded"]

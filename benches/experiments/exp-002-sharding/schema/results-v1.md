@@ -3,7 +3,7 @@
 `exp002-results-v1` binds supervisor artifacts to a frozen
 `exp002-config-v1` configuration, an `exp002-schedule-v1` schedule and
 the accepted [exp002-driver-v1](driver-v1.md) output. Executable modes are
-correctness smoke and the [authorized pilot](qualification-v2.md). Python 3.10+ is required. Execution and resume use
+correctness smoke and the [authorized pilot](qualification-v3.md). Python 3.10+ is required. Execution and resume use
 Linux procfs for socket ownership, running image identity and worker
 observations, and POSIX advisory locks on a local filesystem that supports
 file and directory synchronization.
@@ -335,7 +335,11 @@ pilot observations before authorizing the primary.
 [ENG-014](qualification-v1.md) replaces the proposed build-v1 and pilot
 qualification placeholders. Those proposals cannot authorize execution.
 [ENG-015](qualification-v2.md) versions the policy, evaluator and decision
-within the same evidence format. V1 qualification is replay-only.
+within the same evidence format. V1 and v2 qualification are replay-only.
+[ENG-016](qualification-v3.md) defines the exact v3 extension, including
+the static host and baseline reference, preparation events, prefix seal,
+launch outcome, additional reservations and readiness statuses. Its
+dynamic host fields reside in the sealed endpoint observation.
 Only bound pilots add the exact `qualification` object to the manifest,
 `platform_profile` to host observations, `qualification_sha256` to both
 session boundaries and `controls` and `cooldown_ms` to every resource

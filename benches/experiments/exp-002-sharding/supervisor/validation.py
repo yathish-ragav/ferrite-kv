@@ -1,6 +1,8 @@
 """Admission checks for exp002-driver-v1 records."""
 
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import re
 
@@ -80,6 +82,19 @@ def fnv(state, data):
     return state
 
 
+_checkpoint = ContextVar("fingerprint_checkpoint", default=None)
+
+
+@contextmanager
+def fingerprint_checks(check):
+    """Keep cancellation out of the cache key, including during resume replay."""
+    token = _checkpoint.set(check)
+    try:
+        yield
+    finally:
+        _checkpoint.reset(token)
+
+
 @lru_cache(maxsize=4096)
 def client_fingerprint(seed, client, mix, distribution, length):
     """Independently reconstruct a driver stream identity from the written contract."""
@@ -88,7 +103,10 @@ def client_fingerprint(seed, client, mix, distribution, length):
     keys = SplitMix64(mix64(seed ^ client_id ^ 0x4B45595354524541))
     count = SET_COUNTS[mix]
     state = fnv(FNV_OFFSET, b"exp002-descriptors-v1\0")
-    for _ in range(length // 20):
+    check = _checkpoint.get()
+    for block in range(length // 20):
+        if check and block % 256 == 0:
+            check()
         for write in operations.shuffle([1] * count + [0] * (20 - count)):
             if distribution == "uniform":
                 key = keys.bounded(32768)

@@ -10,7 +10,7 @@ identities below.
 | Use | Exact policy schema | Evaluator | Decision schema |
 | --- | --- | --- | --- |
 | Historical replay | `exp002-qualification-policy-v1` | `exp002-evaluator-v1` | `exp002-pilot-decision-v1` |
-| Current issuance, execution and replay | `exp002-qualification-policy-v2` | `exp002-evaluator-v2` | `exp002-pilot-decision-v2` |
+| Historical replay | `exp002-qualification-policy-v2` | `exp002-evaluator-v2` | `exp002-pilot-decision-v2` |
 
 The policy changes only its schema and evaluator. Its canonical SHA-256 is
 `7af7ab77de99eca25598354deb12da9ba0af7920d9d4cca4e7f66bac1636ef07`.
@@ -18,7 +18,7 @@ The v1 approval envelope already binds the full policy through
 `policy_sha256`. The session seals bind the build, approval and policy.
 Replay checks the entire policy and approval before reducing samples.
 There is no evaluator override. Mixed or unknown identities are invalid.
-Only v2 can start or resume a pilot or support a new primary approval
+Only [v3](qualification-v3.md) can start or resume a pilot or support a new primary approval
 request. Validation requires exact equality with the recomputed decision.
 Synthetic evidence remains ineligible. Primary execution and public
 primary reporting remain disabled.

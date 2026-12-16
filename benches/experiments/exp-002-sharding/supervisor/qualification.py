@@ -11,7 +11,8 @@ from .configuration import GIB, MIB, canonical, default_config, exact, fields, i
 from .provenance import BUILD_COMMANDS, BUILD_ENVIRONMENT, environment_digests, git, sha256
 from .resources import validate_thermal
 from .schedule import generate
-from .storage import ATTEMPT_RESERVE, SESSION_OPEN_RESERVE, TERMINAL_RESERVE, policy
+from .storage import (ATTEMPT_RESERVE, PREPARATION_COUNT, PREPARATION_RESERVE,
+                      SESSION_OPEN_RESERVE, TERMINAL_RESERVE, policy)
 
 SYNTHETIC = "synthetic-test"
 REAL = "operator-approved"
@@ -45,19 +46,37 @@ POLICY_V1 = {
 
 
 # Only the thermal reduction and its decision diagnostics differ.
-POLICY = deepcopy(POLICY_V1) | {
+POLICY_V2 = deepcopy(POLICY_V1) | {
     "schema": "exp002-qualification-policy-v2",
     "evaluator": "exp002-evaluator-v2",
 }
+PREPARATION = {
+    "schema": "exp002-preparation-policy-v1", "evidence": "exp002-preparation-v1",
+    "duration_ms": 120000, "interval_ms": 5000, "count": PREPARATION_COUNT,
+    "max_lateness_ms": 1000, "max_gap_ms": 6000, "window": 7, "max_range_mc": 5000,
+    "max_launch_ms": 5000, "clock": "monotonic_ns", "baseline": "first-pass-endpoint",
+    "launch_elapsed_ms": "collection-end-from-attempt-start-nearest-even",
+    "zone_discovery": "complete-paired-type-temp",
+    "sensor": "x86_pkg_temp", "counters": "per-path-v2", "controls": "complete-paired-cpufreq-and-mains-stable-online",
+    "max_load_percent": 25,
+}
+POLICY = deepcopy(POLICY_V2) | {
+    "schema": "exp002-qualification-policy-v3", "evaluator": "exp002-evaluator-v3",
+    "preparation": PREPARATION,
+    "storage": POLICY_V2["storage"] | {"preparation_bytes": PREPARATION_RESERVE},
+}
 DECISION_SCHEMA = {
     POLICY_V1["evaluator"]: "exp002-pilot-decision-v1",
-    POLICY["evaluator"]: "exp002-pilot-decision-v2",
+    POLICY_V2["evaluator"]: "exp002-pilot-decision-v2",
+    POLICY["evaluator"]: "exp002-pilot-decision-v3",
 }
 
 
 def replay_evaluator(policy_record):
     require(type(policy_record) is dict, "missing qualification policy")
-    expected = POLICY_V1 if policy_record.get("schema") == POLICY_V1["schema"] else POLICY
+    expected = next((p for p in (POLICY_V1, POLICY_V2, POLICY)
+                     if policy_record.get("schema") == p["schema"]), None)
+    require(expected is not None, "unknown qualification policy")
     exact(policy_record, expected, "frozen qualification policy")
     return expected["evaluator"]
 
@@ -206,8 +225,15 @@ def validate_binding(manifest, config, schedule):
     bundle = fields(manifest["qualification"], "build policy approval", "pilot qualification binding")
     _checked_binding(bundle["build"], bundle["policy"], bundle["approval"])
     require(type(manifest.get("host")) is dict, "missing pilot host")
+    if bundle["policy"]["evaluator"] != POLICY["evaluator"]:
+        require("baseline" not in manifest, "unexpected preparation baseline")
     thermal = manifest["host"].get("thermal")
     if bundle["policy"]["evaluator"] == POLICY["evaluator"]:
+        exact(manifest.get("baseline"), PREPARATION["baseline"], "preparation baseline")
+        fields(manifest["host"], "os kernel architecture os_release cpu_model logical_cpus physical_topology "
+               "affinity_cpu_ids byte_order limits cgroups server_workers_requested driver_workers_scheduled",
+               "static pilot context")
+    elif bundle["policy"]["evaluator"] == POLICY_V2["evaluator"]:
         validate_thermal(thermal, discovery=True)
     else:
         require(type(thermal) is dict and "throttle_discovery" not in thermal, "invalid v1 thermal evidence")

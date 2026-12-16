@@ -122,7 +122,7 @@ def setup(parent, mode="primary"):
 
 
 def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", change_report=None, counts=None,
-            samples=SAMPLES, elapsed_ms=2):
+            samples=SAMPLES, elapsed_ms=2, launch=None):
     key = {"logical_run_id": row["logical_run_id"], "group_id": row["group_id"],
            "attempt_id": f"a{ordinal:04d}", "generation": generation}
     location = campaign.start(key, row, STAMP)
@@ -149,6 +149,8 @@ def attempt(campaign, config, row, ordinal=1, generation=1, status="valid", chan
                                                   "driver.stderr"), False),
                "resource_samples": len(samples), "report_summary": summary if status == "valid" else None,
                "executable_identity_rechecked": True, "ended_utc": STAMP, "performance_eligible": False}
+    if launch is not None:
+        outcome["launch"] = launch
     campaign.finish(key, outcome)
     return location
 

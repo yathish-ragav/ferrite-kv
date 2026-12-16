@@ -1,7 +1,8 @@
 # ENG-014 pilot qualification and authorization
 
 V1 is retained for historical replay. [ENG-015](qualification-v2.md)
-specifies the policy for new pilots and documents the v1 thermal limitations.
+documents the v1 thermal limitations. [ENG-016](qualification-v3.md)
+specifies preparation for new pilots.
 
 This is a pre-measurement policy for the accepted Linux host and EXP-002
 plans. No operator approval, host qualification or performance result is
@@ -159,7 +160,7 @@ can exhaust disk between checks. No automatic budget extension is allowed.
 ## Operator procedure
 
 **Future pilot task only.** These commands now export and require
-[policy v2](qualification-v2.md). V1 campaigns cannot resume. Start at the repository root after review,
+[policy v3](qualification-v3.md). V1 and v2 campaigns cannot resume. Start at the repository root after review,
 acceptance, baseline CI and explicit permission. Use a durable external
 filesystem with sufficient space for a fresh target and evidence. Keep
 this shell and its environment for the entire procedure. The example
@@ -189,8 +190,8 @@ campaign=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["d
 
 The next command launches the frozen 14-run pilot. Independent descriptor
 verification can consume CPU before the first child. The supervisor fills
-its bounded verifier cache before host baseline capture to avoid a
-reconstruction gap in live telemetry. Review potential preheating.
+its bounded verifier cache before the passive readiness gate. The gate
+can deny execution before the first child. Retain the campaign on failure.
 The 5/10/5-second phases, 16 server workers and four/eight driver
 diagnostics are fixed. The proposed primary remains 5/20/5.
 
