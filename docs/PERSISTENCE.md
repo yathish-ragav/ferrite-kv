@@ -1,76 +1,521 @@
-# FerriteKV Persistence
+# FerriteKV persistence contract
 
-## Persistence Model
+**M4A proposal only.** The accepted M3 executable is in-memory only.
+There is no AOF configuration, persistent store or recovery implementation.
+This document specifies the proposed enabled mode. Disabled remains the
+default and retains the [current architecture](ARCHITECTURE.md).
 
-The planned v1 persistence subsystem uses an append-only file (AOF)
-for mutation persistence. The current accepted M3 server is in-memory
-only; it does not persist or recover mutations.
+## Open question for ADR-006
 
-The existing design targets RESP-encoded mutation records. M4A must
-resolve their canonical encoding, replay semantics and corruption-detection
-strategy as part of the persistence architecture, before implementation.
+Can one owner guarantee that every logged mutation was admissible, has a
+completion owner and replays in the same order, even across cancellation,
+expiration and disk failure? [Proposed ADR-006](adr/006-persistence-ordering.md)
+traces the existing code, compares alternatives and recommends a bounded
+single coordinator. **ENG-001 remains open pending independent review.**
 
-## Mutation Ordering
+The contract separates five events for a successful mutation. Losing
+the connection after any of them can leave the client unsure of the result.
 
-The intended mutation sequence is:
+| Event | Meaning |
+| --- | --- |
+| Handoff | The bounded queue owns the command and reply slot. The command can still be rejected. |
+| Decision | Storage fixes the result and effect under exclusive access, including any time observation. No other store operation enters until this turn ends. |
+| Append | The OS has reported every byte of the record written. This is acceptance and imposes a completion obligation. |
+| Application | The prepared map, expiration index and accounting transition is complete in memory. |
+| Acknowledgement | The owner releases a successful command result for response construction after meeting the selected policy. Socket delivery is separate. |
 
-1. Validate the command.
-2. Serialize the canonical mutation.
-3. Append through the persistence subsystem.
-4. Apply the in-memory mutation.
-5. Return the response.
+Synchronization has its own completion point. It can follow acknowledgement
+or never be requested for a particular append. A surviving valid record is
+replayed even if the process never learned the write outcome.
 
-The durability policy determines the synchronization guarantees.
+## Execution and admission
 
-### Open question for ADR-006
+### Ownership and bounds
 
-The current in-memory store admits and applies a mutation in one operation.
-It exposes no reservation that survives unlocking. Appending before SET
-could record a later rejection. A separate capacity check can race another
-writer, and applying first would violate the intended append order.
+One supervised blocking thread owns the AOF, recovery state and a private
+store from startup through close. No other handle can execute against that
+store. Keep storage decisions in storage, record and file logic in persistence,
+typed validation and response mapping in command, and networking in server.
+Reuse storage primitives through a private exclusive path. Never route a
+durable operation through an independently writable public store. No
+synchronous storage lock may cross an await. No storage guard may cross
+file I/O, a channel wait or network I/O.
 
-Before integration, ADR-006 must define how admission stays valid through
-append and application, including allocation failure, append failure and
-cancellation. Rejected mutations must never enter the AOF. Accepted mutations
-must apply in append order so replay observes the same sequence. No AOF
-coordination is implemented yet.
+- Send SET, DEL, EXPIRE, GET, EXISTS, TTL and DBSIZE through one FIFO.
+  Process one turn at a time in successful insertion order. PING, ECHO and
+  parser errors remain connection-local while healthy. One handler still
+  waits for and writes each reply before executing the next frame.
+- Propose **16 permits total**, including queued and executing requests.
+  Acquire asynchronously before enqueue, transfer the permit with the work
+  and release on completion or disposal. Couple final insertion with the
+  shutdown cutoff. No reserved permit can enqueue after closure. Use one
+  bounded reply slot per request. The owner never waits for the receiver.
+- Admit only independently backed arguments satisfying the [TCP limits](PROTOCOL.md#frozen-decoder-limits).
+  The owner holds at most 16 × 2 MiB (32 MiB) of visible request bytes.
+  One further decoded request per waiting connection (256 connections by
+  default) can await capacity. Stop reading that connection while waiting.
+  No unbounded send tasks, retry lists or per-command blocking jobs.
+- Budget separately for one prepared SET (at most 2 MiB of copied payload),
+  one maximum record buffer, bounded argument and link scratch, file metadata,
+  handlers' input/output and retained GET snapshots. Logical store ceilings
+  remain 100,000 residents and 64 MiB of key/value bytes by default.
+  [These bounds do not cap RSS](SECURITY.md#library-commands-and-storage).
+- The same owner schedules maintenance between turns. Use the M3 delay
+  after startup and each completed cycle, rotating visits, try-lock order
+  and 8 × 4 work bounds. A due cycle gets a turn even under steady load.
+  Coalesce missed ticks. No queued cleanup by stale key, catch-up loop or
+  independent maintenance driver. Check stop and due synchronization before
+  taking more work. Hashing, scans and I/O can delay a turn indefinitely.
 
-## Durability Policies
+### One mutation turn
 
-### always
+1. **Validate.** Preserve [command and integer checks](PROTOCOL.md#supported-commands),
+   including the pre-DEL count bound. Reject invalid or unrepresentable
+   effects before append. Allocate the queue, reply plumbing and bounded
+   encoder scratch before reliance on them. No persisted raw request.
+2. **Decide and prepare.** Take distinct shards in ascending order, then
+   accounting where required. Only the owner can enter, so use exclusive
+   access or uncontended acquisition. Preserve SET's two checks on physical
+   residency, entry-before-byte precedence and the fresh check even on
+   preparation error. Reserve insertion capacity in the actual target map,
+   copy independent key and value bytes for insertion or only the replacement
+   value. Leave old links and value intact. For every command precompute
+   checked totals, exact edits, link repairs and the bounded result. Use
+   owned handles or stable keys, never borrowed buckets across unlock.
+3. **Freeze the plan.** Prepare every handle needed for application, including
+   any first sharing of key backing for links. Account for neighbor aliasing
+   and multiple deletions in the same ring. Use preallocated scratch or
+   allocation-free sequential splices on current links. Finish all fallible
+   sizing, sequence and offset checks, serialization and checksums before
+   the first record byte. Drop storage guards before filesystem work.
+   Publish any advanced [clock floor](#time-and-reclamation) durably first.
+4. **Append once.** Only a fully prepared logical mutation gets a record.
+   On complete append advance the accepted sequence. On an uncertain result
+   stop service. Never retry the whole record, reuse its sequence while
+   running, issue a normal rejection or continue behind a possible gap.
+5. **Apply exactly once in this process.** Immediately install the prepared
+   effect under the same guard order without allocation, I/O, suspension,
+   time resampling or re-admission. Publish map, links and all three counters
+   together. Drop guards, meet the [durability policy](#durability-policies)
+   and release the result. A failed barrier never rolls back application.
+   If completion becomes impossible, terminate service and require private
+   recovery from the surviving file before any further observation.
 
-Request synchronization before acknowledging a successful mutation.
+If no logical change is needed, skip append and sequence allocation.
+After any required floor update, finish any expired-resident reclamation
+and release the zero result. A rejected command performs no reclamation.
 
-This is the strongest configured policy, subject to operating-system,
-filesystem and hardware limitations.
+The reservation is exclusive use of **all** state between steps 2 and 5.
+No writer can spend capacity, invalidate a prepared insert or change a
+version. No read, cleanup or resharding can intervene. A known preparation
+failure leaves only possible spare capacity and time advancement. Return
+the existing static error for command, clock and SET reservation failures.
+Failure to provision required owner scratch prevents startup. Unexpected
+encoding errors or invariant violations are fatal. Audit library calls
+for hidden allocation before integration. Treat allocator aborts and
+owner panics as crashes.
 
-### everysec
+### Linearization and cancellation
 
-Target periodic synchronization approximately every second.
+For a completed time-dependent mutation the linearization point is the
+protected decision sample, conditional on subsequent acceptance. For SET
+and other untimed accepted mutations use synchronous publication. A timed
+operation does not move its logical instant to the end of I/O. No observer
+can distinguish the interval between decision and application because all
+store turns exclude one another. The next turn sees the whole transition
+at its own effective time. Rejections and no-ops linearize at their
+deciding checks. Reads retain the [M3 snapshot rules](EXPIRATION.md#foreground-operations),
+including one instant for a whole batch and exact live DBSIZE. Immutable
+snapshots already returned can outlive a replacement.
 
-This is not a hard durability guarantee.
+Before successful enqueue, dropping the sender or losing the shutdown race
+cancels without effect. **After handoff**, client cancellation only drops
+the reply path, even before acceptance. The owner processes submitted work
+through rejection, no-op or completion unless service fails. Never select
+client cancellation against an append. A queued command abandoned on fatal
+stop has no effect if it never began. A client without a complete reply
+cannot infer that fact. No automatic retry, deduplication or exactly-once
+client delivery. A later reader may receive its reply before the earlier
+writer's reply reaches another socket.
 
-### never
+## Time and reclamation
 
-Append without actively synchronizing every mutation.
+Preserve [M3 clock and command semantics](EXPIRATION.md#time-and-visibility).
+Use one lazy effective Unix millisecond observation after the last required
+lock for each timed decision. Use the maximum of the valid reading and the
+store floor. An invalid reading uses the floor for existing deadlines,
+rejects positive EXPIRE and skips that maintenance visit. Positive seconds
+require checked multiplication before locking, then valid time, signed
+conversion and checked addition before lookup, even for a missing key.
+Nonpositive seconds bypass this arithmetic. A stored deadline D is live
+at T = D and expired only at T > D. TTL still rounds half up.
 
-Crash-related data loss is possible.
+- Record the effective floor T with each mutation. SET needs no new sample.
+  Positive EXPIRE records the exact D decided at T. An accepted renewal at
+  D1 can extend to D2 even if append finishes after D1. If it finishes
+  after D2 the assignment still succeeded and the next read can miss.
+- DEL counts each distinct live key once at its decision, and releases
+  charges for all targeted residents. Valid EXPIRE on an expired resident
+  returns zero and reclaims it. These physical removals of already dead
+  residents and bounded background cleanup need no logical delete record.
+  They finish in the owner's turn before any later SET can spend freed
+  capacity. A later record's T proves that those versions were already
+  expired. Reads leave expired residents charged.
+- A process-local maximum is insufficient. A GET alone could see T > D,
+  return missing, then a reboot at T < D could expose the key again.
+  Maintain a small, separately synchronized [metadata file](#file-format)
+  with the greatest published floor. For **every** advance, including
+  reads, no-ops, arithmetic errors after sampling, recovery and maintenance,
+  save the new floor before exposing the observation, appending a dependent
+  record or reusing reclaimed capacity. Preserve the prior synchronized
+  prefix in that update. No storage guard spans this write. For maintenance
+  finish one visit and persist its advance before the next visit. Failure
+  stops service. A crash may preserve time from a turn that never replied.
+- This is an explicit durability cost even under `never`. Reads and idle
+  maintenance can trigger metadata synchronization. There is no read or
+  rejected command in the AOF. Advancing only on mutation, or periodically
+  saving the floor, leaves a rollback window. No future time is precommitted.
 
-## Recovery
+## File format
 
-Recovery occurs before the TCP listener accepts clients.
+Proposed format 1 uses fixed binary framing around **one canonical RESP2
+array of bulk strings** per record. All fixed integers are unsigned, big
+endian. Magic strings below are literal ASCII bytes. Use CRC-32C throughout,
+reflected polynomial `0x82F63B78`, initial and final XOR `0xffffffff`,
+check value `0xe3069283` for ASCII `123456789`. Each CRC covers exactly the
+preceding bytes in its indicated structure, excluding itself.
 
-- Replay valid complete records.
-- Discard expired entries during recovery.
-- Truncate an incomplete trailing record only at a valid
-  incomplete-record boundary.
-- Fail recovery on malformed complete records.
-- Fail recovery on corruption in the middle of the file.
-- Fail recovery on unknown replay commands.
+| Structure | Fields in byte order | Size |
+| --- | --- | ---: |
+| AOF prologue | `FKA1`, fresh 16-byte database ID, CRC u32 | 24 |
+| Record header | `FKR1`, sequence u64, T u64, payload length N u32, preceding record CRC u32, header CRC u32 | 32 |
+| Complete record | Entire header including header CRC, N RESP bytes, record CRC u32 | N + 36 |
+| Metadata file | `FKM1`, same 16-byte ID, floor u64, synchronized sequence u64, exclusive end offset u64, last synchronized record CRC u32, metadata CRC u32 | 52 |
 
-## Scope Limitations
+Sequence starts at 1 and increments by exactly one. The predecessor of
+record 1 is the prologue CRC. Initial metadata has floor zero, sequence
+zero, offset 24 and the prologue CRC. An advance of the synchronized prefix
+stores the sequence, end offset and record CRC together, retaining the
+latest floor. Check every conversion and addition, including file offsets
+against the supported file range. Stop before exhaustion would wrap.
+Reject gaps, repeats, reordering, broken predecessor links, decreasing T
+or T above the saved floor. Verify the header CRC before trusting N.
 
-AOF compaction, rotation and advanced recovery tooling
-are outside v1 scope.
+Require `1 <= N <= 2,097,152`. The maximum record is **2,097,188 bytes**.
+Require exact CRLF framing, at most 64 elements, 32 bytes per RESP header
+including framing and 1,048,576 bytes per bulk. Use shortest unsigned
+ASCII decimal for counts, lengths and deadlines (zero is `0`). No signs,
+padding, nulls, nested values, extra frames or trailing bytes. Keys and
+values are opaque, including empty, NUL, CRLF and non-UTF-8 bytes.
+Require the exact uppercase opcodes and arities below. Reject even a
+checksum-valid violation. Use a closed replay parser, never the network
+dispatcher.
 
-The AOF may grow indefinitely.
+| RESP elements | When emitted | Replay effect and required state at record T |
+| --- | --- | --- |
+| `SET key value` | Every accepted SET, even identical bytes | Unconditionally install a permanent version. Clear any old deadline. |
+| `DEL key [key ...]` | One batch of 1–63 distinct live removals, in first occurrence order, or one live nonpositive EXPIRE | Require every listed key live and unique. Remove the batch atomically. |
+| `PEXPIREAT key D` | Successful positive EXPIRE including renewals | Require a live preceding version and D in signed nonnegative millisecond range. D must exceed T by a positive whole multiple of 1,000 ms. Replace only the deadline. |
+
+`PEXPIREAT` is internal. It adds no client command. SET and the reduced DEL
+cannot exceed the original bounded canonical request size. The deadline
+form has only one key and at most 19 deadline digits. Missing targets,
+pure reclamation, validation failures, admission rejections, reads and
+credentials produce no record or sequence gap.
+
+The checks detect many accidental changes. They provide no authentication,
+protection against coordinated replacement of both files, guarantee against
+checksum collisions or proof that an unsynchronized suffix once existed.
+
+## File ownership and writes
+
+Propose a supported local Linux filesystem first. Require tested exclusive
+locking, stable file and directory synchronization and atomic same-directory
+replacement. Reject unsupported environments when AOF is requested. Do not
+fall back to an empty or in-memory server.
+
+1. Validate mode, explicit initialization versus reopening, absolute data
+   directory, explicit durability policy, positive bounds and checked buffer
+   sizes before allocation or bind. Require a private service-owned directory
+   (0700), safe ancestors and service-owned single-link regular files (0600).
+   Resolve relative to verified directory handles, reject symlink traversal,
+   special files and unsafe ownership or permissions. Create exclusively
+   with restrictive permissions from the outset. Verify opened descriptors.
+   Never truncate on open. See Linux [open(2)](https://man7.org/linux/man-pages/man2/open.2.html).
+2. Acquire a nonblocking exclusive process lock on a stable lock file before
+   inspecting the pair. Hold through recovery, serving and final close.
+   Reject a second owner. Require exclusive operational control too. External
+   writers, renames and live file copies are unsupported. Treat the AOF and
+   metadata as one backup unit. The AOF contains plaintext user data.
+   Report static categories, offsets and sequences only, never payloads,
+   credentials, paths from untrusted input or raw record bytes.
+3. Initialize only in a new location empty except for the lock file. Generate
+   the ID from OS randomness. Write and synchronize the prologue and its
+   directory entry, then install initial metadata. Missing, empty, mismatched
+   or partial existing pairs fail reopen. Never infer first use from absence.
+4. To publish metadata, write a new exclusive temporary file in that
+   directory, synchronize it, atomically replace the metadata name and
+   synchronize the directory before proceeding. Never overwrite the only
+   good copy in place. On reopen use only the installed name. A leftover
+   temporary file cannot authorize recovery. Validate its type and owner,
+   and remove only a recognized stale temporary under lock after validating
+   the installed pair. See [rename(2)](https://man7.org/linux/man-pages/man2/rename.2.html)
+   and [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html).
+
+Use one regular append descriptor and a checked expected end offset.
+Write directly from the bounded serialized buffer. A positive short
+[write(2)](https://man7.org/linux/man-pages/man2/write.2.html) advances only
+by its reported count. Retry only the remaining bytes, including after
+a documented no-progress interruption. Zero progress on nonempty input,
+unexpected length, quota or space exhaustion, I/O error or unknown progress
+is fatal. Stop appending, suppress success and preserve evidence. Never
+rewind, skip bytes or truncate a live writer's file. A failed call can leave
+an absent, partial or complete record. Only recovery decides what survived.
+
+## Durability policies
+
+Use successful full-file synchronization (Linux fsync equivalent, including
+required file metadata) for an AOF barrier. Then durably publish the covered
+prefix in the metadata file. Only after both succeed advance the reported
+synchronized sequence. No other append can race the barrier. Neither queue
+acceptance, serialization, buffered flush, successful write nor closing the
+file establishes this barrier.
+
+| Policy | Earliest release of a mutation success | Synchronization and possible loss |
+| --- | --- | --- |
+| `always` | Complete append, application, successful barrier through this sequence | One barrier per accepted mutation before admitting the next turn. Failure withholds success and stops service. |
+| `everysec` | Complete append and application | Schedule a barrier one monotonic second after the first dirty append following a clean state. Wake even when idle. Later appends do not reset the deadline. Run when due before the next turn, coalesce missed ticks and cover the current end. |
+| `never` | Complete append and application | No scheduled, per-mutation or shutdown AOF barrier. Rely on OS writeback for the dirty suffix. Initialization, recovery, repair and clock metadata synchronization still apply. |
+
+Reads, no-ops and rejections require no mutation barrier. They must respect
+the floor rule. Under the latter two policies acknowledged changes since
+the last successful barrier can be lost. Scheduling, stalls and delayed
+writeback preclude a one-second loss bound. A later sync error is fatal
+even if earlier replies have left. An unsynchronized delete, overwrite or
+renewal can disappear on crash, exposing an earlier version if still live
+under the recovered floor. This is suffix loss, distinct from expiry
+reversal within the surviving history.
+
+All policies depend on OS error reporting, filesystem ordering, honest
+device flushes and power-loss behavior of caches and hardware. Torn or
+reordered writes can cause corruption and refusal to start. Even `always`
+cannot guarantee survival of faulty storage, media loss or restored stale
+files. A process kill does not simulate loss of the OS page cache.
+
+## Startup and recovery
+
+### Identify the valid prefix
+
+Start the supervised owner before binding. Hold the lock and fix the file
+extent. Validate the entire prologue and exact metadata file first. Stream
+from offset 24 with one bounded record buffer and a private empty store.
+Track the next sequence, last T, predecessor CRC and end of the last
+fully validated and replayed record. At the metadata sequence require
+that exact offset and CRC, including the sequence-zero case. A shortfall
+or mismatch in the synchronized prefix is fatal under every policy.
+
+| Observation at the next boundary | Required action |
+| --- | --- |
+| EOF exactly at the boundary | Clean end only if the synchronized prefix was verified. |
+| Complete header and declared body plus trailer | Validate header, bounds, sequence, time, both CRCs, exact canonical RESP and semantic transition. Advance only on success. Any failure, even on the final record, stops startup without truncation. |
+| EOF within the next header | A possible incomplete tail only if every available byte agrees with a possible next header, including fixed fields, ranges and available CRC bytes. |
+| Valid header, EOF inside declared payload or trailer | A possible incomplete tail only if the available payload can still form a legal record of exactly N bytes. Check all available framing, lengths, opcode, semantics and any available trailer CRC bytes. |
+| Bad prefix, impossible completion, invalid header length or CRC, unexpected bytes, read error or extent change | Fatal. Never scan forward for magic or treat an I/O error as EOF. |
+
+Loop on short reads. Require true EOF at the measured end. Incomplete
+candidates must start **at or beyond** the verified synchronized end and
+follow an otherwise wholly valid prefix. A corrupt length cannot by itself
+authorize shortening the file. If the validator cannot establish a proper
+prefix, fail closed.
+
+**No silent or automatic truncation.** An unwritten suffix and certain
+corruptions can look identical. Report the last good offset and refuse
+service on a candidate tail by default. Permit only an explicit offline
+repair decision for that exact database ID, verified prefix and observed
+tail after preserving the original pair. Under exclusive ownership repeat
+validation and confirm unchanged bytes, truncate precisely to the last good
+offset, synchronize the file, revalidate from the beginning and establish
+the recovery barrier before any append. Failure leaves service stopped.
+Never repair a malformed complete record this way. General salvage tooling,
+compaction and rotation are outside v1.
+
+### Replay without resurrection
+
+Apply complete records in sequence, including valid records beyond the
+synchronized marker. Never rerun the network command, consult the restart
+clock for intermediate decisions, add relative seconds to restart time,
+replay an old cleanup against a replacement or run background maintenance.
+Validate liveness at **record T**. The saved floor bounds T from above.
+It must not substitute for T during replay.
+
+Keep one latest version per retained key and bounded expiration links.
+AOF size and historical key count cannot set the memory budget. Recompute
+checked charges under the configured ceilings for every transition.
+If a SET would exceed either limit, first sweep private volatile entries
+with D **strictly below that record's T**, recompute presence and charges,
+then retry the calculation before allocating the insertion. Fail startup
+on remaining excess, overflow or allocation failure. No live eviction,
+partial exposure or retry with relaxed limits. Lower limits can therefore
+prevent reopening even if the final state would fit.
+
+This works because every unlogged reclamation before a later SET had a
+sample greater than the removed deadline. The later T is at least that
+sample. Such a version cannot legally be renewed at T or later. A sweep
+can drop other already dead versions too. After sweeping, every remaining
+live version was charged at runtime. A replacement of a swept key becomes
+an insertion with the same resulting charge. For example, a single slot
+can hold A, expire, be reclaimed and then hold B without requiring two
+replay slots. A pressure sweep may visit every volatile resident per SET.
+Space stays bounded by the configured store plus one plan and record,
+with the usual map high-water and allocator caveats.
+
+For a different case, SET A, assign D1 = 3000, renew at T = 3000 to
+D2 = 5000, then restart at 4000. Dropping A at the first deadline using
+4000 loses the successful renewal. Replay retains it through equality,
+installs D2 and exposes it with 1000 ms remaining. A subsequent SET clears
+D2 and a subsequent DEL removes the version it follows.
+
+### Publish once
+
+1. After full validation require a valid fresh Unix millisecond reading,
+   including on an empty database. Fail before bind on an unavailable,
+   pre-epoch or unrepresentable source. Seed effective time with the
+   maximum of the saved floor and this reading. A rollback freezes time
+   at the saved maximum until the wall clock catches up. Never guess a
+   missing floor. A forward leap may expire many keys permanently.
+2. Discard final versions only where D is strictly less than this effective
+   time. Rebuild lists and resident, payload and volatile totals in the
+   private store. Verify routing, both ceilings, reciprocal links and exact counts.
+   Fresh shard counts and hash seeds must not change logical results.
+3. Synchronize the verified AOF end and install metadata covering that end
+   and the new floor, including for `never`. Resume at the next sequence.
+   Only now signal readiness, bind, start maintenance and serve. Failures
+   discard the private store. Repeated recovery of the same prefix at the
+   same effective time must produce the same logical state.
+
+## Supervision and shutdown
+
+Register shutdown signals before recovery. The executable must supervise
+owner readiness, progress, failure and exit alongside signals and the
+listener. A stop during recovery prevents bind and discards private state
+at the next safe boundary. Use a bounded control path independent
+of data permits. On signal, parent loss or listener exit, close submission
+and wake waiters, stop maintenance and close the listener. Cancel handler
+I/O and retain the existing grace and abort/join rules. Drain already
+handed-off turns in order even if every receiver disappeared. On healthy
+drain finish the final dirty `everysec` barrier, verify `always` coverage
+and respect `never`. Check reported close errors, release the lock last
+and join the owner outside runtime workers before reporting clean shutdown.
+
+A writer panic, unexpected channel loss, lost lock, failed barrier or
+ambiguous append closes admission **and reads**. Notify the supervisor,
+close connections, discard unstarted work, preserve files and exit nonzero.
+Do not restart a writer in place. Already released replies cannot be
+recalled. A failed per-client reply send alone is harmless. Monitor disk
+headroom externally. File growth and startup scan time have no fixed bound.
+ENOSPC can affect even a floor update.
+
+Propose a monotonic 10 s no-progress watchdog and a 10 s total owner drain
+deadline, independent of socket timeouts. Watch pending work, active turns,
+recovery and due barriers even when no client remains. Count only actual
+progress such as completed stages, records or bytes transferred. Exclude
+idle waiting. On expiry close service and treat forced process termination as
+a crash with unknown outcome. Never detach a possibly writing worker and
+reopen its file. A blocked kernel call may outlast any deadline or signal.
+No bounded physical exit or final sync is promised in that case.
+
+## Future eviction
+
+Expiration has a monotone time proof. Sampled LRU has none. Before enabling
+eviction, extend and version the format to encode the exact chosen victims
+and dependent write in **one** bounded, integrity-checked atomic record.
+Select and validate distinct current victims under the same owner, prepare
+all releases, allocations and the resulting admission before logging.
+Reject or defer the whole plan if it cannot fit. No victim may disappear
+for a rejected write. Apply and replay those precise removals and installation
+together in sequence without resampling or consulting access history.
+Independent evictions also require ordered explicit records. Format 1
+rejects unknown forms. No eviction is introduced here.
+
+## Failure state matrix
+
+For each independent fault start from a verified prefix P and inject
+one candidate M. Assume P was synchronized unless the row says otherwise.
+“Stop” means no further service and mandatory recovery. Recovery outcomes
+refer to surviving bytes under the checks above, never to an inferred
+client receipt.
+
+| Controlled boundary | Running state and reply | Restart oracle |
+| --- | --- | --- |
+| Queue full, sender dropped before insertion | Backpressure, then release permit. No turn or success. | P |
+| Syntax, arithmetic, admission or reported preparation failure | No M, unchanged values, deadlines and charges. Static rejection if healthy. Floor may advance. | P with saved floor |
+| Receiver lost after handoff, including before append | Process normally. Drop undeliverable result. | Same as with receiver present |
+| Crash before first record byte | No M or success. | P, possibly a newer floor |
+| Short positive write or interrupted call with known zero progress | Continue from exact offset. No application or success yet. | If killed here, P or tail rules |
+| Zero write, ENOSPC, quota, EIO or ambiguous append outcome | Stop. No normal rejection or success, no speculative rollback or second append. | P if absent, review partial tail, replay complete valid M, refuse corruption |
+| Complete append, crash before or during application | M owed. No observer or success. | Replay surviving complete M once. Unsynchronized loss or damage follows prefix rules. |
+| Application invariant fails or owner dies | Stop even if memory partly changed. No leaking partial state. | Discard RAM and recover as for crash |
+| Applied, before required `always` barrier or barrier fails | No success. Stop on failure. Preserve M. | Valid M can survive without acknowledgement |
+| Clock metadata update fails | Stop before releasing dependent result. If before append, no M. | Require a valid installed pair covering every surviving T |
+| `everysec` barrier fails after replies | Stop. Prior acknowledgements stand. | Validate covered prefix and any surviving suffix, which may lack acknowledged M |
+| `never` or `everysec` crash after success before barrier | Applied and possibly delivered. | Same suffix risk, including loss of a DEL |
+| Barrier complete, crash before release or during socket write | M covered, reply absent or partial. | Require M under stated storage assumptions |
+| Client disconnect, encoder failure or response timeout after application | No undo. Skip pipeline remainder on connection failure. | Apply policy for M regardless of delivery |
+| Bad file identity, malformed complete record, unsafe recovery time, replay limit or allocation failure | Refuse to bind. Discard private state. | Preserve evidence, fail until resolved |
+| Shutdown deadline or worker stall | Stop, no clean shutdown claim. | Treat as crash at last observed boundary |
+
+## Deterministic acceptance plan
+
+These tests are planned for implementation. Use an independent
+sequential model of residents, live versions, floors and accepted records.
+Capture decisions, written bytes, barrier coverage, applications, result
+release and socket observations separately. Control interleavings with
+manual polls, barriers and injected clocks. Bound every wait. Never infer
+order from elapsed sleeps. Exercise each matrix row, including repeated
+reopen after failure.
+
+| Suite | Required checks |
+| --- | --- |
+| Codec and valid prefix | Independent golden bytes for prologue, all operations, metadata and CRCs. Empty and binary payloads, maximum bulk, frame and batch, one over each limit. Fragment reads and writes at every byte of small fixtures. Cut each record at every offset, including trailer and header. Verify last good offset, repair eligibility, idempotent restart and no append behind a tail. |
+| Corruption | Flip bits in every field, inflate N, change versions, splice, duplicate, reorder and drop records. Recompute CRCs for bad RESP, nested or extra frames, bad arity, duplicate DEL, impossible renewal, decreasing T, wrong predecessor, sequence and offset overflow. Test final and interior failures, truncation inside the covered prefix and read error versus EOF. Assert unchanged files and no listener. |
+| Storage and concurrency | On 1, 3, 16 and 64 shards including index 63, pause after decision, append and application. Compete for last slot and bytes. Race overwrite, renewal, reversed duplicate DEL, maintenance, GET, weighted EXISTS and both DBSIZE paths. No later turn passes a paused one. Compare replies, snapshots, file order and independently reconstructed charges and ring links. |
+| Preparation | Inject failure at each map reserve, key/value copy, link preparation, buffer and encoding boundary. Check limit precedence, unchanged old D, no sequence consumption and subsequent progress for recoverable errors. Audit that application has no fallible reservation or hidden first clone allocation. Test forced fatal interruption separately. |
+| Clock and replay | Cover D−1, D, D+1, TTL ties, shortened and extended deadlines, SET clearing D, immediate removal, append crossing both deadlines, failure and signed limits. Rewind after a read-only miss and after cleanup, crash at each metadata replacement step, reopen twice, test unavailable and forward-jumping clocks. Replay many more historical keys than slots, byte pressure and changed topology. |
+| Files and policy | Script short counts, interruptions, zero, ENOSPC, EIO, delayed sync and lost completion. Inject file, rename, directory sync, close and repair faults. Advance monotonic time under idle and saturated traffic. Assert the exact success boundary per mode, no timer reset on continuous writes and no further service on fatal error. Reject unsafe paths, wrong modes, mismatched pairs and a second process. |
+| Cancellation and lifecycle | Saturate all permits, drop before and after handoff, signal at every boundary, close channels, fail bind and panic or stall the owner. Verify permit release, no detached writer, graceful or failed drain and watchdog behavior. Use real loopback pipelines with disconnects, partial replies, shutdown and reconnect. Check static diagnostics for data leakage. |
+| Crash and durability | Kill a child at instrumented barriers and reopen actual files. Separately model loss of all or part of the unsynchronized suffix, torn bytes and a preserved synchronized prefix. Compare each recovered state with the model. Record filesystem and hardware assumptions separately from simulated faults. |
+
+## Review and implementation sequence
+
+**M4A gate.** Independent review must accept or revise the ordering proof,
+time evidence, file format, failure policy and test oracles before ENG-001
+can close. The following dependency order proposes separate increments.
+Each needs explicit authorization, repository verification, documented
+results, independent review and green CI before acceptance.
+
+| Increment | Dependency and gate |
+| --- | --- |
+| M4B · Format and prefix validation | After architecture approval, freeze byte fixtures and bounded parsing first. Pass codec, structural corruption and structural tail tests without serving or repairing files. |
+| M4C · Storage transition plans | Use B's effect limits. Prove exclusive preparation, allocation safety, synchronous application, semantic validation and bounded private replay against the model. Preserve all disabled-mode behavior. |
+| M4D · File owner and recovery | Combine B and C. Prove exclusive initialization, prefix and floor publication, write and sync failure handling, restart, repair restrictions and policy timing with injected and real files before network exposure. |
+| M4E · Runtime integration | Only after D, connect validated opt-in configuration, bounded submission, maintenance, cancellation, supervision and shutdown. Pass loopback ordering, overload and process lifecycle tests in every mode. |
+| M4F · Integrated acceptance | Repeat the full fault matrix across the integrated executable, reconcile model and disk results, document operational recovery, limitations and actual evidence. Keep broader M7 fault campaigns separate. |
+
+### Questions for independent review
+
+- Is serialization of all store reads and writes, including the possible
+  metadata sync on each advancing sample, acceptable for v1? Queue depth
+  and watchdog values are provisional engineering bounds. No performance
+  evidence supports a particular tuning.
+- Which local filesystems and safe Rust interfaces can meet the locking,
+  path, replacement and synchronization assumptions? Verify the concrete
+  allocation and handle-sharing behavior before accepting the storage plan.
+  Review any dependency separately.
+- Is refusal on a plausible torn tail with explicit offline repair the
+  desired availability trade-off? Define the operator authorization and
+  evidence procedure before enabling repair. A lost metadata file, a bad
+  forward clock jump or rollback of the entire pair needs operational
+  handling beyond automatic replay.
+- Can the deployment sustain indefinite file growth and potentially slow
+  pressure sweeps? Establish disk monitoring and backup procedures before
+  deployment. No rotation, compaction or release readiness is implied.

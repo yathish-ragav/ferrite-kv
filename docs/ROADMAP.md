@@ -33,7 +33,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | Next, design pending | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | M4A proposed, review pending | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -52,7 +52,7 @@ not wait for the numbered final review.
 
 | Obligation | Current disposition | Closure requirement |
 | --- | --- | --- |
-| ENG-001 / ADR-006 | Open; required for M4A | Demonstrate an auditable ordering/admission/recovery design before integrating durable writes |
+| ENG-001 / ADR-006 | Open, [proposal](adr/006-persistence-ordering.md) awaiting review | Independently review ordering, admission and recovery before implementing durable writes |
 | EXP-002 host qualification | Open; historical FAIL | Independently reviewed, genuinely qualified host and explicit operator approval; see next section |
 | M3 clock and recovery interaction | Open for M4 | Preserve absolute deadline semantics and define restart behavior, including rollback and unavailable clock handling |
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
@@ -62,14 +62,15 @@ not wait for the numbered final review.
 
 ### M4 entry gate — persistence architecture
 
-The existing [persistence document](PERSISTENCE.md#open-question-for-adr-006)
-describes an intended validate → append → apply → reply sequence. Current
+The proposed [persistence contract](PERSISTENCE.md#open-question-for-adr-006)
+and [implementation gates](PERSISTENCE.md#review-and-implementation-sequence)
+address the intended validate → append → apply → reply sequence. Current
 SET does two-stage admission and synchronous application; the first check
 does not reserve capacity through a later asynchronous append. Calling
 the ordinary Store API after appending therefore does not provide a valid
 persistence contract.
 
-M4A must define and defend the design for:
+Independent M4A review must cover the following areas.
 
 - Accepted mutation ordering, admission and fallible allocation across the
   append boundary. An ultimately rejected write must not be logged as an
