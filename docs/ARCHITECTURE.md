@@ -92,7 +92,7 @@ releases its admission permit and logs a warning while the listener
 continues accepting connections.
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
-Each complete frame passes through the [seven-command path](PROTOCOL.md#m2-commands).
+Each complete frame passes through the [typed command path](PROTOCOL.md#supported-commands).
 Bulk arguments and replies are binary-safe. The handler drains complete
 buffered requests before reading again. EOF discards an incomplete tail.
 
@@ -109,7 +109,7 @@ response write has its own deadline, including any waits for socket capacity.
 
 ## Command parsing and execution
 
-`Command::parse` consumes a `Request` and validates the seven M2 command
+`Command::parse` consumes a `Request` and validates the nine supported command
 forms. `command::execute` consumes the typed command, borrows a `&Store`,
 and returns a typed RESP2 `Response`. The caller handles encoding and I/O.
 The handler turns parser errors into static error responses. The executor
@@ -117,7 +117,10 @@ maps storage failures. Both allow the next request on the same connection.
 
 `PING` with a message and `ECHO` move the argument handle into the reply.
 `GET` moves the immutable snapshot returned by storage. `SET` borrows the
-key and value bytes and leaves normalization to storage. See
+key and value bytes and leaves normalization to storage. `EXPIRE` and `TTL`
+borrow the key bytes. The parser validates canonical signed seconds for
+`EXPIRE`, storage decides time and liveness, and the executor converts TTL
+milliseconds into a rounded RESP2 integer. See
 [ADR-001](adr/001-command-boundaries.md) and [ADR-002](adr/002-binary-ownership.md).
 
 Storage calls are the executor's only suspension points. Storage releases
@@ -188,7 +191,9 @@ M3B implements the storage portion of the [expiration contract](EXPIRATION.md).
 Deadlines are absolute Unix milliseconds. Equality is live. Reads leave
 expired residents charged until removal or replacement. With deadlines,
 DBSIZE traverses all volatile entries and may delay unrelated requests.
-Wire commands and periodic cleanup remain planned for M3C and M3D.
+M3C exposes `EXPIRE` and `TTL` through the command and TCP paths. Periodic
+cleanup remains planned for M3D. Until then expired residents depend on
+foreground removal or replacement for reclamation.
 The planned eviction design uses approximate memory accounting and sampled LRU.
 
 ### Task #013 concurrency verification
@@ -297,8 +302,9 @@ behavior are documented in PERSISTENCE.md.
 
 FerriteKV v1 is single-node.
 
-The current executable serves M2 commands over loopback TCP.
-Authentication, persistence, TCP expiration commands and eviction are planned.
+The current executable serves nine commands over loopback TCP, including
+`EXPIRE` and `TTL`. Authentication, persistence, periodic expiration cleanup
+and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

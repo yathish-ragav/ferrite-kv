@@ -3,10 +3,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::time::timeout;
 
-use super::{count_response, storage_error_response};
-use crate::command::{Command, execute};
-use crate::protocol::{Encoder, Request, Response};
-use crate::storage::{StorageError, StorageLimits, Store};
+use super::{count_response, expiration_error_response, storage_error_response, ttl_response};
+use crate::command::{Command, CommandError, execute};
+use crate::protocol::{EncodeError, Encoder, EncoderLimits, Request, Response};
+use crate::storage::{ExpireError, StorageError, StorageLimits, Store, Ttl};
 
 fn store(max_entries: usize, max_payload_bytes: usize) -> Store {
     Store::new(StorageLimits {
@@ -263,6 +263,91 @@ fn integer_response_checks_the_signed_range() {
             Response::Integer(i64::try_from(usize::MAX).unwrap())
         );
     }
+}
+
+#[test]
+fn ttl_rounding_handles_maximum_milliseconds_without_overflow() {
+    for (millis, seconds) in [
+        (0, 0),
+        (499, 0),
+        (500, 1),
+        (1499, 1),
+        (1500, 2),
+        (i64::MAX as u64, 9_223_372_036_854_776),
+        (u64::MAX, 18_446_744_073_709_552),
+    ] {
+        assert_eq!(
+            ttl_response(Ttl::RemainingMillis(millis)),
+            Response::integer(seconds)
+        );
+    }
+}
+
+#[test]
+fn expiration_errors_fit_the_46_byte_static_response_budget() {
+    let budget = EncoderLimits {
+        max_response_bytes: 46,
+        ..EncoderLimits::default()
+    };
+    let minimum = Encoder::new(budget).unwrap();
+    let undersized = Encoder::new(EncoderLimits {
+        max_response_bytes: 45,
+        ..budget
+    })
+    .unwrap();
+    let cases = [
+        (
+            Response::error(CommandError::WrongExpireArity.message()),
+            b"-ERR wrong number of arguments for EXPIRE\r\n".as_slice(),
+        ),
+        (
+            Response::error(CommandError::WrongTtlArity.message()),
+            b"-ERR wrong number of arguments for TTL\r\n",
+        ),
+        (
+            Response::error(CommandError::InvalidInteger.message()),
+            b"-ERR value is not an integer or out of range\r\n",
+        ),
+        (
+            expiration_error_response(ExpireError::OutOfRange),
+            b"-ERR value is not an integer or out of range\r\n",
+        ),
+        (
+            expiration_error_response(ExpireError::ClockUnavailable),
+            b"-ERR expiration clock unavailable\r\n",
+        ),
+    ];
+    for (response, expected) in cases {
+        assert_eq!(
+            minimum.encode_to_bytes(&response).unwrap().as_ref(),
+            expected
+        );
+        assert_eq!(
+            Encoder::default()
+                .encode_to_bytes(&response)
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+        if expected.len() == 46 {
+            assert_eq!(
+                undersized.encode_to_bytes(&response),
+                Err(EncodeError::ResponseTooLarge)
+            );
+        } else {
+            assert_eq!(
+                undersized.encode_to_bytes(&response).unwrap().as_ref(),
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        minimum
+            .encode_to_bytes(&Response::integer(i64::MIN))
+            .unwrap()
+            .len(),
+        23
+    );
 }
 
 #[tokio::test]

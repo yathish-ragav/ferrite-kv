@@ -1,7 +1,7 @@
 # FerriteKV
 
 FerriteKV is a Rust project building a single-node, concurrent in-memory
-key-value server. It serves seven commands over a bounded RESP2 subset.
+key-value server. It serves nine commands over a bounded RESP2 subset.
 Each server starts with an empty database shared by all its clients.
 Stopping the server loses all data.
 
@@ -37,6 +37,8 @@ redis-cli -p 6379 SET ferrite smoke          # OK
 redis-cli -p 6379 GET ferrite                # "smoke"
 redis-cli -p 6379 EXISTS ferrite ferrite     # 2
 redis-cli -p 6379 DBSIZE                     # 1 on a fresh server
+redis-cli -p 6379 TTL ferrite                # -1
+redis-cli -p 6379 EXPIRE ferrite 60          # 1
 redis-cli -p 6379 DEL ferrite ferrite        # 1
 redis-cli -p 6379 GET ferrite                # (nil)
 ```
@@ -49,9 +51,12 @@ redis-cli -p 6379 GET ferrite                # (nil)
   bounded buffers, and separate idle, frame assembly, and response write
   timeouts.
 - Ordered pipelining with backpressure and `TCP_NODELAY` on accepted sockets.
-- `PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXISTS` and `DBSIZE`. Command names
+- `PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXISTS`, `DBSIZE`, `EXPIRE` and `TTL`. Command names
   ignore ASCII case. Keys are case-sensitive. Unsupported commands and
-  `SET` options return recoverable errors. See the [protocol guide](docs/PROTOCOL.md).
+  `SET` and `EXPIRE` options return recoverable errors. See the [protocol guide](docs/PROTOCOL.md).
+- Per-key expiration with signed seconds, immediate deletion for nonpositive
+  `EXPIRE` durations, and nearest-second TTL reporting. Expired keys become
+  logically absent when their deadline is passed.
 - Graceful shutdown on SIGINT or SIGTERM on Unix and Ctrl+C on Windows.
   The listener stops admitting clients and waits for handlers to exit.
   Cancellation is cooperative, and a reply in progress may be truncated.
@@ -60,12 +65,16 @@ redis-cli -p 6379 GET ferrite                # (nil)
 ## Storage and compatibility
 
 Each shard has a Tokio mutex. Multi-key commands lock all required shards
-in ascending order. A separate mutex protects exact global accounting
-and supplies `DBSIZE`. The shared
-defaults are 100,000 entries and 64 MiB of live key and value bytes.
+in ascending order. A separate mutex protects exact global resident accounting.
+`DBSIZE` counts live entries, using an all-shard snapshot when deadlines exist.
+The shared defaults are 100,000 resident entries and 64 MiB of resident key
+and value bytes, including expired entries awaiting reclamation.
 Concurrent SET preparation, retained snapshots, buffers, map capacity and
 allocator overhead can raise RSS above this logical payload limit.
-A rejected overwrite leaves the old value intact. A lost reply can leave
+A successful `SET` clears an existing deadline. A rejected overwrite leaves
+the old value and deadline intact. Untouched expired residents remain charged
+until foreground removal or replacement while periodic cleanup is pending.
+See the [expiration contract](docs/EXPIRATION.md). A lost reply can leave
 a completed mutation in place.
 
 Library users can pass `ServerConfig::storage_limits` and
@@ -79,7 +88,7 @@ other commands such as `COMMAND` or `CONFIG` may fail.
 
 ## Planned for v1
 
-The roadmap includes authentication, TTL expiration, approximate memory
+The roadmap includes authentication, periodic expiration cleanup, approximate memory
 accounting and sampled LRU eviction, and append-only persistence with
 configurable durability and crash recovery. See the
 [persistence design](docs/PERSISTENCE.md).

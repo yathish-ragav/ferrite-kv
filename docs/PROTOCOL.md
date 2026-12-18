@@ -45,7 +45,7 @@ untrusted byte stream.
 Unsupported commands are command-level errors and are handled above the
 protocol decoder.
 
-## M2 commands
+## Supported commands
 
 TCP and library execution use the same parser and executor for decoded
 requests. Only command names ignore ASCII case. Keys use byte equality.
@@ -57,10 +57,12 @@ Arguments and bulk replies are binary-safe.
 | `PING` | One bulk argument | The argument as a bulk string |
 | `ECHO` | Exactly one bulk argument | The argument as a bulk string |
 | `SET` | One key and one value | Simple string `OK` after successful application, or a static error on rejection |
-| `GET` | One key | Bulk string for a present value, including an empty value, or null bulk string for a missing key |
-| `DEL` | One or more keys | Integer count of actual removals. Missing and repeated keys add no removals |
-| `EXISTS` | One or more keys | Integer count of present arguments, including each occurrence of a duplicate |
+| `GET` | One key | Bulk string for a live value, including an empty value, or null bulk string for a missing or expired key |
+| `DEL` | One or more keys | Integer count of live removals. Missing, expired and repeated keys add no removals |
+| `EXISTS` | One or more keys | Integer count of live arguments, including each occurrence of a duplicate |
 | `DBSIZE` | Zero | Integer count of all live entries in one storage snapshot |
+| `EXPIRE` | One key and signed seconds | Integer 1 for a live key (deadline assignment or immediate removal), or 0 for a missing or expired key. Out-of-range deadlines and unavailable clocks produce static errors |
+| `TTL` | One key | Integer −2 for a missing or expired key, −1 for a live permanent key, or remaining seconds for a live volatile key |
 
 Unsupported commands return `-ERR unsupported command\r\n`. Empty requests,
 wrong argument counts and trailing `SET` options also return static errors.
@@ -81,6 +83,28 @@ its given arguments and `DBSIZE` counts actual live entries. Both are
 read-only and check their results after reading. Every `usize` fits in
 `i64` on 32-bit targets. On 64-bit targets, a numeric value above `i64::MAX`
 returns `ERR count exceeds RESP2 integer range`.
+
+### Expiration
+
+`EXPIRE` accepts only canonical signed ASCII seconds, `0` or `-?[1-9][0-9]*`,
+within the inclusive `i64` range. It checks arity before parsing the entire
+integer payload. Positive seconds assign or renew a live key's deadline.
+Nonpositive seconds remove a live key immediately. A valid `EXPIRE` on an
+expired resident reclaims it and returns 0. `TTL` rounds remaining milliseconds
+to the nearest second with ties up. Stored deadlines remain live at equality,
+so a TTL of zero can describe a live key. A successful plain `SET` clears the
+deadline, while rejection preserves it. Conditional `EXPIRE`, `PEXPIRE`,
+`PTTL`, `PERSIST` and `SET` options are excluded.
+
+| Failure | Static RESP2 error body |
+| --- | --- |
+| Wrong EXPIRE arity, including trailing options | `ERR wrong number of arguments for EXPIRE` |
+| Wrong TTL arity | `ERR wrong number of arguments for TTL` |
+| Invalid integer or unrepresentable positive deadline | `ERR value is not an integer or out of range` |
+| Clock unavailable for positive assignment | `ERR expiration clock unavailable` |
+
+See the [expiration contract](EXPIRATION.md) for time observations, arithmetic,
+admission and cancellation semantics.
 
 ### Storage errors
 
@@ -103,13 +127,13 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 
 ## Planned v1 Functionality
 
-The roadmap includes TTL commands (`EXPIRE` and `TTL`), authentication
+The roadmap includes authentication
 (`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`.
-TTL expiration, eviction, and append-only persistence are also planned.
+Periodic expiration cleanup, eviction, and append-only persistence are also planned.
 
 ## Encoder Response Types
 
-The encoder supports the following RESP2 types. M2 uses all except arrays.
+The encoder supports the following RESP2 types. The supported commands use all except arrays.
 
 - Simple strings.
 - Errors.
@@ -128,8 +152,13 @@ of that size. The largest bulk reply, including a later `GET`, adds 12 bytes
 (`$`, seven digits and two CRLF pairs). Its 1,048,588 bytes fit within
 the 2,097,152-byte encoder limit. Integer replies take at most 23 bytes
 even for signed `i64`. Null and `+OK` take five bytes each, `+PONG` seven,
-and every current static error fits within 43 bytes including framing.
-Both mutation replies therefore fit independently of the stored data.
+and every current static error fits within 46 bytes including framing.
+The longest is `-ERR value is not an integer or out of range\r\n`.
+EXPIRE and TTL arity errors and the clock error also fit that budget.
+All mutation replies therefore fit independently of the stored data.
+Configuration validation has no codec override to reconcile with these
+fixed defaults. The encoder's independent custom limits remain available
+to library callers.
 
 Library callers can configure codecs independently. Validating each codec
 alone does not guarantee that replies fit. Callers choosing custom limits

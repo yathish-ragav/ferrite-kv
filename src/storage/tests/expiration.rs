@@ -5,6 +5,8 @@ use super::sharding::key_on;
 use super::*;
 use Ttl::*;
 
+mod commands;
+
 #[derive(Default)]
 pub(super) struct ManualClock {
     time: AtomicU64,

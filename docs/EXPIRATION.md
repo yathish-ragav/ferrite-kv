@@ -1,8 +1,9 @@
 # FerriteKV expiration contract
 
-**M3A proposal for engineering review.** This is the implementation contract
-for M3B–M3E if approved. The current server has no expiration support.
-Only the first section describes accepted FerriteKV behavior.
+**Accepted M3A implementation contract.** M3B storage is accepted. M3C
+adds command and TCP integration pending independent engineering review.
+M3D maintenance and M3E verification remain planned. The first section
+records the accepted M2 foundation.
 
 ## Accepted M2 foundation
 
@@ -25,7 +26,7 @@ The [architecture](ARCHITECTURE.md) separates command application from reply
 delivery. Dropping a waiting future releases guards and temporary buffers.
 Synchronous application survives loss of the reply. M3 preserves this rule.
 
-## Proposed M3 command contract
+## M3 command contract
 
 Add only `EXPIRE key seconds` and `TTL key`. Retain plain SET and all other M2
 forms. Exclude PEXPIRE, PTTL, PERSIST, conditional EXPIRE and all SET options.

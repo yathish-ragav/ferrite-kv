@@ -10,7 +10,7 @@ mod tests;
 
 pub use executor::execute;
 
-/// Parsed M2 commands. Multi-key arguments retain their order and duplicates.
+/// Parsed commands. Multi-key arguments retain their order and duplicates.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Ping(Option<Bytes>),
@@ -20,6 +20,8 @@ pub enum Command {
     Del(Vec<Bytes>),
     Exists(Vec<Bytes>),
     DbSize,
+    Expire { key: Bytes, seconds: i64 },
+    Ttl(Bytes),
 }
 
 impl Command {
@@ -68,10 +70,54 @@ impl Command {
                 return Err(CommandError::WrongDbSizeArity);
             }
             Ok(Self::DbSize)
+        } else if name.eq_ignore_ascii_case(b"EXPIRE") {
+            match (args.next(), args.next(), args.next()) {
+                (Some(key), Some(seconds), None) => Ok(Self::Expire {
+                    key,
+                    seconds: parse_seconds(&seconds).ok_or(CommandError::InvalidInteger)?,
+                }),
+                _ => Err(CommandError::WrongExpireArity),
+            }
+        } else if name.eq_ignore_ascii_case(b"TTL") {
+            match (args.next(), args.next()) {
+                (Some(key), None) => Ok(Self::Ttl(key)),
+                _ => Err(CommandError::WrongTtlArity),
+            }
         } else {
             Err(CommandError::UnsupportedCommand)
         }
     }
+}
+
+/// Canonical ASCII decimal, accumulating negatives directly to admit i64::MIN.
+fn parse_seconds(bytes: &[u8]) -> Option<i64> {
+    if bytes.len() > 20 {
+        return None;
+    }
+    if bytes == b"0" {
+        return Some(0);
+    }
+    let (negative, digits) = match bytes.strip_prefix(b"-") {
+        Some(digits) => (true, digits),
+        None => (false, bytes),
+    };
+    if !matches!(digits.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let mut value = 0i64;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        let digit = i64::from(digit - b'0');
+        value = value.checked_mul(10)?;
+        value = if negative {
+            value.checked_sub(digit)?
+        } else {
+            value.checked_add(digit)?
+        };
+    }
+    Some(value)
 }
 
 /// Recoverable command errors contain no client-supplied data.
@@ -87,6 +133,9 @@ pub enum CommandError {
     WrongDelArity,
     WrongExistsArity,
     WrongDbSizeArity,
+    WrongExpireArity,
+    WrongTtlArity,
+    InvalidInteger,
 }
 
 impl CommandError {
@@ -103,6 +152,9 @@ impl CommandError {
             Self::WrongDelArity => "ERR wrong number of arguments for DEL",
             Self::WrongExistsArity => "ERR wrong number of arguments for EXISTS",
             Self::WrongDbSizeArity => "ERR wrong number of arguments for DBSIZE",
+            Self::WrongExpireArity => "ERR wrong number of arguments for EXPIRE",
+            Self::WrongTtlArity => "ERR wrong number of arguments for TTL",
+            Self::InvalidInteger => "ERR value is not an integer or out of range",
         }
     }
 }

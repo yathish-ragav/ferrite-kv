@@ -2,6 +2,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use super::super::expiration::{reconcile, timed};
 use super::*;
 use crate::config::ServerConfig;
 use crate::server::{connection::handle_connection, listener};
@@ -164,6 +165,110 @@ async fn tcp_shutdown_during_del_and_both_set_accounting_waits() {
     ] {
         for grant_first in [false, true] {
             within(shutdown_at(boundary, grant_first)).await;
+        }
+    }
+}
+
+async fn shutdown_during_expire(block_on_accounting: bool, grant_first: bool) {
+    let (db, clock) = timed(16, 3, 12);
+    let db = Arc::new(db);
+    let low = key_on(&db, 0, 1);
+    let high = key_on(&db, 15, 2);
+    let later = key_on(&db, 7, 3);
+    db.set(&low, b"a").await.unwrap();
+    db.set(&high, b"b").await.unwrap();
+    assert_eq!(db.expire(&low, 1).await, Ok(true));
+    let pipeline = [
+        request(&[b"EXPIRE", &high, b"2"]),
+        request(&[b"EXPIRE", &low, b"0"]),
+        request(&[b"SET", &later, b"x"]),
+    ]
+    .concat();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        storage_limits: db.limits,
+        shutdown_grace_period: Duration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let socket = listener::bind(&config).await.unwrap();
+    let mut client = TcpStream::connect(socket.local_addr().unwrap())
+        .await
+        .unwrap();
+    client.write_all(&pipeline).await.unwrap();
+    let (stop, receiver) = watch::channel(false);
+    let (finished, mut done) = mpsc::channel(1);
+    let store = db.clone();
+    let signal = stop.clone();
+    let len = pipeline.len();
+    let server = listener::run(
+        socket,
+        config.clone(),
+        receiver.clone(),
+        move |stream, _| {
+            let (db, config, receiver) = (store.clone(), config.clone(), receiver.clone());
+            let (stop, finished) = (signal.clone(), finished.clone());
+            let high = high.clone();
+            async move {
+                let mut peek = vec![0; len];
+                while stream.peek(&mut peek).await.unwrap() < len {
+                    tokio::task::yield_now().await;
+                }
+                stream.writable().await.unwrap();
+                let mut handler = pin!(handle_connection(stream, config, db.clone(), receiver));
+                let shard = &db.shards[0].state;
+                // The prefix can commit on shard 15; the second EXPIRE queues on shard 0.
+                let guard = shard.try_lock().unwrap();
+                pending(handler.as_mut());
+                assert_eq!(ready(pin!(db.ttl(&high))), Ttl::RemainingMillis(2000));
+                if block_on_accounting {
+                    handoff(shard, guard);
+                    let guard = db.accounting.try_lock().unwrap();
+                    pending(handler.as_mut());
+                    assert!(shard.try_lock().is_err());
+                    assert_eq!(
+                        (guard.entries, guard.payload_bytes, guard.volatile),
+                        (2, 8, 2)
+                    );
+                    cancel(handler.as_mut(), &stop, &db.accounting, guard, grant_first);
+                } else {
+                    cancel(handler.as_mut(), &stop, shard, guard, grant_first);
+                }
+                assert!(shard.try_lock().is_ok());
+                assert!(db.accounting.try_lock().is_ok());
+                finished.try_send(()).unwrap();
+            }
+        },
+    );
+    let observe = async {
+        let result = timeout(Duration::from_secs(2), done.recv()).await;
+        stop.send_replace(true);
+        result
+    };
+    let (result, completed) = tokio::join!(server, observe);
+    result.unwrap();
+    assert_eq!(completed.unwrap(), Some(()));
+    assert_eq!(Arc::strong_count(&db), 1);
+    let mut reply = [0; 4];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b":1\r\n");
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(db.ttl(&low).await, Ttl::RemainingMillis(1000));
+    clock.set(1001);
+    assert_eq!(db.ttl(&low).await, Ttl::Missing);
+    // The committed prefix survives shutdown; no queued deletion or suffix applies.
+    reconcile(&db, 1001, (2, 8, 2)).await;
+    assert_eq!(db.get(&later).await, None);
+    assert_eq!(db.expire(&low, 0).await, Ok(false));
+    db.set(&later, b"x").await.unwrap();
+    assert_eq!(db.del(&[later]).await, 1);
+    reconcile(&db, 1001, (1, 4, 1)).await;
+}
+
+#[tokio::test]
+async fn tcp_shutdown_cancels_queued_expire_after_committed_prefix() {
+    for block_on_accounting in [false, true] {
+        for grant_first in [false, true] {
+            within(shutdown_during_expire(block_on_accounting, grant_first)).await;
         }
     }
 }

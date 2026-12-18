@@ -1,5 +1,5 @@
 use crate::protocol::Response;
-use crate::storage::{StorageError, Store};
+use crate::storage::{ExpireError, StorageError, Store, Ttl};
 
 use super::{Command, CommandError};
 
@@ -46,6 +46,32 @@ pub async fn execute(command: Command, store: &Store) -> Response {
             count_response(store.exists(&keys).await)
         }
         Command::DbSize => count_response(store.dbsize().await),
+        Command::Expire { key, seconds } => match store.expire(&key, seconds).await {
+            Ok(applied) => Response::integer(i64::from(applied)),
+            Err(error) => expiration_error_response(error),
+        },
+        Command::Ttl(key) => ttl_response(store.ttl(&key).await),
+    }
+}
+
+fn expiration_error_response(error: ExpireError) -> Response {
+    Response::error(match error {
+        ExpireError::OutOfRange => CommandError::InvalidInteger.message(),
+        ExpireError::ClockUnavailable => "ERR expiration clock unavailable",
+    })
+}
+
+fn ttl_response(ttl: Ttl) -> Response {
+    match ttl {
+        Ttl::Missing => Response::integer(-2),
+        Ttl::Permanent => Response::integer(-1),
+        Ttl::RemainingMillis(ms) => {
+            let seconds = ms / 1000 + u64::from(ms % 1000 >= 500);
+            match i64::try_from(seconds) {
+                Ok(seconds) => Response::integer(seconds),
+                Err(_) => Response::error(COUNT_OUT_OF_RANGE),
+            }
+        }
     }
 }
 
