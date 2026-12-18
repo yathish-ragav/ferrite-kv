@@ -9,6 +9,7 @@ use super::*;
 
 mod adversarial;
 mod concurrency;
+mod expiration;
 mod sharding;
 
 fn store(max_entries: usize, max_payload_bytes: usize) -> Store {

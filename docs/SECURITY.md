@@ -57,16 +57,19 @@ shutdown indefinitely.
 
 ### Library commands and storage
 
-Each store independently caps live entries (default 100,000) and the sum
+Each store independently caps resident entries (default 100,000) and the sum
 of key and value lengths (default 64 MiB). An empty pair consumes an entry.
 SET copies visible bytes into store-owned buffers so even tiny slices of
 large caller allocations cannot pin those allocations in the map.
 Replacements reuse the stored key. Capacity errors contain no input bytes.
 
-The two counters cover committed entries only. SET retains one shard
-through preparation and the final admission check. Different shards can
-prepare copies concurrently, including writes that ultimately lose a race
-for capacity. The following bounds describe visible bytes in those copies.
+Both ceilings include expired entries until removal or replacement.
+The volatile count tracks residents with deadlines. Expiration links share
+stored key backing and add metadata outside the logical payload charge.
+SET retains one shard through preparation and the final admission check.
+Different shards can prepare copies concurrently, including writes that
+ultimately lose a race for capacity. The following bounds describe visible
+bytes in those copies.
 
 - For a store with S shards and payload limit P, at most S SETs can hold
   their respective shards in preparation or waiting to commit. Each passed

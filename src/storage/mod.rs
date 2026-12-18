@@ -1,13 +1,20 @@
 //! Bounded, binary-safe storage independent of command parsing and transport.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
 use bytes::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 
+mod clock;
+mod expiration;
 #[cfg(test)]
 mod tests;
+
+use clock::{Clock, StoreClock, SystemClock};
+use expiration::Expiration;
+pub use expiration::{ExpireError, Ttl};
 
 pub const DEFAULT_SHARD_COUNT: usize = 16;
 pub const MAX_SHARD_COUNT: usize = u64::BITS as usize;
@@ -37,7 +44,7 @@ impl Default for ShardCount {
     }
 }
 
-/// Positive, inclusive limits on live entries and their combined key and value bytes.
+/// Inclusive limits on residents and their payloads, including unreclaimed expirations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageLimits {
     pub max_entries: usize,
@@ -86,11 +93,14 @@ impl std::error::Error for StorageError {}
 
 struct Entry {
     value: Bytes,
+    expiration: Option<Expiration>,
 }
 
 #[derive(Default)]
 struct ShardState {
     entries: HashMap<Bytes, Entry>,
+    cursor: Option<Bytes>,
+    volatile: usize,
 }
 
 struct Shard {
@@ -104,6 +114,8 @@ struct Accounting {
     entries: usize,
     // Sum of key.len() + entry.value.len() over all committed entries.
     payload_bytes: usize,
+    // Includes expired residents until physical removal or replacement.
+    volatile: usize,
 }
 
 enum PreparedSet {
@@ -138,6 +150,7 @@ impl ShardState {
 /// Waiting futures own their guards and have no logical reservations.
 /// Mutations publish map changes and accounting together without suspension.
 pub struct Store {
+    clock: StoreClock,
     limits: StorageLimits,
     routing: RandomState,
     shards: Vec<Shard>,
@@ -155,6 +168,14 @@ impl Store {
         limits: StorageLimits,
         shard_count: ShardCount,
     ) -> Result<Self, StorageError> {
+        Self::with_clock(limits, shard_count, SystemClock)
+    }
+
+    fn with_clock(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        clock: impl Clock + 'static,
+    ) -> Result<Self, StorageError> {
         limits.validate()?;
         let mut shards = Vec::new();
         shards
@@ -164,6 +185,7 @@ impl Store {
             state: Mutex::new(ShardState::default()),
         });
         Ok(Self {
+            clock: StoreClock::new(clock),
             limits,
             routing: RandomState::new(),
             shards,
@@ -190,14 +212,17 @@ impl Store {
         guards
     }
 
-    /// Clone an immutable value handle under the lock. Only absence yields `None`.
+    /// Clone an immutable snapshot only for a logically live value.
     pub async fn get(&self, key: &[u8]) -> Option<Bytes> {
         let state = self.shards[self.shard_index(key)].state.lock().await;
-        state.entries.get(key).map(|entry| entry.value.clone())
+        let entry = state.entries.get(key)?;
+        entry
+            .is_live(|| self.clock.now_or_floor())
+            .then(|| entry.value.clone())
     }
 
     /// Copy only the visible bytes of a new key and each accepted value.
-    /// On error the contents and logical accounting are unchanged.
+    /// Both checks use physical residency. Only success clears the deadline.
     pub async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let mut shard = self.shards[self.shard_index(key)].state.lock().await;
         let old_len = shard.entries.get(key).map(|entry| entry.value.len());
@@ -210,11 +235,36 @@ impl Store {
         // map growth and copying. No capacity was reserved by the first check.
         let prepared = shard.prepare_set(key, value, old_len.is_none());
         let mut current = self.accounting.lock().await;
-        let next = self.admit_set(*current, old_len, key.len(), value.len())?;
+        self.commit_set(
+            &mut shard,
+            &mut current,
+            key,
+            old_len,
+            value.len(),
+            prepared,
+        )
+    }
+
+    fn commit_set(
+        &self,
+        shard: &mut ShardState,
+        current: &mut Accounting,
+        key: &[u8],
+        old_len: Option<usize>,
+        value_len: usize,
+        prepared: Result<PreparedSet, StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut next = self.admit_set(*current, old_len, key.len(), value_len)?;
         // A deterministic limit error takes precedence over a reservation failure.
         match prepared? {
             PreparedSet::Insert { key, value } => {
-                shard.entries.insert(key, Entry { value });
+                shard.entries.insert(
+                    key,
+                    Entry {
+                        value,
+                        expiration: None,
+                    },
+                );
             }
             PreparedSet::Overwrite(value) => {
                 let entry = shard
@@ -222,6 +272,9 @@ impl Store {
                     .get_mut(key)
                     .expect("shard retained through SET");
                 entry.value = value;
+                if let Some(links) = entry.expiration.take() {
+                    shard.unlink(key, links, &mut next);
+                }
             }
         }
         *current = next;
@@ -255,7 +308,7 @@ impl Store {
             .ok_or(StorageError::PayloadLimitExceeded)
     }
 
-    /// Atomically remove present keys, counting each removal once.
+    /// Atomically reclaim residents, counting each live removal once.
     /// Missing keys and an empty argument list contribute zero.
     pub async fn del(&self, keys: &[Bytes]) -> usize {
         if keys.is_empty() {
@@ -264,18 +317,15 @@ impl Store {
         let mut guards = self.lock_shards(self.shard_mask(keys)).await;
         let mut current = self.accounting.lock().await;
         let mut next = *current;
+        // All shards and accounting stay locked. Even if earlier permanent
+        // keys are removed first, nothing is visible until publication.
+        let now = LazyCell::new(|| self.clock.now_or_floor());
         let mut removed = 0;
         for key in keys {
             let shard = guards[self.shard_index(key)]
                 .as_mut()
                 .expect("shard in DEL mask");
-            if let Some((stored_key, entry)) = shard.entries.remove_entry(key) {
-                next.entries = next
-                    .entries
-                    .checked_sub(1)
-                    .expect("removed entry was charged");
-                let remaining = release(next.payload_bytes, stored_key.len());
-                next.payload_bytes = release(remaining, entry.value.len());
+            if shard.remove_charged(key, &mut next, || *now) {
                 removed += 1;
             }
         }
@@ -283,33 +333,54 @@ impl Store {
         removed
     }
 
-    /// Count every present argument in one snapshot, including duplicates.
+    /// Count every live argument in one snapshot, including duplicates.
     /// An empty argument list returns zero.
     pub async fn exists(&self, keys: &[Bytes]) -> usize {
         if keys.is_empty() {
             return 0;
         }
         let guards = self.lock_shards(self.shard_mask(keys)).await;
+        let now = LazyCell::new(|| self.clock.now_or_floor());
         keys.iter()
             .filter(|key| {
                 let shard = guards[self.shard_index(key)]
                     .as_ref()
                     .expect("shard in EXISTS mask");
-                shard.entries.contains_key(*key)
+                shard
+                    .entries
+                    .get(*key)
+                    .is_some_and(|entry| entry.is_live(|| *now))
             })
             .count()
     }
 
-    /// Return the exact number of live entries.
+    /// Exact live size. With volatile residents this locks every shard
+    /// and follows every volatile link, potentially delaying other clients.
     pub async fn dbsize(&self) -> usize {
-        self.accounting.lock().await.entries
+        {
+            let usage = self.accounting.lock().await;
+            if usage.volatile == 0 {
+                return usage.entries;
+            }
+        }
+        // Discard the preliminary totals before acquiring any shard.
+        let mask = u64::MAX >> (MAX_SHARD_COUNT - self.shards.len());
+        let guards = self.lock_shards(mask).await;
+        let now = self.clock.now_or_floor();
+        guards
+            .iter()
+            .flatten()
+            .try_fold(0usize, |total, shard| {
+                total.checked_add(shard.live_count(now))
+            })
+            .expect("live count bounded by resident ceiling")
     }
 }
 
-// Both callers release only lengths taken from a charged entry under the lock.
+// Release only lengths taken from a charged resident under the lock.
 fn release(used: usize, charged: usize) -> usize {
     used.checked_sub(charged)
-        .expect("live payload must be included in storage accounting")
+        .expect("resident payload must be included in storage accounting")
 }
 
 // A borrowed slice can refer to a much larger allocation. Reserve before copying

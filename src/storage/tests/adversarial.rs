@@ -9,6 +9,7 @@ use tokio::task::coop::unconstrained;
 use super::sharding::{configured, key_on};
 use super::*;
 
+mod expiration;
 mod tcp;
 
 // A cooperative budget yield must not masquerade as mutex contention.

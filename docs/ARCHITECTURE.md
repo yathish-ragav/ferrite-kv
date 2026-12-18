@@ -13,7 +13,7 @@ data integrity, recoverability, security and measurable performance.
 - Protocol: RESP2 framing and parsing.
 - Server: TCP connections, networking and connection lifecycle.
 - Command: Command validation, semantics and dispatch.
-- Storage: Key-value state and admission. TTL and eviction are planned.
+- Storage: Key-value state, admission and storage-level expiration. Eviction is planned.
 - Persistence: Planned append-only file operations and recovery.
 - Configuration: Runtime configuration and validation.
 - Error: Application and subsystem error handling.
@@ -150,11 +150,13 @@ shards are held. No path holding accounting waits for a shard.
 
 | Operation | Protected effect or observation |
 | --- | --- |
-| GET | Clone the value handle under one shard, returning `None` only for a missing key. |
-| SET | Retain one shard through both accounting checks and publish the admitted write. |
-| DEL | Hold the required shards and accounting through the entire batch. Count actual removals once. |
-| EXISTS | Count every present argument, including repetitions, in one simultaneous shard snapshot. |
-| DBSIZE | Read the committed entry count under accounting alone. |
+| GET | Clone the value handle under one shard only if live. |
+| SET | Retain one shard through both resident admission checks. Only success clears expiration. |
+| DEL | Hold all required shards and accounting. Reclaim all targeted residents and count each live removal once. |
+| EXISTS | Count every live argument, including repetitions, in one simultaneous shard snapshot. |
+| DBSIZE | Return the resident count under accounting alone when no deadlines exist. Otherwise release accounting, lock all shards in order and subtract expired list members at one time. |
+| `Store::expire` | Under one shard and accounting, set or renew a live deadline, delete immediately or reclaim an expired target. |
+| `Store::ttl` | Under one shard, distinguish missing, permanent and remaining milliseconds. |
 
 Empty DEL and EXISTS slices return zero at the storage API. The parser and
 executor require at least one key. [ADR-005](adr/005-storage-admission.md)
@@ -167,9 +169,10 @@ nor preparation reserves logical capacity. A failed check determines the
 rejection at that instant. A reservation failure is returned only if the
 final check still permits the write.
 
-Mutations change the map and publish both committed counters synchronously
-under all affected shards and accounting. Publication is the linearization
-point. A reader of an affected key cannot enter until the shard is released.
+Mutations publish map changes, expiration links and resident entry, payload
+and volatile counts synchronously under all affected shards and accounting.
+Time-dependent decisions use one protected observation after lock acquisition.
+A reader of an affected key cannot enter until the shard is released.
 DBSIZE and other admission checks cannot observe intermediate counters.
 GET and EXISTS need no accounting because their queried entries are stable
 while the required shards are held. Separate commands can interleave.
@@ -181,9 +184,12 @@ See [ADR-003](adr/003-shared-storage.md) and
 [ADR-004](adr/004-command-atomicity.md) for routing and lock ordering.
 Multi-command transactions remain outside v1 scope.
 
-The planned expiration design uses lazy expiration and periodic sampled
-cleanup. The planned eviction design uses approximate memory accounting
-and sampled LRU.
+M3B implements the storage portion of the [expiration contract](EXPIRATION.md).
+Deadlines are absolute Unix milliseconds. Equality is live. Reads leave
+expired residents charged until removal or replacement. With deadlines,
+DBSIZE traverses all volatile entries and may delay unrelated requests.
+Wire commands and periodic cleanup remain planned for M3C and M3D.
+The planned eviction design uses approximate memory accounting and sampled LRU.
 
 ### Task #013 concurrency verification
 
@@ -292,7 +298,7 @@ behavior are documented in PERSISTENCE.md.
 FerriteKV v1 is single-node.
 
 The current executable serves M2 commands over loopback TCP.
-Authentication, persistence, expiration and eviction are planned.
+Authentication, persistence, TCP expiration commands and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis
