@@ -1,0 +1,183 @@
+# FerriteKV engineering roadmap
+
+## Baseline and project objective
+
+FerriteKV targets a small, single-node, concurrent RESP2-compatible server
+with bounded resource behavior, expiration, persistence and recovery,
+security controls, approximate LRU eviction, and reproducible performance
+evidence. It is an engineering portfolio project and a platform for potential
+systems research, not a claim of Redis parity or production readiness.
+
+This checkpoint follows M3 functional acceptance and integration into
+`main` at `2e3137b9896766d56666daa277317439b27a022f`. The accepted baseline tags
+identify verified implementations, not production releases:
+
+- [M2 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m2-functional-baseline)
+  — `0e6d5e2806be757d7288cc1ae6f7df31086f86d7`.
+- [M3 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m3-functional-baseline)
+  — `7a0fafbaf546cdca7d5f881565f1068166f464aa`.
+
+The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
+[M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
+scope and evidence. No experiment, workload, policy, architecture decision
+or production source is changed by this roadmap.
+
+## Milestones and acceptance gates
+
+Maintain the existing v1 milestone numbering. Detailed sub-increments
+are defined and reviewed before implementation, not preapproved here.
+
+| Milestone | State | Required outcome |
+| --- | --- | --- |
+| M0 — Specification/setup | Complete | Architecture, protocol, security, persistence design and CI established |
+| M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
+| M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
+| M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
+| M4 — Persistence | Next, design pending | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
+| M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
+| M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
+| M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
+| M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
+
+Core command scope still includes `AUTH`, limited `INFO`, `QUIT`, safe
+`COMMAND` and `CONFIG GET` handling. Plan those together with M5 and
+tooling compatibility, without expanding to full Redis command parity.
+Basic logging already exists; metrics and observability needed for
+diagnosis and verification remain to be designed. Security-sensitive design
+and fault tests must begin when their affected subsystem is introduced,
+not wait for the numbered final review.
+
+## Open engineering obligations
+
+| Obligation | Current disposition | Closure requirement |
+| --- | --- | --- |
+| ENG-001 / ADR-006 | Open; required for M4A | Demonstrate an auditable ordering/admission/recovery design before integrating durable writes |
+| EXP-002 host qualification | Open; historical FAIL | Independently reviewed, genuinely qualified host and explicit operator approval; see next section |
+| M3 clock and recovery interaction | Open for M4 | Preserve absolute deadline semantics and define restart behavior, including rollback and unavailable clock handling |
+| Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
+| Slow all-shard DBSIZE and maintenance starvation | Documented limitation | Preserve correctness, measure contention and latency in M8; optimize only with evidence |
+| Compatibility, security and reliability | Remaining v1 scope | Close at relevant implementation and final acceptance gates |
+| Final performance and release | Not established | Reproducible measurements and complete release evidence; no unsupported performance claims |
+
+### M4 entry gate — persistence architecture
+
+The existing [persistence document](PERSISTENCE.md#open-question-for-adr-006)
+describes an intended validate → append → apply → reply sequence. Current
+SET does two-stage admission and synchronous application; the first check
+does not reserve capacity through a later asynchronous append. Calling
+the ordinary Store API after appending therefore does not provide a valid
+persistence contract.
+
+M4A must define and defend the design for:
+
+- Accepted mutation ordering, admission and fallible allocation across the
+  append boundary. An ultimately rejected write must not be logged as an
+  accepted mutation.
+- Linearization and read visibility, including concurrent mutation ordering
+  and multi-key commands.
+- Ownership of an accepted mutation after client cancellation, shutdown or
+  lost replies. No synchronous storage lock across asynchronous I/O.
+- Bounded record framing and canonical operations, integrity checks and
+  short writes; distinguish incomplete tails from corrupted complete records.
+- Absolute expiration deadlines and replay of accepted versions before
+  exposing the recovered database, including clock rollback and failure.
+- File ownership, file permissions, bounded writer admission, I/O errors,
+  ambiguous append outcomes and fail-closed behavior.
+- Exact acknowledgement semantics for `always`, `everysec` and `never`,
+  including operating-system, filesystem and hardware limitations.
+- Future eviction compatibility. AOF replay must reproduce committed
+  removals as well as accepted writes; do not depend on nondeterministic
+  eviction or expiration timing to reconstruct durable state.
+
+ADR-006 and the revised persistence contract require review before
+production persistence implementation. Decide the least complex coherent
+design with explicit consequences for concurrency and memory. Do not
+assume a global writer must be faster or slower without measurement.
+
+AOF compaction and rotation remain outside v1 scope. Account for unbounded
+file growth, disk exhaustion and operational limitations in the design.
+
+### EXP-002 research obligation
+
+EXP-002 is a separate research obligation, not an incomplete storage
+correctness implementation. The frozen M2 study compares fixed shard counts
+with a common executable and otherwise matched conditions. The first
+14-run genuine pilot failed its qualification criteria for measurement-window
+stability, thermal throttling and cooldown recovery. The historical
+result remains FAIL. See the
+[experiment methodology](../benches/experiments/exp-002-sharding/METHODOLOGY.md)
+and [M2 acceptance record](milestones/M2-ACCEPTANCE.md).
+
+ENG-015 versioned the per-path throttle evaluator and corrected bounded
+discovery accounting. ENG-016 added a bounded post-preparation gate and
+launch freshness checks, including discovery completeness. These reviewed
+engineering improvements preserve historical replay and do not retrospectively
+qualify the pilot. Two subsequent non-spawning readiness rehearsals
+also failed thermal-range admission; disabling Turbo Boost lowered some
+observed temperatures, but did not produce a passing gate. The two
+conditions were not a controlled causal experiment. No primary campaign ran.
+
+Do not infer a laptop capacity limit, a storage bottleneck or a winning
+shard count from those results. The next research actions are:
+
+1. Preserve the M2 tagged executable source, frozen schedules, versioned
+   policies, approval boundaries, raw evidence and failure decision.
+2. Revisit host feasibility separately from M4 implementation. Use a
+   suitably controlled environment (current host only if it can establish
+   genuine readiness; otherwise another suitable host if available).
+   Review actual background activity, controls, disk headroom and workload
+   feasibility before any additional authorized measurement.
+3. Establish a prospectively reviewed readiness and qualification plan.
+   Do not relax accepted thresholds after observing their failure,
+   repeatedly sample until a pass, silently change the workload, or
+   mix later M3/M4 binaries into the frozen M2 study.
+4. Require fresh exact-build/plan/policy authorization and independently
+   validated qualification evidence. A passive readiness pass alone is
+   insufficient. The currently disabled primary execution and public
+   primary reporting paths must remain disabled until separately reviewed
+   and authorized.
+5. If the frozen experiment is infeasible on the available host, retain
+   the FAIL result as such. A separate constrained study may be proposed
+   with distinct hypotheses, schedule, revisions, admission and limitations;
+   it cannot serve as retroactive EXP-002 qualification.
+
+No further speculative benchmark-supervisor changes are required for the
+M4 entry gate. Continue functional engineering independently. Reassess
+the research obligation at M8 and explicitly at M9; do not mark it complete
+without the required evidence. A functional release may not silently be
+presented as having fulfilled the frozen v1 measurement objectives.
+
+## Performance and release gates
+
+M8 needs documented baseline and treatment revisions, comparable Redis
+configurations, actual software/hardware identity, balanced and repeated
+runs, raw results and limits. Cover GET-heavy, SET-heavy, mixed,
+single-client, concurrent, pipelined, TTL and persistence configurations
+(disabled, everysec, always) with valid tool compatibility. Respect the
+frozen EXP-002 policy and separately scope final-server comparisons.
+EXP-001 is a useful historical optimization demonstration, not a
+measurement of the final server.
+
+M9 may declare v1 complete only after confirming the required functional,
+recovery, security, eviction, reliability and reproducible performance
+evidence against the original scope. Keep any remaining limitations and
+research exceptions explicit. No production-readiness claim follows
+automatically from local correctness tests, and no paper novelty or
+general performance superiority is established by this roadmap.
+
+## Repository management
+
+- Keep `main` buildable and reviewed; use scoped milestone branches and pull
+  requests, meaningful commits and green CI before acceptance.
+- Retain accepted milestone tags and original research artifacts. Do not
+  rewrite published history or alter an accepted tag.
+- Keep external raw evidence private or publish deliberately reviewed,
+  provenance-bound artifacts; never commit credentials, private paths or
+  sensitive data.
+- Keep engineering docs synchronized with actual functionality. A proposed
+  design is not an implemented feature.
+- Before each increment read [AGENTS.md](../AGENTS.md), inspect the current
+  branch and working tree, test the affected contracts, verify the diff and
+  stop for review. Do not use remaining quota as a reason to skip an
+  acceptance gate or expand the project beyond v1.

@@ -1,114 +1,346 @@
 # FerriteKV
 
-FerriteKV is a Rust project building a single-node, concurrent in-memory
-key-value server. It serves nine commands over a bounded RESP2 subset.
-Each server starts with an empty database shared by all its clients.
-Stopping the server loses all data.
+**A concurrent, Redis-compatible in-memory key-value server written in Rust.**
 
-## Run FerriteKV
+[![CI](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Build and run from the repository root with stable Rust and Cargo.
+FerriteKV explores how to build a small database server with explicit concurrency,
+resource-admission, protocol and failure contracts. It combines Tokio TCP
+networking, binary-safe RESP2, fixed-shard storage and per-key expiration.
+Engineering decisions and reproducible experiments are maintained alongside the code.
+
+**Current status:** development through M3 is functionally accepted. The server is
+in-memory only, loopback-only and unauthenticated. Stopping or crashing the process
+loses all data. Append-only persistence, recovery, authentication and eviction are
+still planned for v1; this is not a production release or a complete Redis replacement.
+
+[Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
+[Roadmap](docs/ROADMAP.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
+
+## Quick start
+
+Requirements: Git, stable Rust and Cargo with Rust 2024 edition support, and
+`redis-cli` for the examples. The documented experimental environment is Linux.
 
 ```sh
+git clone https://github.com/yathish-ragav/ferrite-kv.git
+cd ferrite-kv
 cargo build --locked --release
 ./target/release/ferrite-kv
 ```
 
-The default address is `127.0.0.1:6379`. Set `FERRITE_BIND_ADDR` to use a
-different IPv4 or IPv6 loopback socket address. Port zero requests an
-available port from the OS. The startup log reports the bound address,
-and `RUST_LOG` controls logging. Local clients can connect without
-credentials. See the [security policy](docs/SECURITY.md).
+The server listens on `127.0.0.1:6379` by default. If that port is already
+occupied, select another loopback port and use the matching port in the client.
+Wait for the accept-loop startup log before connecting.
 
-Set `FERRITE_SHARD_COUNT` at startup to select 1 through 64 storage shards.
-The default is 16. Use ASCII decimal digits with a nonzero first digit
-(`[1-9][0-9]*`), including non-power-of-two counts such as `3`. An invalid
-value produces a configuration error on stderr and exits with status 1
-before the server binds. The `TCP accept loop started` event reports the
-effective count as `storage_shards`.
-
-After confirming the startup log shows FerriteKV on port 6379, try these
-commands in another terminal with `redis-cli`. Substitute the logged port
-if you selected a different one. Each invocation opens a new connection.
+In a second terminal, try the following on a fresh FerriteKV instance:
 
 ```sh
-redis-cli -p 6379 PING                       # PONG
-redis-cli -p 6379 SET ferrite smoke          # OK
-redis-cli -p 6379 GET ferrite                # "smoke"
-redis-cli -p 6379 EXISTS ferrite ferrite     # 2
-redis-cli -p 6379 DBSIZE                     # 1 on a fresh server
-redis-cli -p 6379 TTL ferrite                # -1
-redis-cli -p 6379 EXPIRE ferrite 60          # 1
-redis-cli -p 6379 DEL ferrite ferrite        # 1
-redis-cli -p 6379 GET ferrite                # (nil)
+redis-cli -h 127.0.0.1 -p 6379 PING                  # PONG
+redis-cli -h 127.0.0.1 -p 6379 SET demo ferrite      # OK
+redis-cli -h 127.0.0.1 -p 6379 GET demo              # "ferrite"
+redis-cli -h 127.0.0.1 -p 6379 EXISTS demo demo      # 2
+redis-cli -h 127.0.0.1 -p 6379 DBSIZE                # 1
+redis-cli -h 127.0.0.1 -p 6379 TTL demo              # -1
+redis-cli -h 127.0.0.1 -p 6379 EXPIRE demo 60        # 1
+redis-cli -h 127.0.0.1 -p 6379 SET demo renewed      # OK; clears expiration
+redis-cli -h 127.0.0.1 -p 6379 TTL demo              # -1
+redis-cli -h 127.0.0.1 -p 6379 DEL demo              # 1
+redis-cli -h 127.0.0.1 -p 6379 GET demo              # (nil)
 ```
 
-## Implemented
+Each invocation opens a new connection to the same shared store. Stop
+the server with Ctrl+C (SIGINT), or SIGTERM on Unix. Shutdown is cooperative;
+a response in progress can be truncated.
 
-- Bounded RESP2 request decoding and response encoding with binary-safe
-  bulk arguments and replies.
-- Asynchronous TCP on Tokio with bounded concurrent connection admission,
-  bounded buffers, and separate idle, frame assembly, and response write
-  timeouts.
-- Ordered pipelining with backpressure and `TCP_NODELAY` on accepted sockets.
-- `PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXISTS`, `DBSIZE`, `EXPIRE` and `TTL`. Command names
-  ignore ASCII case. Keys are case-sensitive. Unsupported commands and
-  `SET` and `EXPIRE` options return recoverable errors. See the [protocol guide](docs/PROTOCOL.md).
-- Per-key expiration with signed seconds, immediate deletion for nonpositive
-  `EXPIRE` durations, and nearest-second TTL reporting. Expired keys become
-  logically absent when their deadline is passed.
-- Graceful shutdown on SIGINT or SIGTERM on Unix and Ctrl+C on Windows.
-  The listener stops admitting clients and waits for handlers to exit.
-  Cancellation is cooperative, and a reply in progress may be truncated.
-  See the [runtime and shutdown design](docs/ARCHITECTURE.md).
+## Implemented capabilities
 
-## Storage and compatibility
+| Subsystem | Current implementation |
+| --- | --- |
+| Protocol | Bounded RESP2 arrays of bulk strings; binary-safe commands and values; fragmented and coalesced frames |
+| Networking | Tokio multi-thread runtime, bounded connection admission, ordered pipelining, TCP backpressure and TCP_NODELAY |
+| Commands | Nine typed commands with checked argument parsing and static error responses |
+| Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
+| Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
+| Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
+| Lifecycle | Idle, frame assembly and write deadlines; supervised maintenance and graceful shutdown |
+| Verification | Deterministic clock and concurrency tests, real TCP/process regressions, Redis 6.0.16 differential correctness |
 
-Each shard has a Tokio mutex. Multi-key commands lock all required shards
-in ascending order. A separate mutex protects exact global resident accounting.
-`DBSIZE` counts live entries, using an all-shard snapshot when deadlines exist.
-The shared defaults are 100,000 resident entries and 64 MiB of resident key
-and value bytes, including expired entries awaiting reclamation.
-Concurrent SET preparation, retained snapshots, buffers, map capacity and
-allocator overhead can raise RSS above this logical payload limit.
-A successful `SET` clears an existing deadline. A rejected overwrite leaves
-the old value and deadline intact. Admission can reject writes to unrelated
-keys until expired resident charges are released. The executable periodically
-reclaims expired residents in bounded cycles, sleeping 10 ms after each
-completed cycle and attempting at most eight shards and 32 candidates per
-cycle. Contention, scheduling delays or clock failure can defer cleanup
-indefinitely. Library users can drive cycles with
-`Store::expiration_maintenance()`.
-The per-store effective clock is nondecreasing. A backward wall-clock step
-can prolong a lifetime, and a failed sample rejects new positive assignments
-while existing deadlines use the last effective time.
-See the [expiration contract](docs/EXPIRATION.md). A lost reply can leave
-a completed mutation in place.
+### Supported commands
 
-Library users can pass `ServerConfig::storage_limits` and
-`ServerConfig::storage_shards` to `Store::with_shard_count`. Construct a
-`ShardCount` with `ShardCount::new(n)` for any integer from 1 through 64.
-`Store::new(limits)` uses 16. The shard count is fixed for the store lifetime.
-FerriteKV has no runtime resharding or production hash-seed override.
+| Command | Behavior |
+| --- | --- |
+| `PING [message]` | PONG or the supplied binary-safe message |
+| `ECHO message` | Returns the supplied message |
+| `SET key value` | Insert or replace; success clears any existing expiration |
+| `GET key` | Returns a live value or null if missing or expired |
+| `DEL key [key ...]` | Removes targeted residents; counts distinct live removals |
+| `EXISTS key [key ...]` | Counts live argument occurrences, including duplicates |
+| `DBSIZE` | Exact live entry count |
+| `EXPIRE key seconds` | Assign or renew a deadline; nonpositive duration deletes a live key |
+| `TTL key` | Rounded remaining seconds, -1 for permanent, -2 for missing or expired |
 
-This is a limited Redis-compatible command subset. Clients that require
-other commands such as `COMMAND` or `CONFIG` may fail.
+Command names ignore ASCII case; keys are case-sensitive. Empty keys and values
+are valid. TTL rounds to the nearest second with ties up; equality with an
+existing deadline is live. Wrong arity, unsupported commands, invalid integers
+and rejected mutations return controlled errors. Invalid RESP framing closes
+the connection.
 
-## Planned for v1
+`SET` options, conditional `EXPIRE`, `PEXPIRE`, `PTTL` and `PERSIST` are
+unsupported. Clients that require `COMMAND`, `CONFIG GET`, `AUTH`, `INFO`
+or `QUIT` are not fully supported yet. See the [protocol contract](docs/PROTOCOL.md)
+for exact syntax, error semantics and compatibility boundaries.
 
-The roadmap includes authentication, approximate memory
-accounting and sampled LRU eviction, and append-only persistence with
-configurable durability and crash recovery. See the
-[persistence design](docs/PERSISTENCE.md).
+## Architecture
 
-## Benchmarks
+```mermaid
+flowchart TD
+    C[RESP2 clients] --> L[Tokio TCP listener]
+    L --> H[Bounded connection handlers]
+    H --> D[RESP2 decoder]
+    D --> X[Typed command parser and executor]
+    X --> S[Shared Store]
+    S --> S1[Shard 0]
+    S --> S2[Shard 1]
+    S --> SN[Shard N-1]
+    S1 --> A[Global resident accounting]
+    S2 --> A
+    SN --> A
+    M[Supervised expiration maintenance] --> S
+    X --> E[RESP2 response encoder]
+    E --> H
+    H --> C
+```
 
-The [benchmark guide](docs/BENCHMARKS.md) links to EXP-001, a loopback
-`PING` experiment comparing throughput with and without server-side
-`TCP_NODELAY`. The artifact records the revisions, workload, raw
-measurements, reproduction steps, and limitations.
-M3 expiration correctness checks use deterministic clocks, loopback
-integration and Redis 6.0.16 comparisons. Expiration performance, reclamation
-latency and the cost of exact live DBSIZE remain unmeasured. See the
-[M3 acceptance record](docs/milestones/M3-ACCEPTANCE.md). EXP-002 remains
-an outstanding research obligation.
+The diagram shows the implemented in-memory path, not a proposed persistence
+path. Each connection executes requests and writes replies in order; separate
+connections may interleave. The store uses randomized key routing, per-shard
+Tokio mutexes and a separate accounting mutex. The locking order is ascending
+distinct shard index, then accounting. Mutations publish map, expiration and
+accounting changes under the required guards, with no suspension during
+application. Guards are released before response encoding and network I/O.
+
+Each successful SET is checked against both resident entry and payload limits.
+The two-stage check does not reserve logical capacity across a lock release;
+this is an explicit constraint for future persistence coordination.
+
+Expiration is independent of physical reclamation. Expired residents remain
+charged until removal or replacement. The maintenance driver rotates through
+at most eight shards and 32 volatile candidates per cycle, sleeping 10 ms
+after each completed cycle. This bounds structural work, not wall-clock
+latency; contention, scheduling and clock failures can delay reclamation.
+DBSIZE uses a fast accounting-only path with no volatile residents, otherwise
+it takes an all-shard live snapshot.
+
+See the [architecture guide](docs/ARCHITECTURE.md),
+[expiration contract](docs/EXPIRATION.md) and
+[accepted architecture decisions](docs/adr/).
+
+## Configuration and resource limits
+
+Example startup with four shards and a non-default port:
+
+```sh
+FERRITE_BIND_ADDR=127.0.0.1:6380 \
+FERRITE_SHARD_COUNT=4 \
+RUST_LOG=info \
+./target/release/ferrite-kv
+```
+
+| Environment variable | Default | Supported use |
+| --- | --- | --- |
+| `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | IPv4 or IPv6 loopback socket address; port 0 requests an available port |
+| `FERRITE_SHARD_COUNT` | `16` | Canonical decimal integer from 1 to 64; fixed at startup |
+| `RUST_LOG` | `info` (fallback) | Controls tracing log filtering |
+
+Invalid bind addresses or shard counts fail startup; there is no live
+resharding or public hash-seed override. The startup log reports the actual
+address and effective shard count.
+
+| Default limit | Value |
+| --- | ---: |
+| Active TCP connections | 256 |
+| Resident entries | 100,000 |
+| Resident key/value payload | 64 MiB |
+| Arguments per request | 64 |
+| Individual bulk payload | 1 MiB |
+| Encoded request or response | 2 MiB |
+| Request header length (including framing) | 32 bytes |
+| Idle timeout | 300 s |
+| Frame assembly / response write timeout | 15 s each |
+| Shutdown grace period | 10 s |
+
+The storage ceilings are logical admission limits, not an RSS ceiling or
+an eviction policy. Map capacity, expiration metadata, retained immutable
+snapshots, concurrent preparation, allocator overhead, TCP buffers and
+runtime overhead consume additional memory.
+
+Embedders can configure `ServerConfig::storage_limits` and
+`ServerConfig::storage_shards` with `Store::with_shard_count`;
+`Store::new(limits)` uses 16 shards. The executable does not currently
+expose arbitrary storage-limit or timeout environment overrides.
+
+## Testing and correctness evidence
+
+Run the standard verification commands from the repository root:
+
+```sh
+cargo fmt --all --check
+cargo check --locked --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+```
+
+The [CI workflow](.github/workflows/ci.yml) checks Rust formatting, compilation,
+the default test suite, Clippy, release compilation and EXP-001 shell syntax.
+Separate benchmark-driver and Python harness checks (Python 3.10+ and loopback
+socket access) are run explicitly:
+
+```sh
+cargo test --locked --example exp002
+python3 -B -m unittest discover -s tests/differential -v
+python3 -OB -m unittest discover -s tests/differential -v
+```
+
+The accepted [M3 baseline](docs/milestones/M3-ACCEPTANCE.md) recorded:
+
+| Suite | Unique tests passed |
+| --- | ---: |
+| Default Rust tests | 216 |
+| EXP-002 Rust example tests | 23 |
+| Python differential harness self-tests | 17 |
+| **Total for M3E verification scope** | **256** |
+
+The M2 milestone additionally recorded 201 EXP-002 Python tests; these were
+not rerun during M3E. The counts above refer to their documented acceptance
+revisions, not a new execution by this README update.
+
+In isolated comparisons against Redis 6.0.16, M2 recorded 3,164 exact typed
+matches, 10 arity-rule matches and two intentional compatibility differences
+per campaign, with no discrepancies or environment failures. M3 added 62
+successful expiration comparisons (50 exact, five arity, seven bracketed TTL
+cases). The repeated M2 campaigns exercised identical cases, not additional
+unique tests. Details and reproduction instructions are in
+[tests/differential](tests/differential/README.md).
+
+The suites exercise controlled concurrency histories, binary ownership,
+admission races, exact TTL boundaries, cancellation, bounded maintenance
+and real TCP behavior. Finite testing does not prove all possible
+interleavings, liveness or allocator-failure behavior.
+
+## Performance experiments
+
+FerriteKV separates correctness tests from performance measurements.
+Experimental revisions, workload conditions and limitations matter more
+than headline throughput.
+
+### EXP-001 — TCP_NODELAY and pipelined PING
+
+Historical measurements on an Intel Core i5-13500H laptop, loopback TCP,
+50 clients, 100,000 requests per run and three repetitions per configuration:
+
+| Pipeline depth | Baseline median (req/s) | TCP_NODELAY median (req/s) |
+| ---: | ---: | ---: |
+| 1 | 164,473.69 | 159,489.64 |
+| 4 | 4,854.14 | 383,586.19 |
+| 16 | 19,451.47 | 754,045.12 |
+| 32 | 38,930.82 | 992,316.81 |
+
+The experiment supports a pipelined-loopback improvement under those
+conditions, not a general throughput claim or a comparison against Redis.
+It used historical server revisions and did not measure direct request
+latency; the exact benchmark-client version was not recorded.
+See the [experiment report and raw measurements](benches/experiments/exp-001-tcp-nodelay/README.md).
+
+### EXP-002 — Fixed-shard scalability
+
+The frozen study compares 1, 4, 16 and 64 shards using the same server
+architecture, across client counts, GET/SET mixes and key distributions.
+Its first genuine 14-run pilot failed qualification on measurement-window
+stability, thermal throttling and cooldown recovery. Subsequent readiness
+work improved evidence collection and admission checks, not the qualification
+result. Host feasibility remains unresolved. The 300-run primary design is
+frozen; primary execution and public primary reporting are disabled.
+
+No shard-count performance ranking, sustained workload feasibility or
+FerriteKV-versus-Redis throughput advantage has been established.
+See [EXP-002](benches/experiments/exp-002-sharding/README.md),
+the [methodology](benches/experiments/exp-002-sharding/METHODOLOGY.md)
+and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligation).
+
+## Security and limitations
+
+- Local processes can access all keys without credentials. Non-loopback
+  binding is rejected until authentication is implemented. Do not expose the
+  server directly to the internet; TLS is outside v1 scope.
+- The current server is **not durable**. The AOF and recovery subsystem is
+  still a design obligation, including write ordering and disk failures.
+- The clock floor is process-local. Clock rollback, clock failure, contention
+  or scheduling delays can extend visibility or delay physical reclamation.
+- The memory limits do not guarantee RSS. Eviction, configurable
+  approximate memory accounting and memory-pressure validation are planned.
+- Controlled shutdown can lose a reply after a mutation has applied.
+  No durability, exact reclamation latency or production SLO is guaranteed.
+
+Read the [security policy and resource model](docs/SECURITY.md) before
+embedding the library or changing network limits.
+
+## Roadmap
+
+| Milestone | Status |
+| --- | --- |
+| M0 — Specification and setup | Complete |
+| M1 — RESP2 and TCP server | Functionally accepted |
+| M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
+| M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
+| M4 — Persistence and recovery | Next: resolve ENG-001 / ADR-006 |
+| M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
+| M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
+| M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
+| M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
+| M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
+
+See [the engineering roadmap](docs/ROADMAP.md) for dependencies, open
+obligations and v1 release gates. Functional acceptance of M2 and M3 is
+not a release or a performance qualification.
+
+Out of scope for v1: replication, Redis Cluster, distributed consensus,
+transactions, Lua scripting, Streams, RESP3, TLS, AOF compaction and
+full Redis compatibility.
+
+## Repository layout
+
+```text
+ferrite-kv/
+├── src/
+│   ├── protocol/       RESP2 decoder, encoder and wire types
+│   ├── server/         Listener and connection lifecycle
+│   ├── command/        Typed command parsing and execution
+│   ├── storage/        Shards, admission, expiration and maintenance
+│   ├── persistence/    Reserved for planned AOF and recovery
+│   ├── config.rs       Validated runtime configuration
+│   └── main.rs         Startup, signal handling and supervision
+├── tests/              Runtime, TCP and differential verification
+├── examples/           Experiment driver entry point
+├── benches/            Reproducible experiment artifacts and tooling
+├── docs/               Contracts, ADRs, roadmap and acceptance records
+└── .github/workflows/  CI
+```
+
+### Engineering documentation
+
+- [Architecture and concurrency](docs/ARCHITECTURE.md)
+- [RESP2 and commands](docs/PROTOCOL.md)
+- [Expiration and clock semantics](docs/EXPIRATION.md)
+- [Persistence design and open ordering question](docs/PERSISTENCE.md)
+- [Security and resource limits](docs/SECURITY.md)
+- [Benchmark methodology](docs/BENCHMARKS.md)
+- [Architecture decisions](docs/adr/)
+- [Engineering roadmap and release gates](docs/ROADMAP.md)
+- [Repository engineering rules](AGENTS.md)
+
+## License
+
+FerriteKV is distributed under the [MIT License](LICENSE).
