@@ -4,11 +4,19 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use crate::storage::{ShardCount, StorageError, StorageLimits};
+
 /// Runtime configuration for the FerriteKV server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// TCP address on which the server listens.
     pub bind_addr: SocketAddr,
+
+    /// Inclusive entry and logical payload limits for the shared database.
+    pub storage_limits: StorageLimits,
+
+    /// Validated shard count, fixed when the shared database is created.
+    pub storage_shards: ShardCount,
 
     /// Maximum number of simultaneously active connections.
     pub max_connections: usize,
@@ -30,6 +38,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 6379)),
+            storage_limits: StorageLimits::default(),
+            storage_shards: ShardCount::default(),
             max_connections: 256,
             idle_timeout: Duration::from_secs(300),
             frame_assembly_timeout: Duration::from_secs(15),
@@ -42,8 +52,10 @@ impl Default for ServerConfig {
 /// Errors produced while validating server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
+    Storage(StorageError),
     InvalidBindAddress,
     NonLoopbackBindAddress,
+    InvalidShardCount,
     ZeroMaxConnections,
     MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
@@ -55,9 +67,13 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
+            Self::Storage(error) => return error.fmt(f),
             Self::InvalidBindAddress => "FERRITE_BIND_ADDR must be a valid socket address",
             Self::NonLoopbackBindAddress => {
                 "non-loopback binding is disabled until authentication is implemented"
+            }
+            Self::InvalidShardCount => {
+                "FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros"
             }
             Self::ZeroMaxConnections => "maximum connections must be greater than zero",
             Self::MaxConnectionsExceedsSemaphoreLimit => {
@@ -82,6 +98,14 @@ impl std::error::Error for ConfigError {}
 impl ServerConfig {
     /// Apply the optional executable bind address and validate the configuration.
     pub fn from_bind_override(bind_addr: Option<&OsStr>) -> Result<Self, ConfigError> {
+        Self::from_overrides(bind_addr, None)
+    }
+
+    /// Apply optional startup overrides, validating the bind address first.
+    pub fn from_overrides(
+        bind_addr: Option<&OsStr>,
+        shard_count: Option<&OsStr>,
+    ) -> Result<Self, ConfigError> {
         let mut config = Self::default();
         if let Some(address) = bind_addr {
             config.bind_addr = address
@@ -90,6 +114,20 @@ impl ServerConfig {
                 .ok_or(ConfigError::InvalidBindAddress)?;
         }
         config.validate()?;
+        if let Some(count) = shard_count {
+            let count = count.to_str().ok_or(ConfigError::InvalidShardCount)?;
+            let digits = count.as_bytes();
+            if !matches!(digits.first(), Some(b'1'..=b'9'))
+                || !digits.iter().all(u8::is_ascii_digit)
+            {
+                return Err(ConfigError::InvalidShardCount);
+            }
+            config.storage_shards = count
+                .parse::<usize>()
+                .ok()
+                .and_then(ShardCount::new)
+                .ok_or(ConfigError::InvalidShardCount)?;
+        }
         Ok(config)
     }
 
@@ -126,7 +164,7 @@ impl ServerConfig {
             return Err(ConfigError::ZeroShutdownGracePeriod);
         }
 
-        Ok(())
+        self.storage_limits.validate().map_err(ConfigError::Storage)
     }
 }
 
@@ -138,6 +176,7 @@ mod tests {
     fn default_configuration_is_valid() {
         let config = ServerConfig::default();
         assert!(config.validate().is_ok());
+        assert_eq!(config.storage_shards.get(), 16);
         assert_eq!(config.response_write_timeout, Duration::from_secs(15));
     }
 
@@ -151,6 +190,97 @@ mod tests {
     fn accepts_ipv6_loopback_with_an_ephemeral_port() {
         let config = ServerConfig::from_bind_override(Some(OsStr::new("[::1]:0"))).unwrap();
         assert_eq!(config.bind_addr, "[::1]:0".parse().unwrap());
+        assert_eq!(config.storage_shards.get(), 16);
+    }
+
+    #[test]
+    fn missing_shard_override_preserves_the_default_count() {
+        let config = ServerConfig::from_overrides(None, None).unwrap();
+        assert_eq!(config.storage_shards.get(), 16);
+    }
+
+    #[test]
+    fn accepts_every_canonical_shard_count_including_non_powers_of_two() {
+        for count in 1..=64 {
+            let value = count.to_string();
+            let config = ServerConfig::from_overrides(None, Some(OsStr::new(&value))).unwrap();
+            assert_eq!(config.storage_shards.get(), count);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_shard_counts_with_a_static_error() {
+        for value in [
+            "",
+            "0",
+            "65",
+            "03",
+            "+3",
+            "-3",
+            " 3",
+            "3 ",
+            "3\n",
+            "1 6",
+            "٣",
+            "３",
+            "0x10",
+            "1_6",
+            "184467440737095516160000000000000000000",
+            "rejected-input",
+        ] {
+            let error = ServerConfig::from_overrides(None, Some(OsStr::new(value))).unwrap_err();
+            assert_eq!(error, ConfigError::InvalidShardCount, "{value:?}");
+            assert_eq!(
+                error.to_string(),
+                "FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_unicode_shard_override() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let invalid = OsStr::from_bytes(b"3\xff");
+        assert_eq!(
+            ServerConfig::from_overrides(None, Some(invalid)).unwrap_err(),
+            ConfigError::InvalidShardCount
+        );
+    }
+
+    #[test]
+    fn combines_bind_and_shard_overrides_with_default_storage_limits() {
+        let config =
+            ServerConfig::from_overrides(Some(OsStr::new("[::1]:0")), Some(OsStr::new("3")))
+                .unwrap();
+        assert_eq!(config.bind_addr, "[::1]:0".parse().unwrap());
+        assert_eq!(config.storage_shards.get(), 3);
+        assert_eq!(
+            config.storage_limits,
+            StorageLimits {
+                max_entries: 100_000,
+                max_payload_bytes: 64 * 1024 * 1024
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_bind_override_takes_precedence_over_invalid_shard_override() {
+        for (bind, expected) in [
+            ("invalid-address", ConfigError::InvalidBindAddress),
+            ("0.0.0.0:0", ConfigError::NonLoopbackBindAddress),
+        ] {
+            let bind = Some(OsStr::new(bind));
+            assert_eq!(
+                ServerConfig::from_bind_override(bind).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                ServerConfig::from_overrides(bind, Some(OsStr::new("invalid"))).unwrap_err(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -5,13 +7,16 @@ use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::command::{self, Command};
 use crate::config::ServerConfig;
-use crate::protocol::{Decoder, DecoderLimits, Encoder, Request, Response};
+use crate::protocol::{Decoder, DecoderLimits, Encoder, Response};
+use crate::storage::Store;
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const REQUESTS_PER_YIELD: usize = 32;
 
-/// Serve temporary RESP2 commands on an accepted TCP stream.
+/// Serve ordered RESP2 commands against the server's shared store.
+/// An externally supplied value too large to encode closes the connection on GET.
 ///
 /// The listener should validate the configuration before admitting connections.
 /// A true shutdown value or a closed shutdown channel ends the handler,
@@ -19,18 +24,30 @@ const REQUESTS_PER_YIELD: usize = 32;
 pub async fn handle_connection(
     stream: TcpStream,
     config: ServerConfig,
+    store: Arc<Store>,
     shutdown: watch::Receiver<bool>,
 ) {
+    // Poll shutdown first on every wake, including a contended store lock.
+    // Dropping serve cancels a queued operation but cannot undo an applied one.
     let mut signal = shutdown.clone();
     tokio::select! {
         biased;
 
         _ = signal.wait_for(|stop| *stop) => {}
-        _ = serve(stream, &config, &shutdown) => {}
+        _ = serve(stream, &config, &store, &shutdown) => {}
     }
 }
 
-async fn serve(mut stream: TcpStream, config: &ServerConfig, shutdown: &watch::Receiver<bool>) {
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+async fn serve(
+    mut stream: TcpStream,
+    config: &ServerConfig,
+    store: &Store,
+    shutdown: &watch::Receiver<bool>,
+) {
     let mut decoder = Decoder::default();
     let max_frame_bytes = DecoderLimits::default().max_frame_bytes;
     let encoder = Encoder::default();
@@ -43,7 +60,7 @@ async fn serve(mut stream: TcpStream, config: &ServerConfig, shutdown: &watch::R
 
     loop {
         // The outer select observes shutdown during I/O and scheduler yields.
-        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+        if stopping(shutdown) {
             return;
         }
 
@@ -52,7 +69,13 @@ async fn serve(mut stream: TcpStream, config: &ServerConfig, shutdown: &watch::R
                 // Reads occur only for an incomplete front frame, so any bytes
                 // beyond a completed frame came from the most recent read.
                 first_byte_at = (!input.is_empty()).then_some(last_read_at);
-                (dispatch(request), false)
+                let response = match Command::parse(request) {
+                    // Shutdown may have arrived during a large decode.
+                    Ok(_) if stopping(shutdown) => return,
+                    Ok(command) => command::execute(command, store).await,
+                    Err(error) => Response::error(error.message()),
+                };
+                (response, false)
             }
             Ok(None) if input.len() < max_frame_bytes => {
                 let (started_at, limit) = match first_byte_at {
@@ -115,26 +138,5 @@ async fn serve(mut stream: TcpStream, config: &ServerConfig, shutdown: &watch::R
             processed = 0;
             yield_now().await;
         }
-    }
-}
-
-fn dispatch(request: Request) -> Response {
-    let Some((command, args)) = request.args().split_first() else {
-        return Response::error("ERR empty request");
-    };
-
-    if command.eq_ignore_ascii_case(b"PING") {
-        match args {
-            [] => Response::simple_string("PONG"),
-            [payload] => Response::bulk(payload.clone()),
-            _ => Response::error("ERR wrong number of arguments for PING"),
-        }
-    } else if command.eq_ignore_ascii_case(b"ECHO") {
-        match args {
-            [payload] => Response::bulk(payload.clone()),
-            _ => Response::error("ERR wrong number of arguments for ECHO"),
-        }
-    } else {
-        Response::error("ERR unsupported command")
     }
 }

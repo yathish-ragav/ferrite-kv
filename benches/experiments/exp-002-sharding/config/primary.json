@@ -1,0 +1,24 @@
+{
+  "schema": "exp002-config-v1",
+  "campaign_mode": "primary",
+  "schedule_seed": 200299,
+  "block_seeds": [
+    200201,
+    200202,
+    200203,
+    200204,
+    200205
+  ],
+  "warmup_seconds": 5,
+  "measurement_seconds": 20,
+  "cooldown_seconds": 5,
+  "server_workers": 16,
+  "driver_workers": 4,
+  "resources": {
+    "disk_floor_bytes": 3221225472,
+    "preferred_primary_free_bytes": 10737418240,
+    "planning_evidence_bytes": 262144000,
+    "minimum_available_memory_bytes": null,
+    "sample_interval_seconds": 1
+  }
+}

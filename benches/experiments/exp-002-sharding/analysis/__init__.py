@@ -1,0 +1,5 @@
+"""Read-only EXP-002 descriptive analysis."""
+
+SCHEMA = "exp002-analysis-v1"
+IMPLEMENTATION = 1
+SYNTHETIC_LABEL = "SYNTHETIC TEST DATA — NOT MEASURED PERFORMANCE"

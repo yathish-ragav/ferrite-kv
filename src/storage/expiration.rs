@@ -1,0 +1,208 @@
+use bytes::Bytes;
+
+use super::{Accounting, Entry, ShardState, Store, release};
+
+/// Storage preserves milliseconds, including zero at exact deadline equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ttl {
+    Missing,
+    Permanent,
+    RemainingMillis(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpireError {
+    OutOfRange,
+    ClockUnavailable,
+}
+
+impl std::fmt::Display for ExpireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OutOfRange => "expiration deadline out of range",
+            Self::ClockUnavailable => "expiration clock unavailable",
+        })
+    }
+}
+
+impl std::error::Error for ExpireError {}
+
+/// Links share the normalized map keys and survive bucket relocation.
+pub(super) struct Expiration {
+    pub(super) deadline: i64,
+    pub(super) prev: Bytes,
+    pub(super) next: Bytes,
+}
+
+impl Expiration {
+    pub(super) fn remaining(&self, now: u64) -> Option<u64> {
+        let deadline = u64::try_from(self.deadline).expect("nonnegative Unix deadline");
+        deadline.checked_sub(now)
+    }
+}
+
+impl Entry {
+    pub(super) fn is_live(&self, now: impl FnOnce() -> u64) -> bool {
+        self.expiration
+            .as_ref()
+            .is_none_or(|e| e.remaining(now()).is_some())
+    }
+}
+
+impl ShardState {
+    fn links_mut(&mut self, key: &Bytes) -> &mut Expiration {
+        self.entries
+            .get_mut(key)
+            .and_then(|entry| entry.expiration.as_mut())
+            .expect("linked key has an expiration")
+    }
+
+    fn link(&mut self, key: &[u8], deadline: i64, usage: &mut Accounting) {
+        // Append just before the cursor. For a singleton the two edits
+        // target different fields of the same neighbor.
+        let stored = self
+            .entries
+            .get_key_value(key)
+            .expect("resident under shard lock")
+            .0
+            .clone();
+        let (prev, next) = if let Some(head) = self.cursor.clone() {
+            let tail = self.links_mut(&head).prev.clone();
+            self.links_mut(&tail).next = stored.clone();
+            self.links_mut(&head).prev = stored.clone();
+            (tail, head)
+        } else {
+            self.cursor = Some(stored.clone());
+            (stored.clone(), stored.clone())
+        };
+        let entry = self
+            .entries
+            .get_mut(&stored)
+            .expect("resident under shard lock");
+        entry.expiration = Some(Expiration {
+            deadline,
+            prev,
+            next,
+        });
+        self.volatile = self
+            .volatile
+            .checked_add(1)
+            .expect("bounded by shard length");
+        usage.volatile = usage
+            .volatile
+            .checked_add(1)
+            .expect("bounded by resident count");
+    }
+
+    /// The caller has detached this record from its entry under both guards.
+    pub(super) fn unlink(&mut self, key: &[u8], links: Expiration, usage: &mut Accounting) {
+        self.volatile = self.volatile.checked_sub(1).expect("linked shard member");
+        usage.volatile = usage
+            .volatile
+            .checked_sub(1)
+            .expect("charged volatile resident");
+        if self.volatile == 0 {
+            self.cursor = None;
+            return;
+        }
+        self.links_mut(&links.prev).next = links.next.clone();
+        self.links_mut(&links.next).prev = links.prev;
+        if self.cursor.as_deref() == Some(key) {
+            self.cursor = Some(links.next);
+        }
+    }
+
+    /// Reclaim even an expired resident, counting only a live deletion.
+    pub(super) fn remove_charged(
+        &mut self,
+        key: &[u8],
+        usage: &mut Accounting,
+        now: impl FnOnce() -> u64,
+    ) -> bool {
+        let Some((stored, entry)) = self.entries.remove_entry(key) else {
+            return false;
+        };
+        let live = entry.is_live(now);
+        if let Some(links) = entry.expiration {
+            self.unlink(&stored, links, usage);
+        }
+        usage.entries = usage
+            .entries
+            .checked_sub(1)
+            .expect("removed entry was charged");
+        usage.payload_bytes = release(
+            release(usage.payload_bytes, stored.len()),
+            entry.value.len(),
+        );
+        live
+    }
+
+    pub(super) fn live_count(&self, now: u64) -> usize {
+        let mut count = self.entries.len();
+        let Some(mut key) = self.cursor.as_ref() else {
+            return count;
+        };
+        for _ in 0..self.volatile {
+            let links = self.entries[key]
+                .expiration
+                .as_ref()
+                .expect("linked volatile member");
+            if links.remaining(now).is_none() {
+                count = count.checked_sub(1).expect("expired resident");
+            }
+            key = &links.next;
+        }
+        count
+    }
+}
+
+impl Store {
+    /// Return a live key's remaining time without reclaiming expired residents.
+    pub async fn ttl(&self, key: &[u8]) -> Ttl {
+        let shard = self.shards[self.shard_index(key)].state.lock().await;
+        let Some(entry) = shard.entries.get(key) else {
+            return Ttl::Missing;
+        };
+        match &entry.expiration {
+            None => Ttl::Permanent,
+            Some(links) => links
+                .remaining(self.clock.now_or_floor())
+                .map_or(Ttl::Missing, Ttl::RemainingMillis),
+        }
+    }
+
+    /// Assign seconds from the protected decision, or immediately delete for
+    /// nonpositive seconds. Only a live target yields true.
+    pub async fn expire(&self, key: &[u8], seconds: i64) -> Result<bool, ExpireError> {
+        let duration = if seconds > 0 {
+            seconds.checked_mul(1000).ok_or(ExpireError::OutOfRange)?
+        } else {
+            0
+        };
+        let mut shard = self.shards[self.shard_index(key)].state.lock().await;
+        let mut usage = self.accounting.lock().await;
+        if duration == 0 {
+            return Ok(shard.remove_charged(key, &mut usage, || self.clock.now_or_floor()));
+        }
+
+        // Validate the absolute time even for missing or already expired keys.
+        let now = self.clock.sample().ok_or(ExpireError::ClockUnavailable)?;
+        let deadline = i64::try_from(now)
+            .ok()
+            .and_then(|t| t.checked_add(duration))
+            .ok_or(ExpireError::OutOfRange)?;
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return Ok(false);
+        };
+        if let Some(links) = &mut entry.expiration {
+            if links.remaining(now).is_none() {
+                shard.remove_charged(key, &mut usage, || now);
+                return Ok(false);
+            }
+            links.deadline = deadline;
+        } else {
+            shard.link(key, deadline, &mut usage);
+        }
+        Ok(true)
+    }
+}
