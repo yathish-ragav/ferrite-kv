@@ -276,7 +276,8 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
   binding is rejected until authentication is implemented. Do not expose the
   server directly to the internet; TLS is outside v1 scope.
 - The current server is **not durable**. The AOF and recovery subsystem is
-  still a design obligation, including write ordering and disk failures.
+  under implementation. M4A defines the ordering and failure contract,
+  and M4B supplies the format codec and structural prefix validator.
 - The clock floor is process-local. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
 - The memory limits do not guarantee RSS. Eviction, configurable
@@ -295,7 +296,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | Next: resolve ENG-001 / ADR-006 |
+| M4 — Persistence and recovery | M4A accepted; M4B awaiting review |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
@@ -319,7 +320,7 @@ ferrite-kv/
 │   ├── server/         Listener and connection lifecycle
 │   ├── command/        Typed command parsing and execution
 │   ├── storage/        Shards, admission, expiration and maintenance
-│   ├── persistence/    Reserved for planned AOF and recovery
+│   ├── persistence/    AOF codec and structural prefix validation
 │   ├── config.rs       Validated runtime configuration
 │   └── main.rs         Startup, signal handling and supervision
 ├── tests/              Runtime, TCP and differential verification
@@ -334,7 +335,7 @@ ferrite-kv/
 - [Architecture and concurrency](docs/ARCHITECTURE.md)
 - [RESP2 and commands](docs/PROTOCOL.md)
 - [Expiration and clock semantics](docs/EXPIRATION.md)
-- [Persistence design and open ordering question](docs/PERSISTENCE.md)
+- [Persistence contract and implementation gates](docs/PERSISTENCE.md)
 - [Security and resource limits](docs/SECURITY.md)
 - [Benchmark methodology](docs/BENCHMARKS.md)
 - [Architecture decisions](docs/adr/)

@@ -1,17 +1,19 @@
 # FerriteKV persistence contract
 
-**M4A proposal only.** The accepted M3 executable is in-memory only.
-There is no AOF configuration, persistent store or recovery implementation.
-This document specifies the proposed enabled mode. Disabled remains the
-default and retains the [current architecture](ARCHITECTURE.md).
+**M4A architecture accepted at `7295d7ca253d19cf8d71193af7cabdbb22eee612`.**
+M4B implements the format-1 codec and read-only structural prefix validation,
+with independent implementation review pending. The executable remains
+in-memory only. This contract specifies the future enabled mode. Disabled
+remains the default and retains the [current architecture](ARCHITECTURE.md).
 
 ## Open question for ADR-006
 
 Can one owner guarantee that every logged mutation was admissible, has a
 completion owner and replays in the same order, even across cancellation,
-expiration and disk failure? [Proposed ADR-006](adr/006-persistence-ordering.md)
-traces the existing code, compares alternatives and recommends a bounded
-single coordinator. **ENG-001 remains open pending independent review.**
+expiration and disk failure? [Accepted ADR-006](adr/006-persistence-ordering.md)
+traces the existing code, compares alternatives and selects a bounded
+single coordinator. The ENG-001 design gate is satisfied. Storage and
+runtime evidence remain required.
 
 The contract separates five events for a successful mutation. Losing
 the connection after any of them can leave the client unsure of the result.
@@ -178,7 +180,7 @@ at T = D and expired only at T > D. TTL still rounds half up.
 
 ## File format
 
-Proposed format 1 uses fixed binary framing around **one canonical RESP2
+Format 1 uses fixed binary framing around **one canonical RESP2
 array of bulk strings** per record. All fixed integers are unsigned, big
 endian. Magic strings below are literal ASCII bytes. Use CRC-32C throughout,
 reflected polynomial `0x82F63B78`, initial and final XOR `0xffffffff`,
@@ -226,6 +228,37 @@ credentials produce no record or sequence gap.
 The checks detect many accidental changes. They provide no authentication,
 protection against coordinated replacement of both files, guarantee against
 checksum collisions or proof that an unsynchronized suffix once existed.
+
+### M4B codec boundary
+
+The library exposes the format-1 structures, canonical effects and a
+read-only streaming validator in `src/persistence/`. The format limits
+are fixed independently of configurable network decoder limits. CRC-32C
+uses the fixed Castagnoli polynomial with a compile-time table and has
+no added dependency. Encoders check length and reserve the complete
+output before writing it. Decoded keys and values borrow the record
+buffer, and DEL uses bounded argument references. No raw payload belongs
+in a diagnostic.
+
+The validator takes a reader, a measured file extent and the exact
+metadata bytes. It checks database identity, the synchronized sequence,
+offset and CRC, predecessor chaining and monotone record times bounded
+by the saved floor. The supported offset range ends at `i64::MAX`.
+Short reads and interrupted calls are handled within the measured
+extent. A read error, early EOF or data beyond that extent fails the
+scan. One reusable record buffer is bounded by the format maximum.
+
+At EOF the result is a clean structural prefix or a possible incomplete
+tail. The latter requires every available fixed field, canonical RESP
+header, opcode, bulk terminator, distinct DEL key, deadline constraint
+and available CRC byte to agree with a possible completion of the
+declared size. An impossible prefix or malformed complete record fails.
+The last structurally validated offset is diagnostic. A possible
+incomplete tail conveys no permission for repair. The validator cannot
+establish that a DEL or PEXPIREAT target was live or that a SET fit the
+storage limits. These semantic checks, private replay and physical
+reclamation are M4C work. Exclusive file ownership, repair and the
+recovery barrier are M4D work.
 
 ## File ownership and writes
 
@@ -487,9 +520,9 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A gate.** Independent review must accept or revise the ordering proof,
-time evidence, file format, failure policy and test oracles before ENG-001
-can close. The following dependency order proposes separate increments.
+**M4A gate satisfied.** Independent review approved the ordering proof,
+time evidence, file format, failure policy and test plan. The following
+dependency order governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.
 
@@ -501,12 +534,11 @@ results, independent review and green CI before acceptance.
 | M4E · Runtime integration | Only after D, connect validated opt-in configuration, bounded submission, maintenance, cancellation, supervision and shutdown. Pass loopback ordering, overload and process lifecycle tests in every mode. |
 | M4F · Integrated acceptance | Repeat the full fault matrix across the integrated executable, reconcile model and disk results, document operational recovery, limitations and actual evidence. Keep broader M7 fault campaigns separate. |
 
-### Questions for independent review
+### Remaining implementation questions
 
-- Is serialization of all store reads and writes, including the possible
-  metadata sync on each advancing sample, acceptable for v1? Queue depth
-  and watchdog values are provisional engineering bounds. No performance
-  evidence supports a particular tuning.
+- Measure the cost of serializing store reads and writes and synchronizing
+  metadata on advancing time samples. Queue depth and watchdog values
+  remain provisional engineering bounds. Performance tuning requires evidence.
 - Which local filesystems and safe Rust interfaces can meet the locking,
   path, replacement and synchronization assumptions? Verify the concrete
   allocation and handle-sharing behavior before accepting the storage plan.

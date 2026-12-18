@@ -1,11 +1,13 @@
 # ADR-006 — Persistence ordering and admission
 
-**Proposed for M4A. ENG-001 remains open for independent architectural
-review.** The [persistence contract](../PERSISTENCE.md) specifies this
-proposal. The accepted [M2](../milestones/M2-ACCEPTANCE.md) and
+**Accepted for M4A at `7295d7ca253d19cf8d71193af7cabdbb22eee612`
+following independent architectural review and green CI.** This satisfies
+the ENG-001 architecture gate. Implementation evidence and acceptance
+remain milestone obligations. The [persistence contract](../PERSISTENCE.md)
+specifies the decision. The accepted [M2](../milestones/M2-ACCEPTANCE.md) and
 [M3](../milestones/M3-ACCEPTANCE.md) implementations remain in memory only.
 
-## Decision requested
+## Decision
 
 When persistence is enabled, give one supervised thread exclusive access to
 one private store and its append-only file (AOF). Serialize **all** store
@@ -65,7 +67,7 @@ A lost reply cannot roll it back. See [ADR-001](001-command-boundaries.md),
 
 | Design | What makes it coherent | Cost and decision |
 | --- | --- | --- |
-| Bounded single owner, one transition in flight | All observations and changes have one order. The owner has exclusive use of the prepared buckets, bytes and accounting. Blocking file operations run on that same dedicated thread. | Proposed v1. No reservation ledger, second writer queue or cross-task commit protocol. A slow write, synchronization, large read or cleanup delays later work, including disjoint reads. |
+| Bounded single owner, one transition in flight | All observations and changes have one order. The owner has exclusive use of the prepared buckets, bytes and accounting. Blocking file operations run on that same dedicated thread. | Accepted v1 design. No reservation ledger, second writer queue or cross-task commit protocol. A slow write, synchronization, large read or cleanup delays later work, including disjoint reads. |
 | Concurrent preparation with reservations and a sequenced writer | Reserve entry and byte growth globally, pin affected versions and insertion capacity, fence conflicting readers, cleanup and exact size observations, then finalize in log order. Do not spend pending frees. Release tickets on pre-append failure and transfer irrevocable work to a supervisor. | Could overlap disjoint work. Requires ordered acquisition across batches, timed decisions behind fences, cancellation-safe queues, version and bucket stability, invalidation and failure propagation. Reservations alone protect neither liveness nor publication order. Defer. |
 | Single writer plus a shared read barrier | Acquire exclusive access before the protected decision through application. Every reader and maintenance operation must participate. Release individual storage guards for I/O. | Allows simultaneous reads between writes. Adds barrier fairness, reader clock publication and cancellation coordination while retaining write stalls. Defer unless measurements warrant it. |
 
@@ -75,7 +77,7 @@ Moving just the append onto a blocking pool leaves cancellation and
 completion ownership unresolved. No throughput or latency ranking follows
 from these alternatives.
 
-## Consequences to review
+## Consequences and implementation gates
 
 - In AOF mode the coordinator takes over cancellation responsibility at
   enqueue. A disconnected client may still change state. Acceptance occurs
@@ -90,5 +92,6 @@ from these alternatives.
   over serving an uncertain state. A complete unacknowledged record can
   recover. A lost unsynchronized suffix can include acknowledged deletes.
 - Review the [open questions and gates](../PERSISTENCE.md#review-and-implementation-sequence)
-  before authorizing any production changes. This proposal grants no
-  implementation approval.
+  at each implementation increment. M4B covers the format codec and
+  structural prefix checks. Semantic replay, the file owner and runtime
+  integration have separate acceptance gates.

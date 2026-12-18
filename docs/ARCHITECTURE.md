@@ -14,7 +14,8 @@ data integrity, recoverability, security and measurable performance.
 - Server: TCP connections, networking and connection lifecycle.
 - Command: Command validation, semantics and dispatch.
 - Storage: Key-value state, admission and storage-level expiration. Eviction is planned.
-- Persistence: Planned append-only file operations and recovery.
+- Persistence: Format-1 AOF codec and structural prefix validation. File
+  operations and recovery are planned.
 - Configuration: Runtime configuration and validation.
 - Error: Application and subsystem error handling.
 
@@ -316,9 +317,10 @@ for the accounting workload, repetitions and limitations.
 
 ## Persistence
 
-Mutations will be persisted through an append-only persistence
-subsystem. Persistence ordering, durability policies and recovery
-behavior are documented in PERSISTENCE.md.
+M4A accepted the persistence ordering architecture. M4B provides a
+bounded record codec and read-only structural prefix validator. The
+[contract](PERSISTENCE.md) defines the remaining storage, file ownership,
+recovery and runtime integration gates.
 
 ## Scope
 

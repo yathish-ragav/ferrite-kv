@@ -19,8 +19,8 @@ identify verified implementations, not production releases:
 
 The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
 [M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
-scope and evidence. No experiment, workload, policy, architecture decision
-or production source is changed by this roadmap.
+scope and evidence. M4A architecture was independently accepted at
+`7295d7ca253d19cf8d71193af7cabdbb22eee612` with green CI.
 
 ## Milestones and acceptance gates
 
@@ -33,7 +33,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | M4A proposed, review pending | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | M4A accepted, M4B awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -52,7 +52,7 @@ not wait for the numbered final review.
 
 | Obligation | Current disposition | Closure requirement |
 | --- | --- | --- |
-| ENG-001 / ADR-006 | Open, [proposal](adr/006-persistence-ordering.md) awaiting review | Independently review ordering, admission and recovery before implementing durable writes |
+| ENG-001 / ADR-006 | [Architecture accepted](adr/006-persistence-ordering.md) | Verify implementation of ordering, admission and recovery through the M4 acceptance gates |
 | EXP-002 host qualification | Open; historical FAIL | Independently reviewed, genuinely qualified host and explicit operator approval; see next section |
 | M3 clock and recovery interaction | Open for M4 | Preserve absolute deadline semantics and define restart behavior, including rollback and unavailable clock handling |
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
@@ -62,7 +62,7 @@ not wait for the numbered final review.
 
 ### M4 entry gate — persistence architecture
 
-The proposed [persistence contract](PERSISTENCE.md#open-question-for-adr-006)
+The accepted [persistence contract](PERSISTENCE.md#open-question-for-adr-006)
 and [implementation gates](PERSISTENCE.md#review-and-implementation-sequence)
 address the intended validate → append → apply → reply sequence. Current
 SET does two-stage admission and synchronous application; the first check
@@ -70,7 +70,7 @@ does not reserve capacity through a later asynchronous append. Calling
 the ordinary Store API after appending therefore does not provide a valid
 persistence contract.
 
-Independent M4A review must cover the following areas.
+The accepted M4A design covers the following areas.
 
 - Accepted mutation ordering, admission and fallible allocation across the
   append boundary. An ultimately rejected write must not be logged as an
@@ -91,10 +91,11 @@ Independent M4A review must cover the following areas.
   removals as well as accepted writes; do not depend on nondeterministic
   eviction or expiration timing to reconstruct durable state.
 
-ADR-006 and the revised persistence contract require review before
-production persistence implementation. Decide the least complex coherent
-design with explicit consequences for concurrency and memory. Do not
-assume a global writer must be faster or slower without measurement.
+ADR-006 and the persistence contract passed independent M4A review.
+M4B adds bounded format codecs and structural prefix checks. M4C must
+validate prepared effects and replay against storage state. Later gates
+cover file ownership, durability and serving. Concurrency and memory
+trade-offs remain subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded
 file growth, disk exhaustion and operational limitations in the design.
