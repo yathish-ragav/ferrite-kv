@@ -55,13 +55,14 @@ No synchronous storage lock may be held across an await point.
 
 ### Shutdown
 
-The executable polls the signal and listener futures together. A signal
-sets a shared watch state observed by the listener and all connection
-handlers. Tokio retains notifications received after registration, and
-the watch state stays set even if the listener has yet to poll it. The
-listener stops admitting connections and closes the listening socket
-before waiting for active handlers. Shutdown cancels pending connection
-I/O, so responses already being written may be truncated.
+After a successful bind the executable clones the store handle for one
+maintenance future. It polls the signal, listener and maintenance in that
+priority order. A signal sets a shared watch state observed by the listener,
+maintenance and all connection handlers. Tokio retains notifications received
+after registration, and the watch state stays set even if the listener has
+yet to poll it. The listener stops admitting connections and closes the
+listening socket before waiting for active handlers. Shutdown cancels
+pending connection I/O, so responses already being written may be truncated.
 
 The handler's biased select polls the watch receiver before the entire
 serve loop, including execution. An already true value or channel closure
@@ -76,8 +77,11 @@ completes synchronously, including accounting, before cancellation can take effe
 The listener allows a default 10-second grace period for handlers to
 exit, then aborts and joins any remaining tasks. Tokio cancellation
 requires handlers to yield. The executable logs shutdown initiation and
-completion and waits for listener cleanup before returning. If the
-listener returns first, the signal future is dropped with it.
+completion and waits for listener cleanup before returning. On signal or
+maintenance stop, the executable drops maintenance and its store handle
+before awaiting the listener. Listener return, including failure, or
+cancellation of the parent drops the maintenance future directly. A cycle
+already running finishes synchronously before cancellation can take effect.
 
 The Unix executable shutdown tests require the `kill` utility on `PATH`
 to send signals to the child process.
@@ -191,10 +195,28 @@ M3B implements the storage portion of the [expiration contract](EXPIRATION.md).
 Deadlines are absolute Unix milliseconds. Equality is live. Reads leave
 expired residents charged until removal or replacement. With deadlines,
 DBSIZE traverses all volatile entries and may delay unrelated requests.
-M3C exposes `EXPIRE` and `TTL` through the command and TCP paths. Periodic
-cleanup remains planned for M3D. Until then expired residents depend on
-foreground removal or replacement for reclamation.
+M3C exposes `EXPIRE` and `TTL` through the command and TCP paths.
 The planned eviction design uses approximate memory accounting and sampled LRU.
+
+### Bounded expiration maintenance
+
+The [executable](../src/main.rs) sleeps for 10 ms of Tokio monotonic time
+before the first cycle and after each completed cycle. A true shutdown
+value or closed watch channel takes priority over a ready delay. The driver
+checks again before work. There is no catch-up or detached task.
+
+Library callers can retain one driver from `Store::expiration_maintenance()`
+and call its synchronous [cycle](../src/storage/maintenance.rs) themselves.
+It attempts up to eight distinct consecutive shards, rotating past empty
+and busy shards. Each attempt uses nonblocking acquisition of one shard,
+then accounting only for a nonempty volatile list. With both held, one
+valid storage clock sample governs up to four successive candidates,
+limited by the initial list length. A failed sample skips that shard.
+Live candidates advance the list cursor. Expired candidates use the same
+charged removal as DEL, repairing links and advancing or clearing the cursor.
+The driver publishes resident, payload and volatile totals and releases both
+guards before attempting another shard. See the
+[work bounds](SECURITY.md#library-commands-and-storage).
 
 ### Task #013 concurrency verification
 

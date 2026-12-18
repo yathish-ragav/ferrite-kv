@@ -72,8 +72,10 @@ and value bytes, including expired entries awaiting reclamation.
 Concurrent SET preparation, retained snapshots, buffers, map capacity and
 allocator overhead can raise RSS above this logical payload limit.
 A successful `SET` clears an existing deadline. A rejected overwrite leaves
-the old value and deadline intact. Untouched expired residents remain charged
-until foreground removal or replacement while periodic cleanup is pending.
+the old value and deadline intact. The executable periodically reclaims
+expired residents in bounded cycles. Contention or clock failure can defer
+cleanup indefinitely. Library users can drive cycles with
+`Store::expiration_maintenance()`.
 See the [expiration contract](docs/EXPIRATION.md). A lost reply can leave
 a completed mutation in place.
 
@@ -88,7 +90,7 @@ other commands such as `COMMAND` or `CONFIG` may fail.
 
 ## Planned for v1
 
-The roadmap includes authentication, periodic expiration cleanup, approximate memory
+The roadmap includes authentication, approximate memory
 accounting and sampled LRU eviction, and append-only persistence with
 configurable durability and crash recovery. See the
 [persistence design](docs/PERSISTENCE.md).

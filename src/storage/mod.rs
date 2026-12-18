@@ -9,12 +9,14 @@ use tokio::sync::{Mutex, MutexGuard};
 
 mod clock;
 mod expiration;
+mod maintenance;
 #[cfg(test)]
 mod tests;
 
 use clock::{Clock, StoreClock, SystemClock};
 use expiration::Expiration;
 pub use expiration::{ExpireError, Ttl};
+pub use maintenance::{ExpirationMaintenance, MaintenanceStats};
 
 pub const DEFAULT_SHARD_COUNT: usize = 16;
 pub const MAX_SHARD_COUNT: usize = u64::BITS as usize;

@@ -1,0 +1,84 @@
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::Store;
+
+const SHARDS_PER_CYCLE: usize = 8;
+const CANDIDATES_PER_SHARD: usize = 4;
+
+/// Keep one driver per store across cycles. Scheduling belongs to the caller.
+pub struct ExpirationMaintenance<'a> {
+    store: &'a Store,
+    next_shard: usize,
+}
+
+/// Structural work in one cycle, including unsuccessful lock attempts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceStats {
+    pub shard_attempts: usize,
+    pub accounting_attempts: usize,
+    pub inspected: usize,
+    pub removed: usize,
+}
+
+impl Store {
+    pub fn expiration_maintenance(&self) -> ExpirationMaintenance<'_> {
+        ExpirationMaintenance {
+            store: self,
+            next_shard: 0,
+        }
+    }
+}
+
+impl ExpirationMaintenance<'_> {
+    /// Try at most eight distinct shards and four candidates each. A busy
+    /// shard or accounting lock costs a visit and never queues a waiter.
+    pub fn cycle(&mut self) -> MaintenanceStats {
+        let mut work = MaintenanceStats::default();
+        let shards = &self.store.shards;
+        for _ in 0..SHARDS_PER_CYCLE.min(shards.len()) {
+            let index = self.next_shard;
+            self.next_shard = (index + 1) % shards.len();
+            work.shard_attempts += 1;
+            let Ok(mut shard) = shards[index].state.try_lock() else {
+                continue;
+            };
+            if shard.volatile == 0 {
+                continue;
+            }
+            work.accounting_attempts += 1;
+            let Ok(mut usage) = self.store.accounting.try_lock() else {
+                continue;
+            };
+            let Some(now) = self.store.clock.sample() else {
+                continue;
+            };
+
+            // Fix the bound before unlinking. Each original member can be
+            // inspected at most once, even when only one live key remains.
+            let mut next = *usage;
+            for _ in 0..CANDIDATES_PER_SHARD.min(shard.volatile) {
+                let key = shard.cursor.as_ref().expect("nonempty volatile list");
+                let links = shard.entries[key]
+                    .expiration
+                    .as_ref()
+                    .expect("linked volatile member");
+                work.inspected += 1;
+                if links.remaining(now).is_some() {
+                    shard.cursor = Some(links.next.clone());
+                } else {
+                    // The common unlink advances or clears the cursor.
+                    let key = key.clone();
+                    shard.remove_charged(&key, &mut next, || now);
+                    work.removed += 1;
+                }
+            }
+            *usage = next;
+        }
+        work
+    }
+
+    /// Consume coalesced failures from both foreground commands and cleanup.
+    pub fn take_clock_failure(&self) -> bool {
+        self.store.clock.failed.swap(false, SeqCst)
+    }
+}

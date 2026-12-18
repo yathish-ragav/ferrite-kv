@@ -35,7 +35,7 @@ pub(super) struct Expiration {
 }
 
 impl Expiration {
-    fn remaining(&self, now: u64) -> Option<u64> {
+    pub(super) fn remaining(&self, now: u64) -> Option<u64> {
         let deadline = u64::try_from(self.deadline).expect("nonnegative Unix deadline");
         deadline.checked_sub(now)
     }

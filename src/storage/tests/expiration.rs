@@ -6,6 +6,7 @@ use super::*;
 use Ttl::*;
 
 mod commands;
+mod maintenance;
 
 #[derive(Default)]
 pub(super) struct ManualClock {

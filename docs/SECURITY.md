@@ -66,13 +66,25 @@ Replacements reuse the stored key. Capacity errors contain no input bytes.
 Both ceilings include expired entries until removal or replacement.
 The volatile count tracks residents with deadlines. Expiration links share
 stored key backing and add metadata outside the logical payload charge.
-Expired residents can occupy capacity indefinitely until targeted removal or
-replacement. Periodic cleanup is planned. With volatile entries, DBSIZE can
+Without a maintenance driver, expired residents remain charged until
+foreground removal or replacement. With volatile entries, DBSIZE can
 lock all shards and traverse all volatile residents, delaying other commands.
 EXPIRE validates full signed integer syntax before storage, which checks
 positive deadline arithmetic before mutation. Integer and clock errors are
 static. A failed clock reading can prolong visibility at the last effective
 time and rejects new positive expiration assignments.
+
+Executable maintenance attempts at most eight shards, eight accounting
+locks and eight clock samples per cycle. It inspects at most four candidates
+per shard, 32 total, and removes at most 32 residents. It follows volatile
+links without scanning spare map capacity. These bounds limit structural
+work. Hashing, collisions, deallocation and scheduling can still delay
+other commands and shutdown. Persistent contention or clock failure can
+leave capacity occupied indefinitely. The executable coalesces clock
+failures from commands and maintenance into one flag. After releasing all
+guards it reports a static warning at most once per minute, retaining the
+flag between eligible checks.
+
 SET retains one shard through preparation and the final admission check.
 Different shards can prepare copies concurrently, including writes that
 ultimately lose a race for capacity. The following bounds describe visible
