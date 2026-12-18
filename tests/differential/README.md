@@ -218,3 +218,76 @@ applies to the packaged build.
 - [DEL](https://redis.io/docs/latest/commands/del/), [EXISTS](https://redis.io/docs/latest/commands/exists/), [DBSIZE](https://redis.io/docs/latest/commands/dbsize/), [TYPE](https://redis.io/docs/latest/commands/type/)
 - [Redis 6.0.16 command dispatch and arity source](https://github.com/redis/redis/blob/6.0.16/src/server.c)
 - [Redis 6.0.16 configuration reference](https://github.com/redis/redis/blob/6.0.16/redis.conf)
+
+## M3 expiration correctness
+
+Run the unchanged M2 campaign above and the focused M3 runner against the
+same locked release build. Verify the actual reference executable reports
+Redis 6.0.16 before running either campaign. The expiration runner also
+enforces this version itself. Preserve the Redis symlink invocation path.
+Use a fresh persistent directory outside the repository for M3E evidence.
+For example, from the repository root with the cached dependencies and
+loopback permissions:
+
+```sh
+set -e
+export REDIS_SERVER=/absolute/path/to/redis-server
+cargo build --locked --offline --release
+"$REDIS_SERVER" --version
+python3 -B -m unittest discover -s tests/differential -v
+python3 -OB -m unittest discover -s tests/differential -v
+results_dir=$(mktemp -d ~/Developer/ferrite-evidence/m3e-correctness.XXXXXX)
+for run in 1 2 3; do
+  timeout --kill-after=20s 60s python3 -B tests/differential/redis_compat.py \
+    --ferrite target/release/ferrite-kv --redis "$REDIS_SERVER" \
+    > "$results_dir/m2-run-$run.json"
+done
+cmp "$results_dir/m2-run-1.json" "$results_dir/m2-run-2.json"
+cmp "$results_dir/m2-run-1.json" "$results_dir/m2-run-3.json"
+timeout --kill-after=20s 60s python3 -B tests/differential/redis_expiration.py \
+  --ferrite target/release/ferrite-kv --redis "$REDIS_SERVER" \
+  > "$results_dir/expiration.json"
+```
+
+Retain the executed commands, revision and working-tree status, tool and
+reference versions, executable and harness checksums, original JSON reports
+and a checksum manifest. The M2 reports retain their original aggregate
+and workload digest schema. The expiration report also records every
+compared request and reply frame in base64 and each server's monotonic
+observation bracket. The reference executable's resolved path and digest
+are recorded alongside its invocation name. Review a failed report before
+retrying and retain any failed campaign evidence.
+
+The expiration runner reuses the existing isolated process lifecycle,
+RESP2 parser, connection identity checks and cleanup. A fresh pair performs
+arity and integer grammar checks, missing and permanent states, positive
+assignment, renewal and shortening, plain SET deadline clearing, immediate
+zero and negative deletion, binary keys and values, ordered pipelines and
+cross-connection observations. Positive durations range from 90 to 240
+seconds. Classes A through E retain the M2 definitions. A separate class T
+counts a TTL comparison only when both integer replies independently fall
+within their server's bracket.
+
+For a duration N, sample monotonic time before sending the assignment
+(or its enclosing pipeline) and after receiving the later TTL reply.
+Round elapsed time up to milliseconds and add one millisecond for
+quantization, giving E. Each exact integer reply must lie in
+`[floor((1000*N-E+500)/1000), N]`. A negative elapsed interval or E
+at least the duration is inconclusive and fails the campaign as class E.
+The bracket assumes a stable wall clock relative to monotonic time during
+the observation. The servers need no shared tick or identical TTL result.
+The timestamps serve correctness constraints only.
+
+Intentional compatibility boundaries are described in the
+[expiration contract](../../docs/EXPIRATION.md). The signed multiplication
+and deadline-addition overflow cases and signed extremes stay in
+deterministic FerriteKV tests because historical Redis signed arithmetic
+outside its valid range cannot establish a reference. Exact millisecond
+and rounding boundaries are tested there as well. FerriteKV counts exact
+live DBSIZE while Redis can count expired residents awaiting cleanup.
+The differential uses DBSIZE only in controlled states with far-future
+deadlines or explicitly removed keys. Static FerriteKV error wording,
+its process-local nondecreasing clock floor, excluded command options
+and unsupported commands remain documented differences. The comparisons
+establish finite command correctness evidence on one host and Redis build.
+They make no performance, reclamation latency or clock-jump parity claim.

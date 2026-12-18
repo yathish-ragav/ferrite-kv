@@ -129,7 +129,7 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 
 The roadmap includes authentication
 (`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`.
-Periodic expiration cleanup, eviction, and append-only persistence are also planned.
+Eviction and append-only persistence are also planned.
 
 ## Encoder Response Types
 
@@ -184,3 +184,9 @@ intentional differences. Redis accepts trailing `SET NX` and implements
 `TYPE`, which are outside FerriteKV's M2 command contract. The results
 cover the tested command cases and generated workloads within the limits
 above.
+
+The M3 expiration campaign extends correctness coverage separately with
+Redis 6.0.16. Positive TTL replies are checked against per-server monotonic
+observation brackets. See the [differential guide](../tests/differential/README.md#m3-expiration-correctness)
+and [M3 acceptance record](milestones/M3-ACCEPTANCE.md) for the cases,
+intentional compatibility differences and results.

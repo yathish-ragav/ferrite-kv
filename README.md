@@ -72,10 +72,16 @@ and value bytes, including expired entries awaiting reclamation.
 Concurrent SET preparation, retained snapshots, buffers, map capacity and
 allocator overhead can raise RSS above this logical payload limit.
 A successful `SET` clears an existing deadline. A rejected overwrite leaves
-the old value and deadline intact. The executable periodically reclaims
-expired residents in bounded cycles. Contention or clock failure can defer
-cleanup indefinitely. Library users can drive cycles with
+the old value and deadline intact. Admission can reject writes to unrelated
+keys until expired resident charges are released. The executable periodically
+reclaims expired residents in bounded cycles, sleeping 10 ms after each
+completed cycle and attempting at most eight shards and 32 candidates per
+cycle. Contention, scheduling delays or clock failure can defer cleanup
+indefinitely. Library users can drive cycles with
 `Store::expiration_maintenance()`.
+The per-store effective clock is nondecreasing. A backward wall-clock step
+can prolong a lifetime, and a failed sample rejects new positive assignments
+while existing deadlines use the last effective time.
 See the [expiration contract](docs/EXPIRATION.md). A lost reply can leave
 a completed mutation in place.
 
@@ -101,3 +107,8 @@ The [benchmark guide](docs/BENCHMARKS.md) links to EXP-001, a loopback
 `PING` experiment comparing throughput with and without server-side
 `TCP_NODELAY`. The artifact records the revisions, workload, raw
 measurements, reproduction steps, and limitations.
+M3 expiration correctness checks use deterministic clocks, loopback
+integration and Redis 6.0.16 comparisons. Expiration performance, reclamation
+latency and the cost of exact live DBSIZE remain unmeasured. See the
+[M3 acceptance record](docs/milestones/M3-ACCEPTANCE.md). EXP-002 remains
+an outstanding research obligation.

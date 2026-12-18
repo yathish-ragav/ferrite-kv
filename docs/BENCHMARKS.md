@@ -122,6 +122,14 @@ typed RESP2 comparisons against Redis 6.0.16, including three seeded
 workloads and full final-state checks per run. It provides command
 correctness evidence with no throughput or latency measurements.
 
+### M3 expiration correctness
+
+The [M3 verification](milestones/M3-ACCEPTANCE.md) includes an executable
+reclamation and admission regression and a focused Redis 6.0.16 expiration
+campaign. Monotonic TTL brackets establish correctness under the observed
+conditions. Expiration throughput, command latency, reclamation latency
+and the cost of exact live DBSIZE remain unmeasured.
+
 ## Planned EXP-002 — Storage synchronization
 
 The accepted Task #010 commit `ee85e02` is the historical single-map

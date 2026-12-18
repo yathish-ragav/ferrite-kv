@@ -1,9 +1,10 @@
 # FerriteKV expiration contract
 
-**Accepted M3A implementation contract.** M3B storage and M3C command and
-TCP integration are accepted. M3D maintenance awaits independent engineering
-review. M3E verification remains planned. The first section
-records the accepted M2 foundation.
+**Accepted M3A implementation contract.** M3B storage, M3C command and
+TCP integration and M3D maintenance are accepted. M3E integrated verification
+and its pending review and CI disposition are recorded in
+[M3 acceptance](milestones/M3-ACCEPTANCE.md). The first section records the
+accepted M2 foundation.
 
 ## Accepted M2 foundation
 

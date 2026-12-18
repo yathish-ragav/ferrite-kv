@@ -248,6 +248,75 @@ fn pipelined_responses_remain_ordered() {
 }
 
 #[test]
+fn executable_maintenance_releases_resident_payload_capacity() {
+    let mut server = TestServer::spawn("127.0.0.1:0");
+    let address = server.ready_address();
+    let mut stream = connect(address);
+
+    // Fill the default 64 MiB resident payload limit with 64 pairs of
+    // exactly 1 MiB each. Each value fits the wire bulk limit.
+    let value = vec![b'x'; 1024 * 1024 - 2];
+    for index in 0..64 {
+        let mut frame = format!(
+            "*3\r\n$3\r\nSET\r\n$2\r\n{index:02}\r\n${}\r\n",
+            value.len()
+        )
+        .into_bytes();
+        frame.extend_from_slice(&value);
+        frame.extend_from_slice(b"\r\n");
+        expect_response(&mut stream, &frame, b"+OK\r\n");
+    }
+    let insert = b"*3\r\n$3\r\nSET\r\n$3\r\nnew\r\n$0\r\n\r\n";
+    let rejected = b"-ERR storage payload limit exceeded\r\n";
+    expect_response(&mut stream, insert, rejected);
+    expect_response(
+        &mut stream,
+        b"*3\r\n$6\r\nEXPIRE\r\n$2\r\n00\r\n$1\r\n1\r\n",
+        b":1\r\n",
+    );
+
+    // Observe admission on another connection without touching the
+    // expired resident. Logical expiration alone cannot free this capacity.
+    // The observation deadline bounds the test, not maintenance latency.
+    let mut observer = connect(address);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "maintenance did not release capacity");
+        observer.set_read_timeout(Some(remaining)).unwrap();
+        observer.set_write_timeout(Some(remaining)).unwrap();
+        observer.write_all(insert).unwrap();
+        let mut prefix = [0];
+        observer.read_exact(&mut prefix).unwrap();
+        if prefix[0] == b'+' {
+            let mut tail = [0; 4];
+            observer.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail, b"OK\r\n");
+            break;
+        }
+        assert_eq!(prefix[0], b'-');
+        let mut tail = vec![0; rejected.len() - 1];
+        observer.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, &rejected[1..]);
+        thread::sleep(POLL_INTERVAL);
+    }
+    expect_response(&mut stream, b"*2\r\n$3\r\nTTL\r\n$2\r\n00\r\n", b":-2\r\n");
+    expect_response(&mut stream, b"*2\r\n$3\r\nTTL\r\n$2\r\n01\r\n", b":-1\r\n");
+    expect_response(
+        &mut stream,
+        b"*2\r\n$3\r\nGET\r\n$3\r\nnew\r\n",
+        b"$0\r\n\r\n",
+    );
+    expect_response(&mut stream, b"*1\r\n$6\r\nDBSIZE\r\n", b":64\r\n");
+    #[cfg(unix)]
+    {
+        server.send_signal("-TERM");
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_clean_shutdown(&mut server, "SIGTERM");
+    }
+}
+
+#[test]
 fn rejects_malformed_bind_configuration() {
     expect_startup_error(
         "invalid-address",

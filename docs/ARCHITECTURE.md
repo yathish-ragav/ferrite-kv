@@ -325,8 +325,8 @@ behavior are documented in PERSISTENCE.md.
 FerriteKV v1 is single-node.
 
 The current executable serves nine commands over loopback TCP, including
-`EXPIRE` and `TTL`. Authentication, persistence, periodic expiration cleanup
-and eviction are planned.
+`EXPIRE` and `TTL`, with periodic bounded expiration cleanup. Authentication,
+persistence and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis
