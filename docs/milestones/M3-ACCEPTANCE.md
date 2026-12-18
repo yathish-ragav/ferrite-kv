@@ -2,8 +2,12 @@
 
 ## Disposition
 
-**M3E local verification complete. Final M3 acceptance is pending independent
-engineering review and green GitHub Actions for this increment.** M3A–M3D
+**M3 is functionally accepted.** M3E passed independent engineering
+review and GitHub Actions at revision
+`7a0fafbaf546cdca7d5f881565f1068166f464aa`,
+identified by the `m3-functional-baseline` tag.
+This acceptance does not establish production readiness or experimental
+host qualification. M3A–M3D
 have been independently accepted, including green M3D CI. The verification
 found a gap in executable reclamation coverage and added one integration
 regression. No concrete defect in the accepted production implementation
@@ -205,6 +209,6 @@ brackets. Historical artifacts were left in place.
   public primary reporting remain disabled. No timed campaign or readiness
   rehearsal, experimental authorization or performance ranking is part of M3E.
 
-M3E is ready for independent engineering review and CI. Final milestone
-acceptance requires both. Further implementation requires separate milestone
-authorization.
+M3 functional acceptance is complete. Further implementation requires
+separate milestone authorization. EXP-002 research qualification remains
+outstanding.

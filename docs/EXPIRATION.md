@@ -2,7 +2,7 @@
 
 **Accepted M3A implementation contract.** M3B storage, M3C command and
 TCP integration and M3D maintenance are accepted. M3E integrated verification
-and its pending review and CI disposition are recorded in
+and final functional acceptance are recorded in
 [M3 acceptance](milestones/M3-ACCEPTANCE.md). The first section records the
 accepted M2 foundation.
 
