@@ -113,7 +113,8 @@ two new tests already in `adversarial::`. The concurrent histories sample
 runtime schedules. Manual polling establishes specific lock waits but
 does not measure how often they occur. Neither campaign covers all
 interleavings, proves liveness, measures physical memory or resolves
-[ENG-001](PERSISTENCE.md#open-question-for-adr-006). EXP-002 remains planned.
+[ENG-001](PERSISTENCE.md#open-question-for-adr-006). EXP-002 was subsequently
+implemented and its first genuine pilot failed qualification; see below.
 
 ### Task #016 Redis differential correctness
 
@@ -130,7 +131,7 @@ campaign. Monotonic TTL brackets establish correctness under the observed
 conditions. Expiration throughput, command latency, reclamation latency
 and the cost of exact live DBSIZE remain unmeasured.
 
-## Planned EXP-002 — Storage synchronization
+## EXP-002 — Storage synchronization (qualification outstanding)
 
 The accepted Task #010 commit `ee85e02` is the historical single-map
 library storage reference. Task #011 (`14d315a`) added typed command
@@ -166,9 +167,22 @@ boundary.
 - End-to-end TCP runs include sockets, decoding, parsing, execution,
   encoding and response delivery. Record client behavior and pipeline depth.
 
-EXP-002 remains unexecuted. Selector verification establishes no shard-count
-performance ranking. [ENG-001](PERSISTENCE.md#open-question-for-adr-006)
-remains open for M4.
+The [frozen EXP-002 study](../benches/experiments/exp-002-sharding/README.md)
+has an implemented driver, supervisor and evidence pipeline. Its first
+genuine 14-run pilot failed qualification: measurement-window stability,
+thermal throttling and cooldown recovery remain unresolved. ENG-015
+corrected prospective thermal evidence reduction and ENG-016 introduced
+bounded post-preparation and launch readiness. Subsequent host readiness
+rehearsals did not establish admission or sustained workload feasibility.
+No primary campaign has run. Primary execution and public primary
+reporting remain disabled.
+
+Selector, correctness and readiness verification establish no shard-count
+performance ranking. Preserve the frozen M2 baseline and historical FAIL
+evidence; do not replace these with measurements from later production
+revisions. See the [research obligation and return gates](ROADMAP.md#exp-002-research-obligation)
+and [methodology](../benches/experiments/exp-002-sharding/METHODOLOGY.md).
+[ENG-001](PERSISTENCE.md#open-question-for-adr-006) remains open for M4.
 
 ## Planned workloads
 

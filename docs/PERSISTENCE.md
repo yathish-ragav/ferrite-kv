@@ -2,9 +2,13 @@
 
 ## Persistence Model
 
-FerriteKV v1 uses an append-only file (AOF) for mutation persistence.
+The planned v1 persistence subsystem uses an append-only file (AOF)
+for mutation persistence. The current accepted M3 server is in-memory
+only; it does not persist or recover mutations.
 
-AOF records use RESP-encoded mutation commands.
+The existing design targets RESP-encoded mutation records. M4A must
+resolve their canonical encoding, replay semantics and corruption-detection
+strategy as part of the persistence architecture, before implementation.
 
 ## Mutation Ordering
 
