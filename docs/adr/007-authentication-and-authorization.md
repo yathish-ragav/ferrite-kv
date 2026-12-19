@@ -1,10 +1,11 @@
 # ADR-007 — Authentication and authorization
 
-**Proposed for M5A. Independent review pending.** The
-[security contract](../SECURITY.md) defines the wire behavior, limits,
-operator obligations and tests. The [roadmap](../ROADMAP.md#m5-security-gates)
-separates approval of the design from permission to implement it. The
-accepted server still provides unauthenticated loopback access only.
+**M5A accepted** at `c104f65abbc794d611070b32611910af2db6b0f3`
+with CI #52. **M5B implementation pending independent engineering review
+and CI.** The [security contract](../SECURITY.md) defines the wire behavior,
+limits, operator obligations and tests. The
+[roadmap](../ROADMAP.md#m5-security-gates) separates approval of the design
+from permission to implement later increments.
 
 ## Decision
 
@@ -63,7 +64,7 @@ startup paths and one ordered request loop.
 | --- | --- |
 | One private file with a fixed-width generated password | Avoid secrets in process arguments and inherited server environment. An inherited descriptor would complicate launcher ownership. A file requires trusted permissions, local provisioning and restart for rotation. Its fixed public width supports common text clients and equal-length comparison. It excludes arbitrary existing passwords. |
 | Keep the configured bytes in one private allocation | No per-request file access or extra retained copies. A slow password hash would need a bounded CPU queue, cancellation policy and separate review. This design requires a random machine secret. It provides no protection from process-memory or secret-file disclosure. |
-| Reviewed equality primitive | Prefer the safe API of [subtle](https://docs.rs/subtle/latest/subtle/trait.ConstantTimeEq.html) for equal-size inputs over ordinary equality, a handwritten loop or a general crypto stack. The dependency is a candidate only. Review the exact source, compiler assumptions, features, unsafe internals and advisories before approval. Block implementation if no acceptable primitive is available. |
+| Reviewed equality primitive | Prefer the safe API of [subtle](https://docs.rs/subtle/latest/subtle/trait.ConstantTimeEq.html) for equal-size inputs over ordinary equality, a handwritten loop or a general crypto stack. The dependency proposal for subtle 2.6.1 with default features disabled has independent approval. See the [recorded decision](../SECURITY.md#m5b-dependency-decision) for the exact approved call path and residual limitations. |
 | Per-handler state and counters | A flag on the shared store or owner would authenticate unrelated clients. Peer-address caches conflate clients and need eviction. Fixed counters and a monotonic deadline need no shared registry. Reconnects bypass local budgets, so operators still need network controls. |
 | One gate before routing | Separate checks in two executors can drift. A local typed path avoids changing the persistent command vocabulary. Keeping the public parser unchanged means embedders must deliberately select secure serving. |
 | Loopback by default, restricted external opt-in later | Password presence alone cannot establish a safe network. Wildcards widen exposure when interfaces change. An explicit private address, separate switch and verified actual endpoint narrow operator mistakes. Remaining loopback-only is the fallback if review cannot establish safe deployment. |

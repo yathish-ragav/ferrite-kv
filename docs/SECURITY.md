@@ -1,11 +1,14 @@
 # FerriteKV Security
 
-**M5A proposal for independent architectural review.** This document is
-the proposed normative M5 contract. [ADR-007](adr/007-authentication-and-authorization.md)
-explains the choices. [M5 gates](ROADMAP.md#m5-security-gates) require
-separate approval for every later increment. No M5 setting, command or
-external bind is available in the accepted binary. In particular, setting
-a proposed password variable on M4 provides **no protection**.
+**M5A accepted at `c104f65abbc794d611070b32611910af2db6b0f3` with CI #52.
+M5B loopback authentication is implemented and awaits independent engineering
+review and CI.** This document retains the accepted normative M5 contract.
+[ADR-007](adr/007-authentication-and-authorization.md) explains the choices.
+[M5 gates](ROADMAP.md#m5-security-gates) require separate approval for later
+increments. M5B implements AUTH, QUIT and the credential-file policy below.
+The accepted M4 binary provides no protection from a password setting.
+M5C operational metadata, M5D external exposure and M5E integrated acceptance
+remain separately gated.
 
 ## Accepted M4 behavior
 
@@ -184,6 +187,10 @@ records as fallible even where ownership is trusted.
 
 ## Proposed M5 contract
 
+The M5A design is accepted. The startup, framing, authorization, AUTH and
+QUIT requirements are implemented in M5B. The later-gated provisions below
+remain the design contract for their respective increments.
+
 The requirements below apply to the executable and its secure serving
 path. With the password disabled, retain the nine existing commands,
 their errors and ordinary unauthenticated loopback behavior. With a
@@ -253,11 +260,23 @@ presence of a password in a client tool.
    read access and cannot start an owner or listener. Blocking kernel
    calls may delay exit.
 
+#### Provisioning and operation
+
+Use a dedicated service-owned 0700 directory outside the AOF and offline
+repair trees. Provision a service-owned single-link 0600 file with 32 random
+bytes from an OS cryptographic generator encoded as exactly 64 lowercase
+hex characters and no trailing newline. Set `FERRITE_PASSWORD_FILE` to
+its absolute native path and restart to rotate it. Keep the launcher
+configured to require that setting whenever authentication is expected.
+The loader opens read-only and does not change the credential file or
+directory. It does not initiate a persistence owner while validating the file.
+Clients use password-only RESP2 AUTH on each new socket. Keep credentials
+out of shell history, process arguments, application data and diagnostics.
+
 ### Binding policy
 
-M5A changes no code. Keep all server listeners loopback-only through
-M5C. From M5B reject any presence of the reserved exposure switch until
-the M5D gate permits it.
+M5B keeps all server listeners loopback-only and rejects any presence of
+the reserved exposure switch. This restriction applies through M5C.
 The following is the proposed **M5D** executable policy, contingent on
 separate approval. Continue accepting numeric socket addresses only.
 Treat the IP family literally. Loopback means IPv4 127/8 or IPv6 `::1`.
@@ -500,24 +519,115 @@ repair permission, acknowledgment or durability guarantee.
   connection-local without per-attempt logging. Permit only static security
   categories and existing safe operational fields such as validated
   addresses, numeric limits and replay offsets.
-- Today's Decoder, Request, Command and Response derive Debug over
-  payloads. Decoder can already hold the password in a **partial** frame.
-  Replace payload-bearing debug output on this path with fixed summaries,
-  including nested and alternate formatting. Never trace buffers or format
-  client-derived errors. Review listener join errors, panic hooks, startup
+- Decoder can hold a password in a **partial** frame. M5B replaces Debug
+  implementations on Decoder, Request, Command and Response with fixed
+  redaction summaries, including nested and alternate formatting. Never trace
+  buffers or format client-derived errors. Review listener join errors, panic hooks, startup
   stderr and all log levels. Existing authorized ECHO, PING, GET and SET
   still transport arbitrary application bytes. Clients must never reuse
   a password as data. The guarantee covers information flowing from the
   auth path. Independent application data can contain the same bytes.
-- [Cargo.toml](../Cargo.toml) uses bytes, Tokio, tracing, tracing-subscriber
-  and GNU/Linux nix. [CI](../.github/workflows/ci.yml) runs locked Rust
-  checks and real ext4 fixtures. It does not audit dependencies or prove
-  side-channel resistance. No dependency or unsafe Rust is authorized by
-  this proposal. Before M5B implementation review the exact proposed
-  primitive, lockfile delta, provenance, license, maintenance, RustSec
-  advisories, default features, transitive code, unsafe internals, build
-  scripts and target support. Minimize features and record the decision.
-  No custom comparator if review fails.
+- [Cargo.toml](../Cargo.toml) uses bytes, Tokio, tracing, tracing-subscriber,
+  GNU/Linux nix and the approved equality dependency described below.
+  [CI](../.github/workflows/ci.yml) runs locked Rust checks and real ext4
+  fixtures. It does not audit dependencies or prove side-channel resistance.
+
+### M5B dependency decision
+
+Independent engineering approval precedes M5B adoption of
+`subtle = { version = "=2.6.1", default-features = false }`.
+The resolved registry SHA-256 checksum is
+`13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292`.
+The lockfile adds only the FerriteKV dependency edge and the subtle package
+record. No other version changes or transitive packages are required.
+`cargo tree --locked -e features -i subtle` shows no subtle features enabled.
+The crate has no build script. Tokio's existing `test-util` feature is enabled
+only as a development dependency for deterministic monotonic-time tests.
+
+The approved use is limited to the private credential type in
+[`src/config/security.rs`](../src/config/security.rs). A public candidate
+length check admits exactly 64 bytes to the equal-length slice
+`ConstantTimeEq` primitive. Only its final Choice is converted to bool.
+No candidate alphabet-dependent shortcut, hand-written comparator,
+conditional selection or construction of arbitrary Choices is used.
+
+- [Upstream issue #155](https://github.com/dalek-cryptography/subtle/issues/155)
+  describes an invalid enum discriminant possible with arbitrary Choice
+  construction and the `Ordering::conditional_select` implementation.
+  Those APIs are outside the approved call path. The dependency still
+  contains unsafe code and this restricted use does not establish global
+  soundness of the crate.
+- [Upstream issue #156](https://github.com/dalek-cryptography/subtle/issues/156)
+  describes possible compiler optimization of the comparison's accumulated
+  data dependency. Default features are disabled, so the library's
+  volatile-read optimization barrier is used. The integrated release path
+  was inspected as recorded below. Compiler,
+  architecture and microarchitectural effects remain possible; neither
+  source review nor disassembly proves general constant-time behavior.
+- The crate is BSD-3-Clause licensed. Source redistributions must retain
+  the copyright, conditions and disclaimer. Binary redistributions
+  must reproduce them in accompanying materials. The endorsement condition
+  also applies. See [THIRD-PARTY-NOTICES](../THIRD-PARTY-NOTICES.md) for
+  the full required notice. Include that notice with binary distributions.
+
+### M5B local verification evidence
+
+Local locked checks passed on the GNU/Linux x86-64 host using real ext4
+fixtures under `/tmp`. The complete suite retains 291 baseline tests and
+adds 30 regressions (255 library, 7 executable-unit, 32 server-runtime and
+27 TCP tests, 321 total). Child-process fixtures use two Tokio runtime
+workers to bound concurrent test resource use. The initial full run
+encountered four process-test readiness/shutdown failures under concurrent
+startup load; the full suite passed after bounding workers and avoiding
+blocking loader scheduling in disabled mode. The sandbox's UID mapping
+also required host execution for real ownership checks. The CI ext4
+fixture and M4 watchdog, corruption, repair and cancellation tests are
+retained.
+
+| Matrix | M5B test evidence |
+| --- | --- |
+| S1–S3 | Descriptor-walk and bounded-read tests, injected ownership mismatch and distinct opened inode, file modes/links/overlap, startup rejection with empty and populated AOF directories, fixed diagnostics, redacted formatting and trace-log sentinels |
+| S4–S5 | Fixed-width comparison counter, binary candidates and precedence on memory/always/everysec/never; test-only executor and queue counters show zero entry on denials and connection commands |
+| S6–S8 | TCP split and coalesced pipelines, isolated sockets, repeat AUTH revocation and QUIT closure, rotation and two reopens, exact attempt/denial and framing thresholds across all four backends |
+| S9 | Controlled monotonic tests at deadline equality, before deadline, trickle, blocked success write, earlier idle/assembly/write limits, stop/watch closure and permit reuse |
+| S10–S11 | Held shared shard/accounting guards, full 16-slot FIFO with authenticated backpressure and cancellation, isolated owner clock and bytes before one canonical SET under each persistence policy, equality expiration and repeated recovery |
+| S13 | Requested/actual endpoint tables and mismatched prebound loopback listener, reserved-switch rejection and authenticated recovery/bind failure fixtures |
+| S14 | Pinned Redis and redis-cli AUTH/QUIT correctness fixtures below |
+
+The optimized executable built with rustc
+`1.100.1 (20ddd0171 2026-11-25)`, LLVM 23.1.5,
+`x86_64-unknown-linux-gnu`, SHA-256
+`b25a1202ffcdf124f6f4e144bde493c8b3aeabbdb3c91d33b5dca788e84c2698`.
+Inspection of the integrated executable with `nm`, `objdump` and
+`readelf` identified `Session::classify` calling `Credential::matches`.
+The comparator at virtual offset `0x1672b0` tests the public length against
+64. Its loop loads both bytes at each index, uses `sete`, calls the
+subtle optimization barrier, ANDs the result into the accumulator and
+branches only on the index reaching 64. Relocation inspection resolves
+the indirect call to `subtle::black_box` at `0x1709a0`, which stores and
+loads one byte. The accumulator passes through that barrier and the final
+boolean controls the caller's branch. No mismatch-dependent early exit
+appeared in this specific release path. Address and hash evidence applies
+to this local release only. Issue #156 remains a compiler and timing
+limitation.
+
+The following local commands completed successfully on the implementation
+under review.
+
+- `cargo fmt --all`
+- `cargo fmt --all --check`
+- `cargo check --locked --all-targets`
+- `cargo test --locked` (321 passed)
+- `cargo clippy --locked --all-targets -- -D warnings`
+- `cargo build --locked --release`
+- `git diff --check`
+
+The unsupported-platform rejection test is conditional and has not been
+executed on another OS. Unprivileged ownership tests inject the wrong UID
+in entry metadata; they do not change a live file to another UID. A
+device node rejection is exercised through the private-path boundary.
+Bind-mount aliases and concurrent changes remain excluded deployment
+conditions. Independent engineering review and CI for M5B remain pending.
 
 ## Redis 6.0.16 compatibility evidence
 
@@ -571,9 +681,40 @@ on fresh sockets too. No M5 implementation or benchmark was run.
   never throughput or end-to-end benchmark certification. Avoid real
   credentials in tool arguments, environment captures and shell history.
 
+### M5B AUTH/QUIT client fixture
+
+The bounded [client correctness fixture](../tests/differential/redis_authentication.py)
+uses the pinned Redis 6.0.16 build `d6ed09173b889769` and matching
+redis-cli 6.0.16. The Redis server executable SHA-256 is
+`863e4221e24830415c0e1d052a254e0bdb57a61425d9dcbd5f1b71997dfecd1a`
+and redis-cli SHA-256 is
+`3577d41f5de7ff2dfd10431c365b920d4a445b34133cfd89f810f3387f7e9542`.
+The local fixture passed on the reference in disabled and required mode,
+and all eight FerriteKV backend/mode combinations. It uses fresh,
+disposable generated credentials in private files and client environment,
+isolated Unix sockets for the reference with TCP off and ephemeral
+loopback for FerriteKV. It checks CLI stdout/stderr separately from exit
+status, raw AUTH/QUIT responses, reconnect and the deliberate close on
+failed repeat AUTH. Redis-cli 6.0.16 emits the generic
+`Warning: AUTH failed` diagnostic and can exit zero after a rejected login.
+No credential-bearing raw reports or timed workloads are produced.
+
+Run the fixture with the paths of the pinned reference package executables
+and the locked FerriteKV release. The root must be supported private ext4
+storage. By default the fixture creates a private directory under /tmp.
+
+```sh
+python3 -B tests/differential/redis_authentication.py \
+  --ferrite target/release/ferrite-kv \
+  --redis-server /path/to/redis-server \
+  --redis-cli /path/to/redis-cli
+```
+
 ## Deterministic regression matrix
 
-These are **future acceptance tests**. Use fixed synthetic fixtures,
+This matrix governs M5 acceptance. M5B implements applicable S1–S11,
+loopback-only S13 and the AUTH/QUIT part of S14. M5C–M5E retain their
+separate acceptance requirements. Use fixed synthetic fixtures,
 controlled monotonic and storage clocks, manual polls, paused owners,
 barriers and bounded waits. Use real ephemeral loopback TCP sockets
 for network integration and private supported ext4 fixtures for AOF.
@@ -601,10 +742,9 @@ test-only hooks out of production.
 
 ## Open review questions and limitations
 
-- Accept the fixed-width generated credential and initial GNU/Linux-only
-  loader, or require a separately reviewed portable secret source before
-  broadening platform support? Which exact primitive release and feature
-  set pass review? No approval is assumed.
+- The fixed-width generated credential, initial GNU/Linux-only loader
+  and exact equality dependency have independent design/dependency approval.
+  Portable credential provisioning remains outside M5B.
 - Are the pending budgets and deliberate failed-repeat disconnect suitable
   for the supported clients? Verify with the matrix before acceptance.
   Network-wide rate controls and host isolation remain operator duties.

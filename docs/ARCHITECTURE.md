@@ -30,8 +30,9 @@ from the OS. Startup validates the bind override first, then the optional
 matching `[1-9][0-9]*` with numeric values from 1 through 64, including
 non-powers of two. It defaults to 16 when absent. Invalid configuration
 exits with status 1 and a static diagnostic on stderr before allocating the
-store, registering shutdown signals or binding. Signal registration and
-bind failures also report an error on stderr and exit with status 1.
+store or binding. Security validation uses a blocking read-only loader
+after registering shutdown signals and before constructing a store or owner.
+Signal registration and bind failures also report an error on stderr and exit with status 1.
 
 With all [AOF overrides](PERSISTENCE.md#m4e-runtime-integration) absent,
 the executable constructs one `Arc<Store>` from
@@ -98,7 +99,14 @@ releases its admission permit and logs a warning while the listener
 continues accepting connections.
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
-Each complete frame passes through the [typed command path](PROTOCOL.md#supported-commands).
+Each complete frame enters the shared [authorization gate](SECURITY.md#authorization-and-reply-precedence).
+The gate handles AUTH and QUIT locally and delegates only authorized
+ordinary requests to the [typed command path](PROTOCOL.md#supported-commands).
+The listener captures the monotonic accept time before spawning the handler.
+Pending sessions use 4096-byte frames, 1024-byte bulks and a 15-second
+absolute deadline through the full login reply. At the successful write
+boundary, the decoder switches to ordinary limits while preserving the suffix
+and its first-byte time. The same shutdown watch covers both paths.
 Bulk arguments and replies are binary-safe. The handler drains complete
 buffered requests before reading again. EOF discards an incomplete tail.
 
@@ -335,8 +343,9 @@ executable registers signals before starting recovery. It binds only after
 the owner reports readiness. Handlers use the same decoder, parser and
 encoder. All seven store commands transfer to the owner through one FIFO
 with 16 total queued and executing turns. The owner schedules expiration
-and synchronization between turns. Only PING, ECHO and parsing remain
-local. A dropped handler can cancel admission until insertion. The owner
+and synchronization between turns. PING, ECHO and parsing remain local as before. AUTH, QUIT and pending
+denials are handled before either executor or FIFO admission. The private
+credential policy stays with serving tasks, outside owner configuration. A dropped handler can cancel admission until insertion. The owner
 then retains responsibility through completion or service failure.
 
 A signal or listener exit cuts off admission, wakes waiters and starts
@@ -348,9 +357,10 @@ listener and connections, abandons queued work and exits unsuccessfully.
 
 FerriteKV v1 is single-node.
 
-The current executable serves nine commands over loopback TCP, including
-`EXPIRE` and `TTL`, with periodic bounded expiration cleanup. Authentication
-and eviction are planned.
+The current executable serves nine storage/ordinary commands and the two
+connection commands AUTH and QUIT over loopback TCP, with periodic bounded
+expiration cleanup. M5B authentication awaits independent review. Eviction
+and operational metadata are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

@@ -6,10 +6,10 @@ const SET: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n\0\xff\r\n\r\n";
 const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
 const SIZE: &[u8] = b"*1\r\n$6\r\nDBSIZE\r\n";
 
-struct Database(PathBuf);
+pub(super) struct Database(pub(super) PathBuf);
 
 impl Database {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::var_os("FERRITE_TEST_EXT4_ROOT")
             .map(PathBuf::from)

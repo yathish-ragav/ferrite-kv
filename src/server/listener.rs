@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{ConfigError, ServerConfig};
@@ -18,7 +18,9 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 
     let listener = TcpListener::bind(config.bind_addr).await?;
 
-    info!(address = %listener.local_addr()?, "TCP listener bound");
+    let address = listener.local_addr()?;
+    validate_actual(config.bind_addr, address)?;
+    info!(%address, "TCP listener bound");
 
     Ok(listener)
 }
@@ -37,21 +39,47 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 pub async fn run<F, Fut>(
     listener: TcpListener,
     config: ServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     handler: F,
 ) -> Result<(), FerriteError>
 where
     F: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    config.validate().map_err(FerriteError::Configuration)?;
+    run_with_accept_time(listener, config, shutdown, move |stream, peer, _| {
+        handler(stream, peer)
+    })
+    .await
+}
 
-    let local_addr = listener.local_addr()?;
-    if !local_addr.ip().is_loopback() {
-        return Err(FerriteError::Configuration(
-            ConfigError::NonLoopbackBindAddress,
-        ));
+fn validate_actual(requested: SocketAddr, actual: SocketAddr) -> Result<(), ConfigError> {
+    if !actual.ip().is_loopback() {
+        return Err(ConfigError::NonLoopbackBindAddress);
     }
+    let mut expected = requested;
+    if expected.port() == 0 {
+        expected.set_port(actual.port());
+    }
+    if expected != actual || actual.port() == 0 {
+        return Err(ConfigError::InvalidSecurity);
+    }
+    Ok(())
+}
+
+/// Loopback accept loop with the accept timestamp captured before task scheduling.
+pub async fn run_with_accept_time<F, Fut>(
+    listener: TcpListener,
+    config: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    handler: F,
+) -> Result<(), FerriteError>
+where
+    F: Fn(TcpStream, SocketAddr, Instant) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    config.validate()?;
+    let local_addr = listener.local_addr()?;
+    validate_actual(config.bind_addr, local_addr)?;
 
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let handler = Arc::new(handler);
@@ -83,7 +111,7 @@ where
 
             completed = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(join_error)) = completed {
-                    warn!(%join_error, "connection task failed");
+                    warn!(panicked = join_error.is_panic(), "connection task failed");
                 }
 
                 continue;
@@ -119,6 +147,7 @@ where
 
         match accepted {
             Ok((stream, peer_addr)) => {
+                let accepted_at = Instant::now();
                 if let Err(error) = stream.set_nodelay(true) {
                     warn!(%peer_addr, %error, "failed to enable TCP_NODELAY; closing connection");
                     continue;
@@ -131,7 +160,7 @@ where
                     // The permit remains alive for the entire handler lifetime.
                     let _permit = permit;
 
-                    handler(stream, peer_addr).await;
+                    handler(stream, peer_addr, accepted_at).await;
 
                     debug!(%peer_addr, "connection handler finished");
                 });
@@ -163,7 +192,10 @@ where
     let graceful_result = timeout(config.shutdown_grace_period, async {
         while let Some(result) = connections.join_next().await {
             if let Err(join_error) = result {
-                warn!(%join_error, "connection task failed during shutdown");
+                warn!(
+                    panicked = join_error.is_panic(),
+                    "connection task failed during shutdown"
+                );
             }
         }
     })
@@ -184,7 +216,7 @@ where
                 && !join_error.is_cancelled()
             {
                 warn!(
-                    %join_error,
+                    panicked = join_error.is_panic(),
                     "connection task failed during forced shutdown"
                 );
             }
@@ -625,5 +657,74 @@ mod tests {
             handler_dropped.load(Ordering::SeqCst),
             "active connection handler was not cancelled"
         );
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn actual_endpoint_matches_only_requested_loopback_family_ip_scope_and_port() {
+        for (requested, actual, allowed) in [
+            ("127.0.0.1:0", "127.0.0.1:1234", true),
+            ("127.2.3.4:42", "127.2.3.4:42", true),
+            ("127.0.0.1:42", "127.0.0.1:43", false),
+            ("127.0.0.1:0", "127.0.0.2:42", false),
+            ("127.0.0.1:0", "[::1]:42", false),
+            ("[::1]:0", "[::1]:42", true),
+            ("[::1%1]:42", "[::1]:42", false),
+            ("[::1]:0", "[::ffff:127.0.0.1]:42", false),
+            ("127.0.0.1:0", "0.0.0.0:42", false),
+            ("127.0.0.1:0", "127.0.0.1:0", false),
+        ] {
+            assert_eq!(
+                validate_actual(requested.parse().unwrap(), actual.parse().unwrap()).is_ok(),
+                allowed
+            );
+        }
+        for address in [
+            "0.0.0.0:0",
+            "10.0.0.1:1",
+            "8.8.8.8:1",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "[::]:0",
+            "[::ffff:127.0.0.1]:1",
+            "[fc00::1]:1",
+            "[fe80::1%1]:1",
+            "[ff02::1]:1",
+        ] {
+            assert_eq!(
+                ServerConfig::from_bind_override(Some(std::ffi::OsStr::new(address))).unwrap_err(),
+                ConfigError::NonLoopbackBindAddress
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supplied_loopback_listener_with_wrong_port_is_rejected_before_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual = listener.local_addr().unwrap();
+        let config = ServerConfig {
+            bind_addr: SocketAddr::from((
+                [127, 0, 0, 1],
+                if actual.port() == 42 { 43 } else { 42 },
+            )),
+            ..ServerConfig::default()
+        };
+        let (_stop, receiver) = watch::channel(false);
+        let result = timeout(
+            Duration::from_secs(1),
+            run(listener, config, receiver, |_, _| async {
+                panic!("mismatched listener dispatched")
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(FerriteError::Configuration(ConfigError::InvalidSecurity))
+        ));
     }
 }

@@ -10,7 +10,7 @@ use super::{
     listener,
 };
 use crate::{
-    config::{PersistenceConfig, ServerConfig},
+    config::{PersistenceConfig, SecurityPolicy, ServerConfig},
     error::FerriteError,
     persistence::{owner::Error, runtime::Queue},
 };
@@ -38,6 +38,16 @@ pub async fn run(
     settings: PersistenceConfig,
     signal: impl Future<Output = &'static str>,
 ) -> Result<(), FerriteError> {
+    run_with_policy(config, settings, signal, SecurityPolicy::default()).await
+}
+
+/// Serve using the startup policy. The owner receives only storage settings.
+pub async fn run_with_policy(
+    config: ServerConfig,
+    settings: PersistenceConfig,
+    signal: impl Future<Output = &'static str>,
+    policy: SecurityPolicy,
+) -> Result<(), FerriteError> {
     config.validate()?;
     let queue = Queue::new().map_err(failure)?;
     let parent = Parent(queue.clone());
@@ -45,7 +55,7 @@ pub async fn run(
     let owner_config = config.clone();
     let owner = tokio::task::spawn_blocking(move || queue.supervise(owner_config, settings, ready));
 
-    let result = serve(config, &parent.0, recover, signal).await;
+    let result = serve(config, &parent.0, recover, signal, policy).await;
     drop(parent);
     owner
         .await
@@ -61,6 +71,7 @@ async fn serve(
     queue: &Arc<Queue>,
     ready: oneshot::Receiver<()>,
     signal: impl Future<Output = &'static str>,
+    policy: SecurityPolicy,
 ) -> Result<(), FerriteError> {
     tokio::pin!(signal);
     let mut shutdown = queue.shutdown();
@@ -81,19 +92,23 @@ async fn serve(
 
     let handler_config = config.clone();
     let handler_queue = queue.clone();
-    let server = listener::run(socket, config, shutdown, move |stream, _| {
-        let config = handler_config.clone();
-        let queue = handler_queue.clone();
-        async move {
-            connection::handle(
-                stream,
-                &config,
-                Database::Persistent(&queue),
-                queue.shutdown(),
-            )
-            .await
-        }
-    });
+    let server =
+        listener::run_with_accept_time(socket, config, shutdown, move |stream, _, accepted_at| {
+            let config = handler_config.clone();
+            let queue = handler_queue.clone();
+            let policy = policy.clone();
+            async move {
+                connection::handle(
+                    stream,
+                    &config,
+                    Database::Persistent(&queue),
+                    queue.shutdown(),
+                    &policy,
+                    accepted_at,
+                )
+                .await
+            }
+        });
     tokio::pin!(server);
     tokio::select! {
         biased;
@@ -121,9 +136,13 @@ mod tests {
         let queue = Queue::new().unwrap();
         let (ready, recovery) = oneshot::channel();
         let (signal, stopping) = oneshot::channel();
-        let mut service = Box::pin(serve(config, &queue, recovery, async {
-            stopping.await.unwrap()
-        }));
+        let mut service = Box::pin(serve(
+            config,
+            &queue,
+            recovery,
+            async { stopping.await.unwrap() },
+            SecurityPolicy::default(),
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(service.as_mut().poll(&mut cx).is_pending());
         signal.send("test").unwrap();

@@ -6,6 +6,11 @@ use super::{Command, CommandError};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXECUTOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const COUNT_OUT_OF_RANGE: &str = "ERR count exceeds RESP2 integer range";
 
 /// Execute one typed command against a borrowed store and return a RESP2 value.
@@ -18,6 +23,8 @@ const COUNT_OUT_OF_RANGE: &str = "ERR count exceeds RESP2 integer range";
 /// waiting for the store leaves it unchanged. An applied mutation is committed
 /// even if the caller discards the response.
 pub async fn execute(command: Command, store: &Store) -> Response {
+    #[cfg(test)]
+    EXECUTOR_CALLS.with(|calls| calls.set(calls.get() + 1));
     match command {
         Command::Ping(None) => Response::simple_string("PONG"),
         Command::Ping(Some(message)) | Command::Echo(message) => Response::bulk(message),

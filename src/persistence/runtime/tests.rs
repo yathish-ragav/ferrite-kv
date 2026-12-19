@@ -501,3 +501,255 @@ async fn paused_mutation_excludes_followers_and_preserves_admission_order_on_dra
         }
     }
 }
+
+fn wire(args: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        bytes.extend(format!("${}\r\n", arg.len()).bytes());
+        bytes.extend_from_slice(arg);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes
+}
+
+async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    (client, listener.accept().await.unwrap().0)
+}
+
+async fn auth_exchange(client: &mut tokio::net::TcpStream, wire: &[u8], expected: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    timeout(WAIT, client.write_all(wire))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut response = vec![0; expected.len()];
+    timeout(WAIT, client.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response == expected, "unexpected security reply");
+}
+
+#[tokio::test]
+async fn authentication_is_local_even_with_every_fifo_permit_occupied() {
+    use crate::{
+        config::SecurityPolicy,
+        server::connection::{Database, handle},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    for _ in 0..CAPACITY {
+        drop(start(&queue, set("queued")));
+    }
+    let before = QUEUE_CALLS.get();
+    assert_eq!(queue.slots.available_permits(), 0);
+    let (mut client, socket) = tcp_pair().await;
+    let policy = SecurityPolicy::synthetic();
+    let config = ServerConfig::default();
+    let mut handler = Box::pin(handle(
+        socket,
+        &config,
+        Database::Persistent(&queue),
+        queue.shutdown(),
+        &policy,
+        tokio::time::Instant::now(),
+    ));
+    let exchange = async {
+        auth_exchange(&mut client, &[wire(&[b"GET", b"k"]), wire(&[b"PING"]), wire(&[b"AUTH", b"wrong"]), wire(&[b"AUTH", &[b'a';64]]), wire(&[b"AUTH", &[b'a';64]])].concat(), b"-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n").await;
+    };
+    {
+        tokio::pin!(exchange);
+        tokio::select! {
+            biased;
+            _ = &mut handler => panic!("handler closed early"),
+            _ = &mut exchange => {}
+        }
+    }
+    assert_eq!(QUEUE_CALLS.get(), before);
+    assert_eq!(queue.lock().pending.len(), CAPACITY);
+    assert_eq!(queue.slots.available_permits(), 0);
+    // Wait for the authorized command to enter Queue::execute, but it
+    // cannot hand off until a permit becomes available.
+    client
+        .write_all(&wire(&[b"SET", b"k", b"new"]))
+        .await
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    timeout(WAIT, async {
+        while QUEUE_CALLS.get() == before {
+            assert!(handler.as_mut().poll(&mut cx).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(queue.lock().pending.len(), CAPACITY);
+    queue.drain();
+    timeout(WAIT, handler).await.unwrap();
+    assert_eq!(queue.lock().pending.len(), CAPACITY);
+    assert_eq!(
+        timeout(WAIT, client.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    queue.stop(true);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+}
+
+#[tokio::test]
+async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
+    use crate::{
+        config::SecurityPolicy,
+        persistence::{Effect, decode_record},
+        server::connection::{Database, handle},
+        storage::{Clock, ShardCount, StorageLimits, Ttl},
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default)]
+    struct Manual {
+        now: AtomicU64,
+        reads: AtomicUsize,
+    }
+    impl Clock for Arc<Manual> {
+        fn unix_ms(&self) -> Option<u64> {
+            self.reads.fetch_add(1, SeqCst);
+            Some(self.now.load(SeqCst))
+        }
+    }
+
+    for policy in [Always, Everysec, Never] {
+        let tmp = Temp::new();
+        let clock = Arc::new(Manual::default());
+        clock.now.store(1000, SeqCst);
+        NOW.set(Some(Instant::now()));
+        let open = |mode| {
+            FileOwner::open_observed(
+                &tmp.0,
+                mode,
+                policy,
+                StorageLimits::default(),
+                ShardCount::default(),
+                clock.clone(),
+                None,
+            )
+            .unwrap()
+        };
+        let mut owner = open(Initialize);
+        owner.set(b"permanent", b"v").unwrap();
+        owner.set(b"volatile", b"x").unwrap();
+        assert!(owner.expire(b"volatile", 1).unwrap());
+        owner.close().unwrap();
+        // Recovery supplies a clean barrier even for Never. No scheduled
+        // sync or maintenance runs during the isolated request experiment.
+        let mut owner = open(Reopen);
+        clock.now.store(2000, SeqCst);
+        let (prefix, metadata) = owner.status().unwrap();
+        let reads = clock.reads.load(SeqCst);
+        let aof_path = tmp.0.join("data.aof");
+        let meta_path = tmp.0.join("data.meta");
+        let aof = std::fs::read(&aof_path).unwrap();
+        let meta = std::fs::read(&meta_path).unwrap();
+
+        let queue = Queue::new().unwrap();
+        assert!(queue.publish());
+        let before = QUEUE_CALLS.get();
+        let config = ServerConfig::default();
+        let security = SecurityPolicy::synthetic();
+        let (mut client, socket) = tcp_pair().await;
+        let mut handler = Box::pin(handle(
+            socket,
+            &config,
+            Database::Persistent(&queue),
+            queue.shutdown(),
+            &security,
+            tokio::time::Instant::now(),
+        ));
+        let pipeline = [
+            wire(&[b"GET", b"volatile"]),
+            wire(&[b"SET", b"permanent", b"bad"]),
+            wire(&[b"DEL", b"volatile"]),
+            wire(&[b"EXPIRE", b"volatile", b"0"]),
+            wire(&[b"AUTH", b"wrong"]),
+            wire(&[b"AUTH", &[b'a'; 64]]),
+            wire(&[b"AUTH", &[b'a'; 64]]),
+        ]
+        .concat();
+        let exchange = auth_exchange(&mut client, &pipeline, b"-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n");
+        {
+            tokio::pin!(exchange);
+            tokio::select! {
+                biased;
+                _ = &mut handler => panic!("handler closed early"),
+                _ = &mut exchange => {}
+            }
+        }
+        assert_eq!(QUEUE_CALLS.get(), before);
+        assert_eq!(queue.slots.available_permits(), CAPACITY);
+        assert!(queue.lock().pending.is_empty());
+        assert_eq!(clock.reads.load(SeqCst), reads);
+        assert_eq!(owner.status().unwrap(), (prefix, metadata));
+        assert!(std::fs::read(&aof_path).unwrap() == aof);
+        assert!(std::fs::read(&meta_path).unwrap() == meta);
+
+        client
+            .write_all(&wire(&[b"SET", b"permanent", b"next"]))
+            .await
+            .unwrap();
+        let request = timeout(WAIT, async {
+            loop {
+                assert!(
+                    handler
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                if let Some(request) = queue.lock().pending.pop_front() {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(QUEUE_CALLS.get(), before + 1);
+        assert_eq!(queue.slots.available_permits(), CAPACITY - 1);
+        let result = execute_persistent(request.command, &mut owner).unwrap();
+        assert_eq!(result, Response::simple_string("OK"));
+        request.reply.send(result).unwrap();
+        drop(request._permit);
+        assert_eq!(queue.slots.available_permits(), CAPACITY);
+        let next = std::fs::read(&aof_path).unwrap();
+        let record = decode_record(&next[aof.len()..]).unwrap();
+        assert_eq!(record.header.sequence, prefix.sequence + 1);
+        assert_eq!(
+            record.effect,
+            Effect::Set {
+                key: b"permanent",
+                value: b"next"
+            }
+        );
+        queue.drain();
+        timeout(WAIT, handler).await.unwrap();
+        assert_eq!(owner.get(b"permanent").unwrap().unwrap().as_ref(), b"next");
+        assert_eq!(owner.get(b"volatile").unwrap().unwrap().as_ref(), b"x");
+        assert_eq!(owner.ttl(b"volatile").unwrap(), Ttl::RemainingMillis(0));
+        owner.close().unwrap();
+        for _ in 0..2 {
+            let mut reopened = open(Reopen);
+            assert_eq!(
+                reopened.get(b"permanent").unwrap().unwrap().as_ref(),
+                b"next"
+            );
+            assert_eq!(reopened.get(b"volatile").unwrap().unwrap().as_ref(), b"x");
+            assert_eq!(reopened.status().unwrap().0.sequence, prefix.sequence + 1);
+            reopened.close().unwrap();
+        }
+        NOW.set(None);
+    }
+}

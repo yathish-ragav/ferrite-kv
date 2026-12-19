@@ -27,7 +27,10 @@ scope and evidence. M4A architecture was independently accepted at
 tests. M5A starts on `m5/security` at the M4 merge into `main`,
 `0c8a6c17224c859d29ae87d77af77c9b50869baa`
 ([green CI run #51](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50485638865)).
-The merge and M4 functional tag identify different revisions.
+The merge and M4 functional tag identify different revisions. M5A passed
+independent architectural review and CI #52 at
+`c104f65abbc794d611070b32611910af2db6b0f3`. M5B dependency review passed
+independently. M5B implementation awaits independent engineering review and CI.
 
 ## Milestones and acceptance gates
 
@@ -41,7 +44,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
-| M5 — Security | [M5A proposed](#m5-security-gates) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
+| M5 — Security | [M5A accepted, M5B implemented pending review](#m5-security-gates) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
@@ -115,8 +118,8 @@ file growth, disk exhaustion and operational limitations in the design.
 ### M5 security gates
 
 The [security contract](SECURITY.md#proposed-m5-contract) and
-[ADR-007](adr/007-authentication-and-authorization.md) are proposals.
-M5A is design only. **M5B through M5E each require separate authorization**
+[ADR-007](adr/007-authentication-and-authorization.md) were accepted in M5A.
+M5A was design only. M5B implementation is pending review. **M5B through M5E each require separate authorization**
 after acceptance of the preceding increment. Each gate requires a scoped
 diff, recorded verification, independent review and green GitHub Actions
 for the reviewed revision. Run the [repository checks](../AGENTS.md)
@@ -128,7 +131,7 @@ The identifiers below refer to the
 | Increment | Proposed scope | Acceptance evidence |
 | --- | --- | --- |
 | M5A · Architecture | Threat model, credential handling, one connection gate, exposure rules, Redis 6.0.16 compatibility and test plan | Check baseline identities, source paths, client evidence, contract consistency, links, anchors and whitespace. Review deliberate differences and unresolved choices. Only the security document, roadmap and ADR change. No runtime, dependency or exposure change. |
-| M5B · Loopback authentication | Review the exact dependency proposal before adoption. Implement bounded secret loading, redaction, per-socket AUTH and QUIT, pending budgets and the common gate together for both backends. | S1–S11 for available commands, loopback-only S13 and AUTH/QUIT portion of S14. Require zero unauthorized executor or FIFO access, no file effects on invalid security settings and no credential leakage. Never ship an accepted password setting without enforcement. |
+| M5B · Loopback authentication | Approved dependency proposal recorded in SECURITY.md. Implement bounded secret loading, redaction, per-socket AUTH and QUIT, pending budgets and the common gate together for both backends. | S1–S11 for available commands, loopback-only S13 and AUTH/QUIT portion of S14. Require zero unauthorized executor or FIFO access, no file effects on invalid security settings and no credential leakage. Never ship an accepted password setting without enforcement. |
 | M5C · Operational commands | Implement only the specified INFO, COMMAND and CONFIG GET subset. Keep every listener loopback-only. | S3, S5–S8 and S10–S12 including all metadata, updated response budgets and S14 client fixtures. Preserve disabled-mode behavior and reject runtime configuration writes. |
 | M5D · Exposure policy | Independently review deployment assumptions before enabling the explicit opt-in for eligible addresses. Couple actual-address checks to the authenticated serving path. | Full S13 plus S1–S3, S9–S11 across both startup paths. Prove fail-closed defaults, legacy listener restrictions and safe post-recovery failures. Require isolation guidance and a separate decision on any unverified external path. If unresolved, keep loopback-only and the gate open. |
 | M5E · Integrated verification | Reconcile the threat model, dependency and unsafe-code review, operators' guidance and implemented behavior. | Repeat S1–S14 on the integrated revision with memory and every AOF policy where applicable. Record inventories, exact versions, redacted evidence, intentional Redis differences, failures and residual risks. Confirm M2–M4 invariants and require independent functional acceptance. |

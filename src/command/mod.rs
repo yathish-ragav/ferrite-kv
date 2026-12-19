@@ -4,16 +4,19 @@ use bytes::Bytes;
 
 use crate::protocol::Request;
 
+pub(crate) mod connection;
 mod executor;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use executor::EXECUTOR_CALLS;
 pub use executor::execute;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) use executor::execute_persistent;
 
 /// Parsed commands. Multi-key arguments retain their order and duplicates.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Command {
     Ping(Option<Bytes>),
     Echo(Bytes),
@@ -24,6 +27,12 @@ pub enum Command {
     DbSize,
     Expire { key: Bytes, seconds: i64 },
     Ttl(Bytes),
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Command { [redacted] }")
+    }
 }
 
 impl Command {

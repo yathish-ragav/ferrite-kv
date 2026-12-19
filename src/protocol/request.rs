@@ -4,9 +4,15 @@ use bytes::Bytes;
 ///
 /// Arguments remain binary-safe. The command layer is responsible for
 /// interpreting command names and textual options.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     args: Vec<Bytes>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Request { [redacted] }")
+    }
 }
 
 impl Request {

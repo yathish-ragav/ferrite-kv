@@ -4,9 +4,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrite_kv::config::{ConfigError, PersistenceConfig, ServerConfig};
+use ferrite_kv::config::{ConfigError, PersistenceConfig, SecurityPolicy, ServerConfig};
 use ferrite_kv::error::FerriteError;
-use ferrite_kv::server::{connection::handle_connection, listener};
+use ferrite_kv::server::{connection::handle_connection_with_policy, listener};
 use ferrite_kv::storage::Store;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -51,9 +51,42 @@ async fn run_server() -> Result<(), FerriteError> {
             format!("failed to register shutdown signals: {error}"),
         )
     })?;
+    let password_file = std::env::var_os("FERRITE_PASSWORD_FILE");
+    let literal_password = std::env::var_os("FERRITE_PASSWORD");
+    let allow_external = std::env::var_os("FERRITE_ALLOW_EXTERNAL");
+    tokio::pin!(signal);
+    let requires_file_io =
+        password_file.is_some() && literal_password.is_none() && allow_external.is_none();
+    let load = move || {
+        let policy = SecurityPolicy::from_overrides(
+            password_file.as_deref(),
+            literal_password.as_deref(),
+            allow_external.as_deref(),
+            persistence.as_ref(),
+        )?;
+        Ok::<_, ConfigError>((persistence, policy))
+    };
+    let load = async move {
+        if requires_file_io {
+            tokio::task::spawn_blocking(load)
+                .await
+                .map_err(|_| ConfigError::InvalidSecurity)?
+        } else {
+            load()
+        }
+    };
+    let (persistence, policy) = tokio::select! {
+        biased;
+        signal = &mut signal => {
+            info!(signal, "FerriteKV shutdown initiated");
+            return Ok(());
+        }
+        result = load => result?,
+    };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if let Some(settings) = persistence {
-        return ferrite_kv::server::persistent::run(config, settings, signal).await;
+        return ferrite_kv::server::persistent::run_with_policy(config, settings, signal, policy)
+            .await;
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     if persistence.is_some() {
@@ -64,19 +97,33 @@ async fn run_server() -> Result<(), FerriteError> {
         Store::with_shard_count(config.storage_limits, config.storage_shards)
             .map_err(ConfigError::Storage)?,
     );
-    let socket = listener::bind(&config).await?;
+    let socket = tokio::select! {
+        biased;
+        signal = &mut signal => {
+            info!(signal, "FerriteKV shutdown initiated");
+            return Ok(());
+        }
+        result = listener::bind(&config) => result?,
+    };
 
     let (shutdown, receiver) = watch::channel(false);
     let maintenance = maintain(Arc::clone(&store), receiver.clone());
     let handler_config = config.clone();
-    let server = listener::run(socket, config, receiver.clone(), move |stream, _| {
-        handle_connection(
-            stream,
-            handler_config.clone(),
-            Arc::clone(&store),
-            receiver.clone(),
-        )
-    });
+    let server = listener::run_with_accept_time(
+        socket,
+        config,
+        receiver.clone(),
+        move |stream, _, accepted_at| {
+            handle_connection_with_policy(
+                stream,
+                handler_config.clone(),
+                Arc::clone(&store),
+                receiver.clone(),
+                policy.clone(),
+                accepted_at,
+            )
+        },
+    );
     supervise(signal, server, maintenance, shutdown).await
 }
 

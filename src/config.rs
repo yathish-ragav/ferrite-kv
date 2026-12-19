@@ -6,6 +6,9 @@ use tokio::sync::Semaphore;
 
 use crate::storage::{ShardCount, StorageError, StorageLimits};
 
+mod security;
+pub use security::SecurityPolicy;
+
 /// All three overrides must be supplied together. Keep paths out of diagnostics.
 pub struct PersistenceConfig {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -115,6 +118,7 @@ pub enum ConfigError {
     NonLoopbackBindAddress,
     InvalidShardCount,
     InvalidPersistence,
+    InvalidSecurity,
     ZeroMaxConnections,
     MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
@@ -128,10 +132,9 @@ impl std::fmt::Display for ConfigError {
         let message = match self {
             Self::Storage(error) => return error.fmt(f),
             Self::InvalidBindAddress => "FERRITE_BIND_ADDR must be a valid socket address",
-            Self::NonLoopbackBindAddress => {
-                "non-loopback binding is disabled until authentication is implemented"
-            }
+            Self::NonLoopbackBindAddress => "non-loopback binding is disabled",
             Self::InvalidPersistence => "invalid or unsupported persistence configuration",
+            Self::InvalidSecurity => "invalid security configuration",
             Self::InvalidShardCount => {
                 "FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros"
             }
@@ -193,8 +196,7 @@ impl ServerConfig {
 
     /// Validate configuration before starting the server.
     ///
-    /// Non-loopback addresses are deliberately rejected until the
-    /// authentication subsystem is implemented.
+    /// Non-loopback addresses remain disabled through M5C.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.bind_addr.ip().is_loopback() {
             return Err(ConfigError::NonLoopbackBindAddress);

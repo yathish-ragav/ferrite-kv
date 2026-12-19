@@ -127,9 +127,11 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 
 ## Planned v1 Functionality
 
-The roadmap includes authentication
-(`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`.
-Eviction is also planned. [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) adds no wire commands.
+M5B implements password-only `AUTH` and zero-argument `QUIT` as
+connection commands, pending review. The nine-variant library command parser
+remains unchanged. See the [security contract](SECURITY.md#authorization-and-reply-precedence)
+for exact replies, state transitions and smaller pre-authentication limits.
+The roadmap includes limited `INFO`, `COMMAND`, `CONFIG GET` and eviction. [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) adds no wire commands.
 
 ## Encoder Response Types
 

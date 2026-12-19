@@ -4,7 +4,7 @@ use bytes::Bytes;
 ///
 /// Bulk strings carry arbitrary binary data. Simple strings and errors are
 /// validated by the encoder because RESP2 line values cannot contain CR/LF.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Response {
     SimpleString(Bytes),
     Error(Bytes),
@@ -12,6 +12,12 @@ pub enum Response {
     Bulk(Bytes),
     Null,
     Array(Vec<Response>),
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Response { [redacted] }")
+    }
 }
 
 impl Response {

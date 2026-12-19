@@ -87,13 +87,18 @@ enum State {
 /// from the front of that buffer. Any pipelined bytes remain untouched.
 ///
 /// On `Ok(None)`, more input is required and the buffer is unchanged.
-#[derive(Debug)]
 pub struct Decoder {
     limits: DecoderLimits,
     state: State,
     cursor: usize,
     expected_arguments: usize,
     args: Vec<Bytes>,
+}
+
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Decoder { [redacted] }")
+    }
 }
 
 impl Default for Decoder {
