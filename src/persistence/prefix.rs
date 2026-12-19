@@ -185,15 +185,31 @@ fn tail_allowed(prefix: Prefix, metadata: Metadata) -> Result<(), CodecError> {
 /// plus small parser scratch. Only structural checks are performed. The
 /// caller is responsible for exclusive ownership and stable input.
 pub fn validate_prefix(
-    mut reader: impl Read,
+    reader: impl Read,
     extent: u64,
     metadata: &[u8],
 ) -> Result<PrefixReport, PrefixError> {
-    let initial_error = |kind| PrefixError {
+    let metadata = Metadata::decode(metadata).map_err(|kind| PrefixError {
         last_valid: None,
         kind,
+    })?;
+    scan(reader, extent, metadata, |_, _| Ok(()))
+}
+
+/// Commit the diagnostic boundary only after the consumer has accepted
+/// the borrowed record. No record reference can escape this iteration.
+pub(super) fn scan<E: From<PrefixError>>(
+    mut reader: impl Read,
+    extent: u64,
+    metadata: Metadata,
+    mut consume: impl FnMut(Prefix, super::Record<'_>) -> Result<(), E>,
+) -> Result<PrefixReport, E> {
+    let initial_error = |kind| {
+        E::from(PrefixError {
+            last_valid: None,
+            kind,
+        })
     };
-    let metadata = Metadata::decode(metadata).map_err(initial_error)?;
     if !(PROLOGUE_BYTES as u64..=MAX_FILE_OFFSET).contains(&extent) {
         return Err(initial_error(CodecError::Extent));
     }
@@ -215,9 +231,11 @@ pub fn validate_prefix(
     validate_marker(prefix, metadata).map_err(initial_error)?;
     let mut buffer = Vec::new();
     loop {
-        let failure = |kind| PrefixError {
-            last_valid: Some(prefix),
-            kind,
+        let failure = |kind| {
+            E::from(PrefixError {
+                last_valid: Some(prefix),
+                kind,
+            })
         };
         let left = extent - prefix.end_offset;
         if left == 0 {
@@ -281,6 +299,7 @@ pub fn validate_prefix(
             checksum: record.checksum,
         };
         validate_marker(next, metadata).map_err(failure)?;
+        consume(prefix, record)?;
         prefix = next;
     }
 }

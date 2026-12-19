@@ -1,9 +1,10 @@
 # FerriteKV persistence contract
 
 **M4A architecture accepted at `7295d7ca253d19cf8d71193af7cabdbb22eee612`.**
-M4B implements the format-1 codec and read-only structural prefix validation,
-with independent implementation review pending. The executable remains
-in-memory only. This contract specifies the future enabled mode. Disabled
+M4B format and structural validation passed independent review and CI at
+`310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C implements private storage
+transitions and semantic replay, pending independent review and CI.
+The executable remains in-memory only. This contract specifies the future enabled mode. Disabled
 remains the default and retains the [current architecture](ARCHITECTURE.md).
 
 ## Open question for ADR-006
@@ -256,9 +257,56 @@ declared size. An impossible prefix or malformed complete record fails.
 The last structurally validated offset is diagnostic. A possible
 incomplete tail conveys no permission for repair. The validator cannot
 establish that a DEL or PEXPIREAT target was live or that a SET fit the
-storage limits. These semantic checks, private replay and physical
-reclamation are M4C work. Exclusive file ownership, repair and the
-recovery barrier are M4D work.
+storage limits. The semantic validator below adds those checks.
+
+### M4C storage and replay boundary
+
+[Exclusive](../src/storage/exclusive.rs) owns a new store by value. A
+prepared mutation borrows the entire store mutably and the request bytes
+immutably. No shared store handle escapes. Preparation and application
+use exclusive mutex access without acquiring guards. The shared API keeps
+its existing ascending shard order with accounting last. A plan holds no
+bucket references, locks or asynchronous work. Dropping it before acceptance
+can leave spare capacity, shared key backing or a higher floor. Application
+consumes it once. A later file owner must complete accepted work even after
+loss of the reply path, or stop and recover.
+
+SET checks physical admission twice around reservation in the target map
+and copying the visible payload. DEL bounds the original arguments, prepares
+distinct resident removals and retains only live keys in the canonical
+effect. EXPIRE fixes one absolute deadline or uses deletion semantics.
+A no-effect plan can still reclaim dead residents. The owner can inspect
+the effective floor on errors and the plan time on success. Serialization,
+sequence and offset checks must finish before a future append.
+
+Application installs prepared bytes, splices current neighbors sequentially
+and publishes checked local list lengths and global R/P/V. Insertion spends
+the reserved bucket. With locked `bytes` 1.12.2, the first clone of a
+Vec-backed key can allocate shared metadata. Preparation makes that clone
+before the first link. All existing neighbors already share backing.
+Application only retains shared handles or moves existing ones. This
+reasoning depends on the library implementations and must be revisited on
+upgrades. Allocator aborts remain crashes. The tests inject preparation
+failures and check capacity and sharing without replacing the allocator.
+
+[`validate_replay`](../src/persistence/replay.rs) runs the M4B scanner on
+a measured reader. Each complete decoded record borrows the reusable buffer
+until [storage replay](../src/storage/exclusive/recovery.rs) finishes. The
+diagnostic boundary advances only after the exact effect matches the plan
+and application succeeds. Any tail, structural or semantic error discards
+private state. A pressure retry visits at most the initial volatile count
+per shard at record T. Only clean EOF permits a fresh clock sample, final
+expiry filtering, in-place ring reconstruction and checks of routing,
+reciprocity and recomputed charges. The public report contains the prefix,
+effective floor and surviving counts. The private state is discarded by
+this read-only API. It authorizes no publication or repair.
+
+[Deterministic tests](../src/storage/exclusive/tests.rs) include a
+[flat sequential model](../src/storage/exclusive/tests/model.rs) on 1, 3,
+16 and 64 shards, replay under changed routing, dropped plans and reply
+receivers, and [fragmented streaming and recovery failures](../src/storage/exclusive/tests/replay_tests.rs).
+Record survival is simulated in memory. No file writes, metadata publication,
+durability barrier, production coordinator or TCP integration are included.
 
 ## File ownership and writes
 
@@ -499,7 +547,7 @@ client receipt.
 
 ## Deterministic acceptance plan
 
-These tests are planned for implementation. Use an independent
+The full matrix spans multiple increments. Use an independent
 sequential model of residents, live versions, floors and accepted records.
 Capture decisions, written bytes, barrier coverage, applications, result
 release and socket observations separately. Control interleavings with
@@ -520,8 +568,9 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A gate satisfied.** Independent review approved the ordering proof,
-time evidence, file format, failure policy and test plan. The following
+**M4A and M4B gates satisfied.** Independent review approved the ordering
+proof, time evidence, file format, failure policy, test plan and structural
+codec implementation. The following
 dependency order governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.

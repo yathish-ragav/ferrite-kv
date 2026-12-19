@@ -277,7 +277,8 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
   server directly to the internet; TLS is outside v1 scope.
 - The current server is **not durable**. The AOF and recovery subsystem is
   under implementation. M4A defines the ordering and failure contract,
-  and M4B supplies the format codec and structural prefix validator.
+  M4B supplies the format codec and structural prefix validator, and M4C
+  adds private storage transitions and read-only semantic replay.
 - The clock floor is process-local. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
 - The memory limits do not guarantee RSS. Eviction, configurable
@@ -296,7 +297,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | M4A accepted; M4B awaiting review |
+| M4 — Persistence and recovery | M4A and M4B accepted, M4C awaiting review |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |

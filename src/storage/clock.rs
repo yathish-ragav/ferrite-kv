@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Called synchronously under storage guards. Never block or call back into storage.
-pub(super) trait Clock: Send + Sync {
+pub(crate) trait Clock: Send + Sync {
     fn unix_ms(&self) -> Option<u64>;
 }
 
-pub(super) struct SystemClock;
+pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
     fn unix_ms(&self) -> Option<u64> {
@@ -47,8 +47,16 @@ impl StoreClock {
         Some(raw.max(self.floor.fetch_max(raw, SeqCst)))
     }
 
+    pub(super) fn floor(&self) -> u64 {
+        self.floor.load(SeqCst)
+    }
+
+    pub(super) fn advance_floor(&mut self, time: u64) {
+        self.floor.fetch_max(time, SeqCst);
+    }
+
     pub(super) fn now_or_floor(&self) -> u64 {
-        self.sample().unwrap_or_else(|| self.floor.load(SeqCst))
+        self.sample().unwrap_or_else(|| self.floor())
     }
 }
 

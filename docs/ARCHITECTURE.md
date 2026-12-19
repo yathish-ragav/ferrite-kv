@@ -318,9 +318,10 @@ for the accounting workload, repetitions and limitations.
 ## Persistence
 
 M4A accepted the persistence ordering architecture. M4B provides a
-bounded record codec and read-only structural prefix validator. The
-[contract](PERSISTENCE.md) defines the remaining storage, file ownership,
-recovery and runtime integration gates.
+bounded record codec and read-only structural prefix validator. M4C adds
+[private storage transitions and semantic replay](PERSISTENCE.md#m4c-storage-and-replay-boundary).
+The executable continues to use the shared in-memory store. File ownership,
+durable recovery and runtime integration have separate gates.
 
 ## Scope
 

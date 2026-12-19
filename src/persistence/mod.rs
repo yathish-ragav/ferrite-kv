@@ -1,11 +1,15 @@
-//! Format-1 AOF records and read-only structural prefix validation.
+//! Format-1 AOF records, structural validation and private semantic replay.
 //!
 //! A structurally valid effect is not necessarily applicable to a database.
-//! Storage admission, semantic replay and file ownership belong to later increments.
+//! Replay never serves state, repairs a tail or establishes a durability barrier.
 
 mod effect;
 mod format;
 mod prefix;
+pub(crate) mod replay;
+
+pub(crate) use effect::{MAX_BULK, validate_del_bounds};
+pub use replay::{ReplayError, ReplayFailure, ReplayReport, validate_replay};
 
 pub use effect::{Effect, decode_effect, encode_effect};
 pub use format::{

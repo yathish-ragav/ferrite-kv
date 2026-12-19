@@ -33,7 +33,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | M4A accepted, M4B awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | M4A and M4B accepted, M4C awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -92,9 +92,11 @@ The accepted M4A design covers the following areas.
   eviction or expiration timing to reconstruct durable state.
 
 ADR-006 and the persistence contract passed independent M4A review.
-M4B adds bounded format codecs and structural prefix checks. M4C must
-validate prepared effects and replay against storage state. Later gates
-cover file ownership, durability and serving. Concurrency and memory
+M4B passed independent review and CI at
+`310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C adds private transition
+preparation, synchronous application and bounded semantic replay. It awaits
+independent review and CI. Later gates cover file ownership, durability
+and serving. Concurrency and memory
 trade-offs remain subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded

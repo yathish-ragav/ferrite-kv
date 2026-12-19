@@ -8,12 +8,14 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 
 mod clock;
+pub(crate) mod exclusive;
 mod expiration;
 mod maintenance;
 #[cfg(test)]
 mod tests;
 
-use clock::{Clock, StoreClock, SystemClock};
+use clock::StoreClock;
+pub(crate) use clock::{Clock, SystemClock};
 use expiration::Expiration;
 pub use expiration::{ExpireError, Ttl};
 pub use maintenance::{ExpirationMaintenance, MaintenanceStats};
@@ -111,7 +113,7 @@ struct Shard {
 
 type ShardGuards<'a> = [Option<MutexGuard<'a, ShardState>>; MAX_SHARD_COUNT];
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Accounting {
     entries: usize,
     // Sum of key.len() + entry.value.len() over all committed entries.
@@ -126,6 +128,30 @@ enum PreparedSet {
 }
 
 impl ShardState {
+    /// Insertion capacity and independent payloads must already be prepared.
+    fn install_set(&mut self, key: &[u8], prepared: PreparedSet) -> Option<Expiration> {
+        match prepared {
+            PreparedSet::Insert { key, value } => {
+                self.entries.insert(
+                    key,
+                    Entry {
+                        value,
+                        expiration: None,
+                    },
+                );
+                None
+            }
+            PreparedSet::Overwrite(value) => {
+                let entry = self
+                    .entries
+                    .get_mut(key)
+                    .expect("shard retained through SET");
+                entry.value = value;
+                entry.expiration.take()
+            }
+        }
+    }
+
     fn prepare_set(
         &mut self,
         key: &[u8],
@@ -133,14 +159,23 @@ impl ShardState {
         insert: bool,
     ) -> Result<PreparedSet, StorageError> {
         if insert {
+            #[cfg(test)]
+            exclusive::tests::reservation("bucket")?;
             self.entries
                 .try_reserve(1)
                 .map_err(|_| StorageError::ReservationFailed)?;
+            #[cfg(test)]
+            exclusive::tests::reservation("key")?;
+            let key = copy_payload(key)?;
+            #[cfg(test)]
+            exclusive::tests::reservation("value")?;
             Ok(PreparedSet::Insert {
-                key: copy_payload(key)?,
+                key,
                 value: copy_payload(value)?,
             })
         } else {
+            #[cfg(test)]
+            exclusive::tests::reservation("value")?;
             Ok(PreparedSet::Overwrite(copy_payload(value)?))
         }
     }
@@ -258,26 +293,8 @@ impl Store {
     ) -> Result<(), StorageError> {
         let mut next = self.admit_set(*current, old_len, key.len(), value_len)?;
         // A deterministic limit error takes precedence over a reservation failure.
-        match prepared? {
-            PreparedSet::Insert { key, value } => {
-                shard.entries.insert(
-                    key,
-                    Entry {
-                        value,
-                        expiration: None,
-                    },
-                );
-            }
-            PreparedSet::Overwrite(value) => {
-                let entry = shard
-                    .entries
-                    .get_mut(key)
-                    .expect("shard retained through SET");
-                entry.value = value;
-                if let Some(links) = entry.expiration.take() {
-                    shard.unlink(key, links, &mut next);
-                }
-            }
+        if let Some(links) = shard.install_set(key, prepared?) {
+            shard.unlink(key, links, &mut next);
         }
         *current = next;
         Ok(())

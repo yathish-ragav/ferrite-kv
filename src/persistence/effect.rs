@@ -2,7 +2,7 @@ use std::io::{Cursor, Write};
 
 use super::{CodecError, MAX_PAYLOAD_BYTES};
 
-const MAX_BULK: usize = 1024 * 1024;
+pub(crate) const MAX_BULK: usize = 1024 * 1024;
 const MAX_KEYS: usize = 63;
 
 /// Canonical effects, with keys and values borrowed from the caller or
@@ -12,6 +12,12 @@ pub enum Effect<'a> {
     Set { key: &'a [u8], value: &'a [u8] },
     Del(Vec<&'a [u8]>),
     PexpireAt { key: &'a [u8], deadline: i64 },
+}
+
+impl Effect<'_> {
+    pub(crate) fn validate(&self, time: u64) -> Result<(), CodecError> {
+        encoding(self, time).map(|_| ())
+    }
 }
 
 impl std::fmt::Debug for Effect<'_> {
@@ -126,6 +132,26 @@ impl Encoding<'_, '_> {
     }
 }
 
+fn with_bulk(len: usize, n: usize) -> Result<usize, CodecError> {
+    if n > MAX_BULK {
+        return Err(CodecError::Length);
+    }
+    len.checked_add(bulk_size(n))
+        .filter(|&total| total <= MAX_PAYLOAD_BYTES)
+        .ok_or(CodecError::Length)
+}
+
+/// Bound the original batch before reducing duplicate and absent targets.
+pub(crate) fn validate_del_bounds(keys: &[&[u8]]) -> Result<(), CodecError> {
+    if !(1..=MAX_KEYS).contains(&keys.len()) {
+        return Err(CodecError::Effect);
+    }
+    let prefix = Shape::Del(keys.len()).prefix(&mut [0; 32]).len();
+    keys.iter()
+        .try_fold(prefix, |len, key| with_bulk(len, key.len()))?;
+    Ok(())
+}
+
 pub(super) fn encoding<'e, 'a>(
     effect: &'e Effect<'a>,
     time: u64,
@@ -141,13 +167,7 @@ pub(super) fn encoding<'e, 'a>(
     };
     let mut len = shape.prefix(&mut [0; 32]).len();
     let mut add = |n| {
-        if n > MAX_BULK {
-            return Err(CodecError::Length);
-        }
-        len = len
-            .checked_add(bulk_size(n))
-            .filter(|&n| n <= MAX_PAYLOAD_BYTES)
-            .ok_or(CodecError::Length)?;
+        len = with_bulk(len, n)?;
         Ok(())
     };
     match effect {
