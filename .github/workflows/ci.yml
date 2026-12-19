@@ -33,7 +33,27 @@ jobs:
         run: cargo check --locked --all-targets
 
       - name: Run tests
-        run: cargo test --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d /tmp/ferrite-ci-ext4.XXXXXX)
+          mount_dir="$work/mount"
+          cleanup() {
+            if mountpoint -q "$mount_dir"; then
+              sudo -n umount "$mount_dir" || return 1
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir "$mount_dir"
+          truncate -s 256M "$work/test.img"
+          mkfs.ext4 -q -F "$work/test.img"
+          sudo -n mount -t ext4 -o loop "$work/test.img" "$mount_dir"
+          sudo -n chown "$(id -u):$(id -g)" "$mount_dir"
+          chmod 0700 "$mount_dir"
+          findmnt --target "$mount_dir" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          test "$(findmnt -n -o FSTYPE --target "$mount_dir")" = ext4
+          FERRITE_TEST_EXT4_ROOT="$mount_dir" cargo test --locked
 
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings

@@ -10,10 +10,13 @@ resource-admission, protocol and failure contracts. It combines Tokio TCP
 networking, binary-safe RESP2, fixed-shard storage and per-key expiration.
 Engineering decisions and reproducible experiments are maintained alongside the code.
 
-**Current status:** development through M3 is functionally accepted. The server is
-in-memory only, loopback-only and unauthenticated. Stopping or crashing the process
-loses all data. Append-only persistence, recovery, authentication and eviction are
-still planned for v1; this is not a production release or a complete Redis replacement.
+**Current status**
+
+M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
+accepted. ENG-001 is closed within the accepted persistence contract.
+The server is loopback-only and
+unauthenticated. It defaults to in-memory operation and loses all data
+on exit unless explicitly configured for persistence.
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
 [Roadmap](docs/ROADMAP.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
@@ -64,6 +67,7 @@ a response in progress can be truncated.
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
 | Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
+| Persistence | Opt-in format-1 append-only file, exclusive ownership, startup replay and an offline repair API on GNU/Linux ext4 |
 | Lifecycle | Idle, frame assembly and write deadlines; supervised maintenance and graceful shutdown |
 | Verification | Deterministic clock and concurrency tests, real TCP/process regressions, Redis 6.0.16 differential correctness |
 
@@ -113,17 +117,18 @@ flowchart TD
     H --> C
 ```
 
-The diagram shows the implemented in-memory path, not a proposed persistence
-path. Each connection executes requests and writes replies in order; separate
-connections may interleave. The store uses randomized key routing, per-shard
+The diagram shows the default in-memory path. Each connection executes
+requests and writes replies in order. Separate connections may interleave.
+The store uses randomized key routing, per-shard
 Tokio mutexes and a separate accounting mutex. The locking order is ascending
 distinct shard index, then accounting. Mutations publish map, expiration and
 accounting changes under the required guards, with no suspension during
 application. Guards are released before response encoding and network I/O.
 
 Each successful SET is checked against both resident entry and payload limits.
-The two-stage check does not reserve logical capacity across a lock release;
-this is an explicit constraint for future persistence coordination.
+In persistent mode one blocking owner serializes all store commands through
+a bounded FIFO. It retains exclusive use of the prepared storage transition
+across append, applies it and meets the selected policy before replying.
 
 Expiration is independent of physical reclamation. Expired residents remain
 charged until removal or replacement. The maintenance driver rotates through
@@ -152,7 +157,30 @@ RUST_LOG=info \
 | --- | --- | --- |
 | `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | IPv4 or IPv6 loopback socket address; port 0 requests an available port |
 | `FERRITE_SHARD_COUNT` | `16` | Canonical decimal integer from 1 to 64; fixed at startup |
+| `FERRITE_AOF_MODE` | Unset | `initialize` or `reopen` |
+| `FERRITE_AOF_DIR` | Unset | Existing private directory with an absolute path |
+| `FERRITE_AOF_POLICY` | Unset | `always`, `everysec` or `never` |
 | `RUST_LOG` | `info` (fallback) | Controls tracing log filtering |
+
+Leave all three AOF variables unset for in-memory operation. To enable
+persistence, set all three on [supported GNU/Linux ext4 storage](docs/PERSISTENCE.md#supported-environment).
+Use `initialize` once with an empty, service-owned 0700 directory, then
+`reopen` on subsequent starts. Partial configuration and recovery errors
+prevent bind. Review the [durability policies](docs/PERSISTENCE.md#durability-policies)
+before choosing a mode.
+
+With `always`, mutation success follows application, full AOF synchronization
+and publication of the covered prefix. With `everysec` and `never`, success
+can precede that barrier. The former schedules synchronization one second
+after the first dirty append and drains on healthy shutdown. Delays can
+extend the loss window. The latter relies on OS writeback for new records.
+All modes synchronize recovery and clock-floor advances, even on reads.
+
+Monitor free space as the AOF grows. After an uncertain exit, keep the
+matching AOF, metadata and lock file together and use `reopen`. Replay can apply a complete
+record even if the client received no reply. If recovery refuses a tail, stop and
+follow the [offline review procedure](docs/PERSISTENCE.md#offline-repair-procedure).
+Never truncate a corrupt complete record or reinitialize to bypass an error.
 
 Invalid bind addresses or shard counts fail startup; there is no live
 resharding or public hash-seed override. The startup log reports the actual
@@ -203,6 +231,12 @@ cargo test --locked --example exp002
 python3 -B -m unittest discover -s tests/differential -v
 python3 -OB -m unittest discover -s tests/differential -v
 ```
+
+GNU/Linux persistence tests require supported local ext4. Set
+`FERRITE_TEST_EXT4_ROOT` to a suitable absolute directory if `/tmp` is
+unsuitable. The [M4F verification record](docs/milestones/M4-ACCEPTANCE.md)
+documents the 291 default Rust tests, additional suites, Redis comparisons
+and distinctions between process kills, injected errors and modeled loss.
 
 The accepted [M3 baseline](docs/milestones/M3-ACCEPTANCE.md) recorded:
 
@@ -275,9 +309,11 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 - Local processes can access all keys without credentials. Non-loopback
   binding is rejected until authentication is implemented. Do not expose the
   server directly to the internet; TLS is outside v1 scope.
-- The current server is **not durable**. The AOF and recovery subsystem is
-  still a design obligation, including write ordering and disk failures.
-- The clock floor is process-local. Clock rollback, clock failure, contention
+- AOF files contain plaintext data and grow without a fixed bound.
+  Acknowledged changes can be lost under `everysec` and `never`.
+  Even `always` depends on reliable device flushes.
+- The clock floor is process-local in memory mode and synchronized to
+  metadata in AOF mode. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
 - The memory limits do not guarantee RSS. Eviction, configurable
   approximate memory accounting and memory-pressure validation are planned.
@@ -295,7 +331,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | Next: resolve ENG-001 / ADR-006 |
+| M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
@@ -319,7 +355,7 @@ ferrite-kv/
 │   ├── server/         Listener and connection lifecycle
 │   ├── command/        Typed command parsing and execution
 │   ├── storage/        Shards, admission, expiration and maintenance
-│   ├── persistence/    Reserved for planned AOF and recovery
+│   ├── persistence/    AOF codec, replay and Linux file owner
 │   ├── config.rs       Validated runtime configuration
 │   └── main.rs         Startup, signal handling and supervision
 ├── tests/              Runtime, TCP and differential verification
@@ -334,7 +370,7 @@ ferrite-kv/
 - [Architecture and concurrency](docs/ARCHITECTURE.md)
 - [RESP2 and commands](docs/PROTOCOL.md)
 - [Expiration and clock semantics](docs/EXPIRATION.md)
-- [Persistence design and open ordering question](docs/PERSISTENCE.md)
+- [Persistence contract and implementation gates](docs/PERSISTENCE.md)
 - [Security and resource limits](docs/SECURITY.md)
 - [Benchmark methodology](docs/BENCHMARKS.md)
 - [Architecture decisions](docs/adr/)

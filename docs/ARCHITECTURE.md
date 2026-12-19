@@ -14,7 +14,8 @@ data integrity, recoverability, security and measurable performance.
 - Server: TCP connections, networking and connection lifecycle.
 - Command: Command validation, semantics and dispatch.
 - Storage: Key-value state, admission and storage-level expiration. Eviction is planned.
-- Persistence: Planned append-only file operations and recovery.
+- Persistence: Format-1 AOF codec, replay, exclusive file ownership and
+  supervised execution on supported GNU/Linux systems.
 - Configuration: Runtime configuration and validation.
 - Error: Application and subsystem error handling.
 
@@ -32,7 +33,8 @@ exits with status 1 and a static diagnostic on stderr before allocating the
 store, registering shutdown signals or binding. Signal registration and
 bind failures also report an error on stderr and exit with status 1.
 
-After validation the executable constructs one `Arc<Store>` from
+With all [AOF overrides](PERSISTENCE.md#m4e-runtime-integration) absent,
+the executable constructs one `Arc<Store>` from
 `ServerConfig::storage_limits` and `ServerConfig::storage_shards` before
 binding. Configuration validation and store construction use the same
 positive-limit check. The private representation of `ShardCount` restricts
@@ -53,7 +55,7 @@ Network operations must not unnecessarily block runtime workers.
 Storage synchronization must use narrow critical sections.
 No synchronous storage lock may be held across an await point.
 
-### Shutdown
+### In-memory shutdown
 
 After a successful bind the executable clones the store handle for one
 maintenance future. It polls the signal, listener and maintenance in that
@@ -200,7 +202,7 @@ The planned eviction design uses approximate memory accounting and sampled LRU.
 
 ### Bounded expiration maintenance
 
-The [executable](../src/main.rs) sleeps for 10 ms of Tokio monotonic time
+The in-memory [executable path](../src/main.rs) sleeps for 10 ms of Tokio monotonic time
 before the first cycle and after each completed cycle. A true shutdown
 value or closed watch channel takes priority over a ready delay. The driver
 checks again before work. There is no catch-up or detached task.
@@ -316,17 +318,39 @@ for the accounting workload, repetitions and limitations.
 
 ## Persistence
 
-Mutations will be persisted through an append-only persistence
-subsystem. Persistence ordering, durability policies and recovery
-behavior are documented in PERSISTENCE.md.
+M4A accepted the persistence ordering architecture. M4B provides a
+bounded record codec and read-only structural prefix validator. M4C adds
+[private storage transitions and semantic replay](PERSISTENCE.md#m4c-storage-and-replay-boundary).
+The [M4D file owner](PERSISTENCE.md#m4d-file-owner) combines these paths
+in a blocking library API. A single mutable owner holds the directory,
+lock and append descriptor alongside the private store. Each turn checks
+due barriers, persists any required clock advance and completes before the
+next turn. A prepared mutation spans file I/O without holding a guard.
+Any uncertain outcome closes access to the store. Recovery constructs
+a new owner only after validating the full stream and publishing the
+recovery barrier. Offline repair is a separate, explicit operation.
+
+With [persistence enabled](PERSISTENCE.md#m4e-runtime-integration), the
+executable registers signals before starting recovery. It binds only after
+the owner reports readiness. Handlers use the same decoder, parser and
+encoder. All seven store commands transfer to the owner through one FIFO
+with 16 total queued and executing turns. The owner schedules expiration
+and synchronization between turns. Only PING, ECHO and parsing remain
+local. A dropped handler can cancel admission until insertion. The owner
+then retains responsibility through completion or service failure.
+
+A signal or listener exit cuts off admission, wakes waiters and starts
+drain. The blocking supervisor monitors progress, enforces the separate
+total drain deadline and joins the owner. Fatal owner failure closes the
+listener and connections, abandons queued work and exits unsuccessfully.
 
 ## Scope
 
 FerriteKV v1 is single-node.
 
 The current executable serves nine commands over loopback TCP, including
-`EXPIRE` and `TTL`, with periodic bounded expiration cleanup. Authentication,
-persistence and eviction are planned.
+`EXPIRE` and `TTL`, with periodic bounded expiration cleanup. Authentication
+and eviction are planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

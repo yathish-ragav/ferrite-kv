@@ -6,6 +6,64 @@ use tokio::sync::Semaphore;
 
 use crate::storage::{ShardCount, StorageError, StorageLimits};
 
+/// All three overrides must be supplied together. Keep paths out of diagnostics.
+pub struct PersistenceConfig {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) directory: std::path::PathBuf,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) mode: crate::persistence::owner::OpenMode,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) policy: crate::persistence::owner::Durability,
+}
+
+impl PersistenceConfig {
+    pub fn from_overrides(
+        mode: Option<&OsStr>,
+        directory: Option<&OsStr>,
+        policy: Option<&OsStr>,
+    ) -> Result<Option<Self>, ConfigError> {
+        if (mode, directory, policy) == (None, None, None) {
+            return Ok(None);
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        return Err(ConfigError::InvalidPersistence);
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use crate::persistence::owner::{Durability, OpenMode};
+            use std::path::{Component, Path};
+            let mode = match mode.and_then(OsStr::to_str) {
+                Some("initialize") => OpenMode::Initialize,
+                Some("reopen") => OpenMode::Reopen,
+                _ => return Err(ConfigError::InvalidPersistence),
+            };
+            let policy = match policy.and_then(OsStr::to_str) {
+                Some("always") => Durability::Always,
+                Some("everysec") => Durability::Everysec,
+                Some("never") => Durability::Never,
+                _ => return Err(ConfigError::InvalidPersistence),
+            };
+            let directory = directory
+                .map(Path::new)
+                .ok_or(ConfigError::InvalidPersistence)?;
+            if !directory.is_absolute()
+                || directory.parent().is_none()
+                || directory
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                || directory.as_os_str().as_encoded_bytes().contains(&0)
+            {
+                return Err(ConfigError::InvalidPersistence);
+            }
+            Ok(Some(Self {
+                directory: directory.to_owned(),
+                mode,
+                policy,
+            }))
+        }
+    }
+}
+
 /// Runtime configuration for the FerriteKV server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -56,6 +114,7 @@ pub enum ConfigError {
     InvalidBindAddress,
     NonLoopbackBindAddress,
     InvalidShardCount,
+    InvalidPersistence,
     ZeroMaxConnections,
     MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
@@ -72,6 +131,7 @@ impl std::fmt::Display for ConfigError {
             Self::NonLoopbackBindAddress => {
                 "non-loopback binding is disabled until authentication is implemented"
             }
+            Self::InvalidPersistence => "invalid or unsupported persistence configuration",
             Self::InvalidShardCount => {
                 "FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros"
             }
@@ -171,6 +231,53 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistence_is_disabled_only_when_all_overrides_are_absent() {
+        let parse = |m: Option<&str>, d: Option<&str>, p: Option<&str>| {
+            PersistenceConfig::from_overrides(
+                m.map(OsStr::new),
+                d.map(OsStr::new),
+                p.map(OsStr::new),
+            )
+        };
+        assert!(parse(None, None, None).unwrap().is_none());
+        for bits in 1..7 {
+            assert!(matches!(
+                parse(
+                    (bits & 1 != 0).then_some("reopen"),
+                    (bits & 2 != 0).then_some("/private"),
+                    (bits & 4 != 0).then_some("always")
+                ),
+                Err(ConfigError::InvalidPersistence)
+            ));
+        }
+        for (m, d, p) in [
+            ("", "/private", "never"),
+            ("auto", "/private", "always"),
+            ("initialize", "relative", "never"),
+            ("reopen", "/", "always"),
+            ("reopen", "/parent/../db", "always"),
+            ("reopen", "/private", "Always"),
+            ("reopen", "/private", ""),
+            ("reopen", "/db\0", "always"),
+        ] {
+            assert!(matches!(
+                parse(Some(m), Some(d), Some(p)),
+                Err(ConfigError::InvalidPersistence)
+            ));
+        }
+        for m in ["initialize", "reopen"] {
+            for p in ["always", "everysec", "never"] {
+                let result = parse(Some(m), Some("/private"), Some(p));
+                if cfg!(all(target_os = "linux", target_env = "gnu")) {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
 
     #[test]
     fn default_configuration_is_valid() {

@@ -357,12 +357,13 @@ connection grace period and abort/join behavior. A synchronous cycle already
 underway can finish before cancellation is polled. No guard survives into
 sleep or drain. Embedders can drive cycles independently of TCP.
 
-## Future persistence boundary
+## Persistence boundary
 
-[ENG-001 and ADR-006](PERSISTENCE.md#open-question-for-adr-006) remain open.
-M3 does no serialization, append, replay or durable coordination. Preserve
-the intended validate, canonicalize, append, apply and reply order and the
-configured durability policy.
+At M3 acceptance, ENG-001 and ADR-006 remained open. The
+[M4A persistence contract](PERSISTENCE.md#open-question-for-adr-006) now
+defines their approved design. M3 does no serialization, append, replay
+or durable coordination. The intended validate, canonicalize, append,
+apply and reply order and the configured durability policy still apply.
 
 - The accepted positive assignment must carry the **actual D decided once**
   in an ordered internal RESP mutation. Never rebase seconds on append or
@@ -389,11 +390,13 @@ configured durability policy.
   or a time floor as needed). If safe visibility cannot be established,
   fail recovery before serving. Never assume the process-local floor survives.
 
-ADR-006 must also resolve stable admission and allocation across append,
-time passing during append, ordering of reclamation relative to later writes,
-bounded replay of intermediate versions, failure and cancellation. Neither
-SET check authorizes a durable append today. These are persistence blockers,
-independent of the M3B in-memory design.
+ADR-006 defines the design for stable admission and allocation across
+append, time passing during append, ordering of reclamation relative to
+later writes, bounded replay, failure and cancellation. The
+[M4E runtime](PERSISTENCE.md#m4e-runtime-integration) drives the private
+file owner and its rotating maintenance cursor. The owner persists each
+floor advance before another observation or reuse of released capacity.
+The separate M3 maintenance future runs only in memory mode.
 
 ## Deterministic regression matrix
 

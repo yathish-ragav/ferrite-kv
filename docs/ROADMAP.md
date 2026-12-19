@@ -8,7 +8,7 @@ security controls, approximate LRU eviction, and reproducible performance
 evidence. It is an engineering portfolio project and a platform for potential
 systems research, not a claim of Redis parity or production readiness.
 
-This checkpoint follows M3 functional acceptance and integration into
+M3 functional acceptance was followed by integration into
 `main` at `2e3137b9896766d56666daa277317439b27a022f`. The accepted baseline tags
 identify verified implementations, not production releases:
 
@@ -16,11 +16,13 @@ identify verified implementations, not production releases:
   — `0e6d5e2806be757d7288cc1ae6f7df31086f86d7`.
 - [M3 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m3-functional-baseline)
   — `7a0fafbaf546cdca7d5f881565f1068166f464aa`.
+- [M4 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m4-functional-baseline)
+  — `4f33febbbb1bde732079d49848c3adeb872bc8f4`.
 
 The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
 [M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
-scope and evidence. No experiment, workload, policy, architecture decision
-or production source is changed by this roadmap.
+scope and evidence. M4A architecture was independently accepted at
+`7295d7ca253d19cf8d71193af7cabdbb22eee612` with green CI.
 
 ## Milestones and acceptance gates
 
@@ -33,7 +35,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | Next, design pending | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -48,13 +50,13 @@ diagnosis and verification remain to be designed. Security-sensitive design
 and fault tests must begin when their affected subsystem is introduced,
 not wait for the numbered final review.
 
-## Open engineering obligations
+## Engineering obligations
 
 | Obligation | Current disposition | Closure requirement |
 | --- | --- | --- |
-| ENG-001 / ADR-006 | Open; required for M4A | Demonstrate an auditable ordering/admission/recovery design before integrating durable writes |
+| ENG-001 / ADR-006 | Closed within M4 scope | [M4F acceptance evidence](milestones/M4-ACCEPTANCE.md); independent review and green CI |
 | EXP-002 host qualification | Open; historical FAIL | Independently reviewed, genuinely qualified host and explicit operator approval; see next section |
-| M3 clock and recovery interaction | Open for M4 | Preserve absolute deadline semantics and define restart behavior, including rollback and unavailable clock handling |
+| M3 clock and recovery interaction | Accepted through M4F | Absolute deadlines, durable floors, rollback and unavailable clocks verified within contract |
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
 | Slow all-shard DBSIZE and maintenance starvation | Documented limitation | Preserve correctness, measure contention and latency in M8; optimize only with evidence |
 | Compatibility, security and reliability | Remaining v1 scope | Close at relevant implementation and final acceptance gates |
@@ -62,14 +64,14 @@ not wait for the numbered final review.
 
 ### M4 entry gate — persistence architecture
 
-The existing [persistence document](PERSISTENCE.md#open-question-for-adr-006)
-describes an intended validate → append → apply → reply sequence. Current
-SET does two-stage admission and synchronous application; the first check
-does not reserve capacity through a later asynchronous append. Calling
-the ordinary Store API after appending therefore does not provide a valid
-persistence contract.
+The accepted [persistence contract](PERSISTENCE.md#open-question-for-adr-006)
+and [implementation gates](PERSISTENCE.md#review-and-implementation-sequence)
+address the validate → append → apply → reply sequence. The shared
+in-memory SET path checks admission twice and can lose capacity between
+checks. The persistent owner prepares and reserves the transition under
+exclusive access before append and retains it through application.
 
-M4A must define and defend the design for:
+The accepted M4A design covers the following areas.
 
 - Accepted mutation ordering, admission and fallible allocation across the
   append boundary. An ultimately rejected write must not be logged as an
@@ -90,10 +92,20 @@ M4A must define and defend the design for:
   removals as well as accepted writes; do not depend on nondeterministic
   eviction or expiration timing to reconstruct durable state.
 
-ADR-006 and the revised persistence contract require review before
-production persistence implementation. Decide the least complex coherent
-design with explicit consequences for concurrency and memory. Do not
-assume a global writer must be faster or slower without measurement.
+ADR-006 and the persistence contract passed independent M4A review.
+M4B passed independent review and CI at
+`310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C private storage transitions
+and bounded semantic replay passed independent review and CI at
+`4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`.
+[M4D](PERSISTENCE.md#m4d-file-owner) passed independent review at
+`6fd33993db86654ff8962f9b740b0636e32b0520`. The accepted baseline includes
+the ext4 CI correction at `3913d1f711c1d55d6a6f28d5a550151141312321`
+and green run #46. [M4E](PERSISTENCE.md#m4e-runtime-integration) passed
+independent review and CI at `031debfea0b3fa222672174312431d612b7d9d27`
+(run #47). [M4F](milestones/M4-ACCEPTANCE.md) passed independent review
+and green CI run #48. M4 is functionally accepted and ENG-001 is closed
+within the defined persistence contract. Concurrency and memory trade-offs remain
+subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded
 file growth, disk exhaustion and operational limitations in the design.

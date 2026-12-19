@@ -129,7 +129,7 @@ when used. See the [library resource limits](SECURITY.md#library-commands-and-st
 
 The roadmap includes authentication
 (`AUTH`), and limited support for `INFO`, `QUIT`, `COMMAND`, and `CONFIG GET`.
-Eviction and append-only persistence are also planned.
+Eviction is also planned. [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) adds no wire commands.
 
 ## Encoder Response Types
 

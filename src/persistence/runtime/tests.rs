@@ -1,0 +1,503 @@
+use super::*;
+use crate::{
+    persistence::owner::{
+        Durability::{Always, Everysec, Never},
+        OpenMode::{Initialize, Reopen},
+        tests::{NOW, Temp, before_append, fail_next_sync},
+    },
+    storage::exclusive::INTERRUPT_APPLICATION,
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::mpsc,
+    task::{Context, Waker},
+};
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn set(value: &'static str) -> Command {
+    Command::Set {
+        key: "k".into(),
+        value: value.into(),
+    }
+}
+
+// No executor drives these requests. A single manual poll reaches either
+// permit acquisition or the reply slot. The queue length distinguishes them.
+fn start(queue: &Queue, command: Command) -> Pin<Box<impl Future<Output = Option<Response>> + '_>> {
+    let mut request = Box::pin(queue.execute(command));
+    assert!(
+        request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    request
+}
+
+#[tokio::test]
+async fn full_queue_counts_executing_turn_and_drains_abandoned_work_in_order() {
+    let tmp = Arc::new(Temp::new());
+    let queue = Queue::new().unwrap();
+    let (ready, receive) = oneshot::channel();
+    let (paused, entered) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    let file = tmp.open(Initialize, Everysec)?;
+                    before_append(move || {
+                        paused.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    });
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, receive).await.unwrap().unwrap();
+    let first = start(&queue, set("first"));
+    timeout(WAIT, entered).await.unwrap().unwrap();
+    drop(first);
+    let read = start(&queue, Command::Get("k".into()));
+    for _ in 0..14 {
+        drop(start(&queue, set("last")));
+    }
+    assert_eq!(queue.lock().pending.len(), 15);
+    assert_eq!(queue.slots.available_permits(), 0);
+    drop(start(&queue, set("cancelled")));
+    let waiting = start(&queue, set("cutoff"));
+    queue.drain();
+    assert_eq!(timeout(WAIT, waiting).await.unwrap(), None);
+    assert_eq!(queue.lock().pending.len(), 15);
+    release.send(()).unwrap();
+    assert_eq!(
+        timeout(WAIT, read).await.unwrap(),
+        Some(Response::bulk("first"))
+    );
+    timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert_eq!(tmp.metadata().synchronized_sequence, 15);
+    let mut db = tmp.open(Reopen, Never).unwrap();
+    assert_eq!(db.get(b"k").unwrap().unwrap(), b"last".as_slice());
+    db.close().unwrap();
+}
+
+#[tokio::test]
+async fn reserved_permit_cannot_cross_cutoff_and_lost_reply_sender_is_fatal() {
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    let all = queue
+        .slots
+        .clone()
+        .try_acquire_many_owned(CAPACITY as u32)
+        .unwrap();
+    let waiting = start(&queue, set("cancelled"));
+    drop(all);
+    // Tokio has granted the slot, but the future has not resumed to insert.
+    assert_eq!(queue.slots.available_permits(), CAPACITY - 1);
+    drop(waiting);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert!(queue.lock().pending.is_empty());
+
+    let permit = queue.slots.clone().try_acquire_owned().unwrap();
+    queue.drain();
+    assert!(!queue.handoff(Request {
+        command: set("late"),
+        reply: oneshot::channel().0,
+        _permit: permit,
+    }));
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert!(queue.lock().pending.is_empty());
+
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    let lost = start(&queue, Command::DbSize);
+    let queued = start(&queue, set("unstarted"));
+    drop(queue.lock().pending.pop_front());
+    assert_eq!(timeout(WAIT, lost).await.unwrap(), None);
+    assert_eq!(timeout(WAIT, queued).await.unwrap(), None);
+    assert!(*queue.shutdown().borrow());
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+}
+
+#[tokio::test]
+async fn application_panic_and_barrier_failure_stop_reads_and_discard_unstarted_writes() {
+    for panic in [false, true] {
+        let tmp = Arc::new(Temp::new());
+        let queue = Queue::new().unwrap();
+        let (ready, receive) = oneshot::channel();
+        let (paused, entered) = oneshot::channel();
+        let (release, resume) = mpsc::sync_channel(1);
+        let owner = {
+            let queue = queue.clone();
+            let tmp = tmp.clone();
+            tokio::task::spawn_blocking(move || {
+                queue.supervise_open(
+                    || {
+                        let file = tmp.open(Initialize, Always)?;
+                        before_append(move || {
+                            paused.send(()).unwrap();
+                            resume.recv_timeout(WAIT).unwrap();
+                            if panic {
+                                INTERRUPT_APPLICATION.set(true);
+                            } else {
+                                fail_next_sync();
+                            }
+                        });
+                        Ok(file)
+                    },
+                    ready,
+                )
+            })
+        };
+        timeout(WAIT, receive).await.unwrap().unwrap();
+        let mutation = start(&queue, set("accepted"));
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let get = start(&queue, Command::Get("k".into()));
+        let pending = start(&queue, set("unstarted"));
+        release.send(()).unwrap();
+        assert!(timeout(WAIT, owner).await.unwrap().unwrap().is_err());
+        assert!(*queue.shutdown().borrow());
+        for request in [mutation, get, pending] {
+            assert_eq!(timeout(WAIT, request).await.unwrap(), None);
+        }
+        assert_eq!(queue.slots.available_permits(), CAPACITY);
+        for command in [
+            Command::Ping(None),
+            Command::Echo("x".into()),
+            Command::DbSize,
+            set("late"),
+        ] {
+            assert_eq!(timeout(WAIT, queue.execute(command)).await.unwrap(), None);
+        }
+        assert_eq!(tmp.metadata().synchronized_sequence, 0);
+        let mut db = tmp.open(Reopen, Always).unwrap();
+        assert_eq!(db.get(b"k").unwrap().unwrap(), b"accepted".as_slice());
+        assert_eq!(db.status().unwrap().0.sequence, 1);
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn due_barrier_precedes_maintenance_and_saturated_fifo_without_reset() {
+    let tmp = Temp::new();
+    let mut db = tmp.open(Initialize, Everysec).unwrap();
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    let start_time = Instant::now();
+    NOW.set(Some(start_time));
+    db.set(b"k", b"start").unwrap();
+    let due = start_time + Duration::from_secs(1);
+    for _ in 0..CAPACITY {
+        drop(start(&queue, set("saturated")));
+    }
+    for i in 1..=9 {
+        NOW.set(Some(start_time + Duration::from_millis(i * 100)));
+        let Turn::Command(request) = queue.next(due, db.sync_deadline().unwrap()) else {
+            panic!()
+        };
+        execute_persistent(request.command, &mut db).unwrap();
+        drop(request._permit);
+        drop(start(&queue, set("next")));
+        assert_eq!(db.sync_deadline().unwrap(), Some(due));
+    }
+    NOW.set(Some(due));
+    assert_eq!(tmp.metadata().synchronized_sequence, 0);
+    assert!(matches!(
+        queue.next(due, db.sync_deadline().unwrap()),
+        Turn::Sync
+    ));
+    db.sync_if_due().unwrap();
+    assert_eq!(tmp.metadata().synchronized_sequence, 10);
+    assert!(matches!(
+        queue.next(due, db.sync_deadline().unwrap()),
+        Turn::Maintain
+    ));
+    db.maintain().unwrap();
+    assert_eq!(queue.lock().pending.len(), CAPACITY);
+    queue.drain();
+    queue.drive(&mut db).unwrap();
+    db.close().unwrap();
+    assert_eq!(tmp.metadata().synchronized_sequence, 26);
+    NOW.set(None);
+}
+
+#[test]
+fn recovery_cancellation_at_read_boundary_discards_state_and_never_publishes() {
+    let tmp = Temp::new();
+    let mut db = tmp.open(Initialize, Never).unwrap();
+    db.set(b"k", b"v").unwrap();
+    db.close().unwrap();
+    let previous = tmp.metadata();
+    let queue = Queue::new().unwrap();
+    let observer = queue.clone();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let (ready, mut receive) = oneshot::channel();
+    queue
+        .supervise_open(
+            || {
+                FileOwner::open_observed(
+                    &tmp.0,
+                    Reopen,
+                    Always,
+                    Default::default(),
+                    Default::default(),
+                    SystemClock,
+                    Some(Box::new(move || {
+                        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3 {
+                            observer.drain();
+                        }
+                        observer.progress()
+                    })),
+                )
+            },
+            ready,
+        )
+        .unwrap();
+    assert!(receive.try_recv().is_err());
+    assert_eq!(tmp.metadata(), previous);
+    assert!(*queue.shutdown().borrow());
+    tmp.open(Reopen, Always).unwrap().close().unwrap();
+}
+
+#[test]
+fn arrivals_do_not_feed_watchdog_and_progress_cannot_extend_drain() {
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    let idle = Instant::now() + MAINTENANCE;
+    queue.lock().progress = idle;
+    assert_eq!(queue.lock().deadline(), idle + WATCHDOG);
+    drop(start(&queue, Command::DbSize));
+    let active = queue.lock().deadline();
+    assert!(active <= idle + WATCHDOG);
+    drop(start(&queue, set("pending")));
+    assert_eq!(queue.lock().deadline(), active);
+    queue.drain();
+    let end = queue.lock().drain_by.unwrap();
+    queue.lock().progress = end - Duration::from_secs(1);
+    assert_eq!(queue.lock().deadline(), end);
+    queue.drain();
+    assert_eq!(queue.lock().drain_by, Some(end));
+}
+
+#[test]
+fn stalled_recovery_and_drain_force_process_failure_without_detaching() {
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "FERRITE_TEST_STALL_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let queue = Queue::new().unwrap();
+        let (ready, _receive) = oneshot::channel();
+        // Hold the actual owner inside open. Move only the monitored
+        // timestamp, leaving the watchdog and process exit path intact.
+        let result = queue.supervise_open(
+            || {
+                if mode == "drain" {
+                    queue.drain();
+                    queue.lock().drain_by = Some(Instant::now());
+                } else {
+                    queue.lock().progress = Instant::now() - WATCHDOG;
+                }
+                queue.monitor.notify_one();
+                thread::park_timeout(WAIT);
+                Err(Error::Invariant)
+            },
+            ready,
+        );
+        panic!("watchdog failed to terminate process: {result:?}");
+    }
+    for mode in ["recovery", "drain"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "persistence::runtime::tests::stalled_recovery_and_drain_force_process_failure_without_detaching"])
+            .env(CHILD, mode)
+            .stdout(Stdio::null())
+            .spawn().unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1));
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stalled owner escaped watchdog");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_everysec_barrier_failure_is_reported_after_successful_reply() {
+    let tmp = Arc::new(Temp::new());
+    let queue = Queue::new().unwrap();
+    let (ready, receive) = oneshot::channel();
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    let file = tmp.open(Initialize, Everysec)?;
+                    // Freeze before the first dirty append. Only close can sync.
+                    NOW.set(Some(Instant::now()));
+                    fail_next_sync();
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, receive).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(WAIT, queue.execute(set("dirty"))).await.unwrap(),
+        Some(Response::simple_string("OK"))
+    );
+    queue.drain();
+    assert!(matches!(
+        timeout(WAIT, owner).await.unwrap().unwrap(),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(tmp.metadata().synchronized_sequence, 0);
+    let mut db = tmp.open(Reopen, Never).unwrap();
+    assert_eq!(db.get(b"k").unwrap().unwrap(), b"dirty".as_slice());
+    db.close().unwrap();
+}
+
+#[tokio::test]
+async fn paused_mutation_excludes_followers_and_preserves_admission_order_on_drain() {
+    use crate::{
+        persistence::{
+            Effect, HEADER_BYTES, PROLOGUE_BYTES, RecordHeader, decode_record,
+            owner::tests::{after_apply, before_apply},
+        },
+        storage::{ShardCount, StorageLimits},
+    };
+    for shards in [1, 3, 16, 64] {
+        for boundary in [before_append, before_apply, after_apply] {
+            let tmp = Arc::new(Temp::new());
+            let queue = Queue::new().unwrap();
+            let (ready, receive) = oneshot::channel();
+            let (paused, entered) = oneshot::channel();
+            let (release, resume) = mpsc::sync_channel(1);
+            let owner = {
+                let queue = queue.clone();
+                let tmp = tmp.clone();
+                tokio::task::spawn_blocking(move || {
+                    queue.supervise_open(
+                        || {
+                            let db = FileOwner::open(
+                                &tmp.0,
+                                Initialize,
+                                Always,
+                                StorageLimits {
+                                    max_entries: 2,
+                                    max_payload_bytes: 4,
+                                },
+                                ShardCount::new(shards).unwrap(),
+                            )?;
+                            boundary(move || {
+                                paused.send(()).unwrap();
+                                resume.recv_timeout(WAIT).unwrap();
+                            });
+                            Ok(db)
+                        },
+                        ready,
+                    )
+                })
+            };
+            timeout(WAIT, receive).await.unwrap().unwrap();
+            let first = start(&queue, set("v"));
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            drop(first);
+            let put = |key: &'static str| Command::Set {
+                key: key.into(),
+                value: "x".into(),
+            };
+            let expire = |seconds| Command::Expire {
+                key: "k".into(),
+                seconds,
+            };
+            let cases = [
+                (Command::Get("k".into()), Response::bulk("v")),
+                (put("b"), Response::simple_string("OK")),
+                (
+                    put("c"),
+                    Response::error("ERR storage entry limit exceeded"),
+                ),
+                (Command::DbSize, Response::integer(2)),
+                (expire(3600), Response::integer(1)),
+                (
+                    set("too big"),
+                    Response::error("ERR storage payload limit exceeded"),
+                ),
+                (expire(7200), Response::integer(1)),
+                (Command::DbSize, Response::integer(2)),
+                (
+                    Command::Exists(vec!["k".into(), "k".into(), "b".into()]),
+                    Response::integer(3),
+                ),
+                (
+                    Command::Del(vec!["b".into(), "k".into(), "b".into()]),
+                    Response::integer(2),
+                ),
+                (Command::DbSize, Response::integer(0)),
+                (put("c"), Response::simple_string("OK")),
+            ];
+            let replies = cases.map(|(command, expected)| (start(&queue, command), expected));
+            queue.drain();
+            assert_eq!(queue.lock().pending.len(), replies.len());
+            assert_eq!(tmp.metadata().synchronized_sequence, 0);
+            release.send(()).unwrap();
+            for (reply, expected) in replies {
+                assert_eq!(timeout(WAIT, reply).await.unwrap(), Some(expected));
+            }
+            timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+            assert_eq!(queue.slots.available_permits(), CAPACITY);
+            assert_eq!(tmp.metadata().synchronized_sequence, 6);
+
+            let log = std::fs::read(tmp.0.join("data.aof")).unwrap();
+            let mut bytes = &log[PROLOGUE_BYTES..];
+            for sequence in 1..=6 {
+                let header = RecordHeader::decode(&bytes[..HEADER_BYTES]).unwrap();
+                let (record, rest) = bytes.split_at(header.record_len().unwrap());
+                let expected = match sequence {
+                    1 => Effect::Set {
+                        key: b"k",
+                        value: b"v",
+                    },
+                    2 => Effect::Set {
+                        key: b"b",
+                        value: b"x",
+                    },
+                    3 | 4 => Effect::PexpireAt {
+                        key: b"k",
+                        deadline: header.time as i64
+                            + if sequence == 3 { 3_600_000 } else { 7_200_000 },
+                    },
+                    5 => Effect::Del(vec![b"b", b"k"]),
+                    6 => Effect::Set {
+                        key: b"c",
+                        value: b"x",
+                    },
+                    _ => unreachable!(),
+                };
+                assert_eq!(header.sequence, sequence);
+                assert_eq!(decode_record(record).unwrap().effect, expected);
+                bytes = rest;
+            }
+            assert!(bytes.is_empty());
+            let mut db = tmp.open(Reopen, Never).unwrap();
+            assert_eq!(db.dbsize(), Ok(1));
+            assert_eq!(db.get(b"c").unwrap().as_deref(), Some(&b"x"[..]));
+            db.close().unwrap();
+        }
+    }
+}

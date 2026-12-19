@@ -1,0 +1,570 @@
+//! Blocking Linux file owner. Drive from one thread. Call `close` for a
+//! checked shutdown. Dropping the owner models loss of the process.
+use super::{
+    CodecError, MAX_BULK, MAX_RECORD_BYTES, Metadata, Prefix, ReplayError, format, replay,
+};
+use crate::storage::{
+    Clock, ExpireError, ShardCount, StorageError, StorageLimits, SystemClock, Ttl,
+    exclusive::{Exclusive, PrepareError, Prepared},
+};
+use bytes::Bytes;
+use files::Directory;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+mod files;
+mod repair;
+pub use repair::{RepairEvidence, RepairReview};
+#[cfg(test)]
+pub(super) mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Initialize,
+    Reopen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    Always,
+    Everysec,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    Storage(StorageError),
+    Expire(ExpireError),
+    Arguments,
+}
+
+/// Only a rejection leaves a running owner available for another turn.
+/// Errors contain no path, record or argument bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Rejected(Rejection),
+    Stopped,
+    Busy,
+    UnsafePath,
+    UnsupportedFilesystem,
+    UnexpectedFiles,
+    Changed,
+    Extent,
+    Exhausted,
+    Invariant,
+    RepairRefused,
+    Io(io::ErrorKind),
+    Codec(CodecError),
+    Replay(ReplayError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "persistence error ({self:?})")
+    }
+}
+impl std::error::Error for Error {}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.kind())
+    }
+}
+impl From<nix::errno::Errno> for Error {
+    fn from(e: nix::errno::Errno) -> Self {
+        io::Error::from(e).into()
+    }
+}
+impl From<CodecError> for Error {
+    fn from(e: CodecError) -> Self {
+        Self::Codec(e)
+    }
+}
+impl From<ReplayError> for Error {
+    fn from(e: ReplayError) -> Self {
+        Self::Replay(e)
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    PrologueWrite,
+    PrologueSync,
+    PrologueDirectory,
+    MetadataWrite,
+    MetadataSync,
+    Replace,
+    DirectorySync,
+    Replay,
+    AofSync,
+    Encode,
+    Append,
+    Apply,
+    Applied,
+    Release,
+    Close,
+    Preserve,
+    BackupDataSync,
+    BackupMetadataSync,
+    BackupDirectorySync,
+    Preserved,
+    Truncate,
+    Truncated,
+    RepairSync,
+}
+
+#[inline]
+fn point(stage: Stage) -> Result<()> {
+    #[cfg(test)]
+    tests::checkpoint(stage)?;
+    #[cfg(not(test))]
+    let _ = stage;
+    Ok(())
+}
+
+pub(super) fn monotonic() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::NOW.get() {
+        return now;
+    }
+    Instant::now()
+}
+
+/// Report completed work. Only private recovery may act on the stop flag.
+pub(super) type Progress = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct RecoveryReader<'a> {
+    dir: &'a Directory,
+    file: &'a mut File,
+    cancelled: bool,
+}
+
+impl Read for RecoveryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if self.dir.progress() {
+            self.cancelled = true;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(n)
+    }
+}
+
+fn write_all(writer: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    write_progress(writer, bytes, || {})
+}
+
+fn write_progress(writer: &mut impl Write, mut bytes: &[u8], progress: impl Fn()) -> Result<()> {
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => return Err(Error::Io(io::ErrorKind::WriteZero)),
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Extent)?;
+                // Complete append goes straight to acceptance and application.
+                if !bytes.is_empty() {
+                    progress();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+struct Journal {
+    aof: File,
+    dir: Directory,
+    accepted: Prefix,
+    installed: Metadata,
+    policy: Durability,
+    due: Option<Instant>,
+    buffer: Vec<u8>,
+}
+
+impl Journal {
+    fn check(&self) -> Result<()> {
+        self.dir.check_aof(&self.aof, self.accepted.end_offset)?;
+        if self.dir.read_meta()? != self.installed {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
+    fn publish_floor(&mut self, time: u64) -> Result<()> {
+        if time < self.installed.floor {
+            return Err(Error::Invariant);
+        }
+        if time > self.installed.floor {
+            let next = Metadata {
+                floor: time,
+                ..self.installed
+            };
+            self.dir.publish(Some(self.installed), next)?;
+            self.installed = next;
+        }
+        Ok(())
+    }
+
+    fn barrier(&mut self, floor: u64) -> Result<()> {
+        self.check()?;
+        let p = self.accepted;
+        if p.sequence < self.installed.synchronized_sequence
+            || p.sequence.cmp(&self.installed.synchronized_sequence)
+                != p.end_offset.cmp(&self.installed.synchronized_end)
+            || (p.sequence == self.installed.synchronized_sequence
+                && p.checksum != self.installed.synchronized_crc)
+            || floor < self.installed.floor
+            || floor < p.time
+        {
+            return Err(Error::Invariant);
+        }
+        point(Stage::AofSync)?;
+        self.aof.sync_all()?;
+        self.dir.progress();
+        self.dir.check_aof(&self.aof, p.end_offset)?;
+        let next = Metadata {
+            floor,
+            synchronized_sequence: p.sequence,
+            synchronized_end: p.end_offset,
+            synchronized_crc: p.checksum,
+            ..self.installed
+        };
+        self.dir.publish(Some(self.installed), next)?;
+        self.installed = next;
+        self.due = None;
+        Ok(())
+    }
+
+    fn commit(&mut self, plan: Prepared<'_, '_>) -> Result<usize> {
+        let time = plan.time();
+        let Some(effect) = plan.effect() else {
+            self.publish_floor(time)?;
+            return Ok(plan.apply());
+        };
+        let sequence = self
+            .accepted
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::Exhausted)?;
+        point(Stage::Encode)?;
+        let (header, checksum) = format::encode_into(
+            &mut self.buffer,
+            sequence,
+            time,
+            self.accepted.checksum,
+            effect,
+        )?;
+        let end_offset = header.end_offset(self.accepted.end_offset)?;
+        self.publish_floor(time)?;
+        self.dir.check_aof(&self.aof, self.accepted.end_offset)?;
+        point(Stage::Append)?;
+        #[cfg(test)]
+        let writer = &mut tests::Scripted(&mut self.aof);
+        #[cfg(not(test))]
+        let writer = &mut self.aof;
+        write_progress(writer, &self.buffer, || {
+            self.dir.progress();
+        })?;
+        self.accepted = Prefix {
+            sequence,
+            time,
+            end_offset,
+            checksum,
+        };
+        let completed = monotonic();
+        point(Stage::Apply)?;
+        let result = plan.apply();
+        point(Stage::Applied)?;
+        self.dir.progress();
+        self.dir.check_aof(&self.aof, end_offset)?;
+        match self.policy {
+            Durability::Always => self.barrier(time)?,
+            Durability::Everysec if self.due.is_none() => {
+                self.due = Some(
+                    completed
+                        .checked_add(Duration::from_secs(1))
+                        .ok_or(Error::Exhausted)?,
+                );
+            }
+            _ => {}
+        }
+        Ok(result)
+    }
+}
+
+#[must_use = "call close for checked shutdown"]
+pub struct FileOwner {
+    store: Exclusive,
+    journal: Journal,
+    stopped: bool,
+    cursor: usize,
+}
+
+impl FileOwner {
+    /// The directory must already exist. Neither mode falls back to the other.
+    pub fn open(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        limits: StorageLimits,
+        shards: ShardCount,
+    ) -> Result<Self> {
+        Self::open_with_clock(path, mode, policy, limits, shards, SystemClock)
+    }
+
+    fn open_with_clock(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        limits: StorageLimits,
+        shards: ShardCount,
+        clock: impl Clock + 'static,
+    ) -> Result<Self> {
+        Self::open_observed(path, mode, policy, limits, shards, clock, None)
+    }
+
+    pub(super) fn open_observed(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        limits: StorageLimits,
+        shards: ShardCount,
+        clock: impl Clock + 'static,
+        progress: Option<Progress>,
+    ) -> Result<Self> {
+        limits
+            .validate()
+            .map_err(|e| Error::Rejected(Rejection::Storage(e)))?;
+        let create = mode == OpenMode::Initialize;
+        let mut dir = Directory::acquire(path, create)?;
+        dir.progress = progress;
+        if dir.progress() {
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        let mut aof = dir.open_aof(create)?;
+        let meta = if create {
+            files::initialize(&dir, &mut aof)?
+        } else {
+            dir.read_meta()?
+        };
+        Self::recover(dir, aof, meta, policy, limits, shards, clock)
+    }
+
+    fn recover(
+        dir: Directory,
+        mut aof: File,
+        installed: Metadata,
+        policy: Durability,
+        limits: StorageLimits,
+        shards: ShardCount,
+        clock: impl Clock + 'static,
+    ) -> Result<Self> {
+        let extent = aof.metadata()?.len();
+        aof.rewind()?;
+        point(Stage::Replay)?;
+        if dir.progress() {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        let mut reader = RecoveryReader {
+            dir: &dir,
+            file: &mut aof,
+            cancelled: false,
+        };
+        let result = replay::replay(
+            &mut reader,
+            extent,
+            &installed.encode()?,
+            limits,
+            shards,
+            clock,
+        );
+        if reader.cancelled {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        let (store, accepted) = result?;
+        if dir.progress() {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        dir.check_aof(&aof, extent)?;
+        dir.remove_stale()?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(MAX_RECORD_BYTES)
+            .map_err(|_| CodecError::Allocation)?;
+        let mut journal = Journal {
+            aof,
+            dir,
+            installed,
+            accepted,
+            policy,
+            due: None,
+            buffer,
+        };
+        // All policies require a clean recovery barrier, even on an empty pair.
+        journal.barrier(store.floor())?;
+        Ok(Self {
+            store,
+            journal,
+            stopped: false,
+            cursor: 0,
+        })
+    }
+
+    /// Last accepted in-memory boundary and last fully published metadata.
+    /// A fatal error makes this owner unusable even if caught by the caller.
+    pub fn status(&self) -> Result<(Prefix, Metadata)> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        Ok((self.journal.accepted, self.journal.installed))
+    }
+
+    /// Arm the caller's idle wakeup for this absolute monotonic instant.
+    pub fn sync_deadline(&self) -> Result<Option<Instant>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        Ok(self.journal.due)
+    }
+
+    /// Idle driver for a blocking caller. Returns immediately if clean.
+    pub fn wait_for_sync(&mut self) -> Result<()> {
+        if let Some(at) = self.sync_deadline()? {
+            while let Some(remaining) = at.checked_duration_since(monotonic()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                #[cfg(test)]
+                if tests::NOW.get().is_some() {
+                    tests::NOW.set(Some(at));
+                    break;
+                }
+                std::thread::sleep(remaining);
+            }
+        }
+        self.sync_if_due()
+    }
+
+    pub fn sync_if_due(&mut self) -> Result<()> {
+        self.turn(|_| Ok(()))
+    }
+
+    fn turn<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        // Poison first, including if application unwinds. Only a completed
+        // turn or known rejection may reopen admission.
+        self.stopped = true;
+        self.journal.check()?;
+        if self.journal.due.is_some_and(|due| monotonic() >= due) {
+            self.journal.barrier(self.store.floor())?;
+        }
+        let result = op(self);
+        if result.is_ok() || matches!(result, Err(Error::Rejected(_))) {
+            self.journal.publish_floor(self.store.floor())?;
+            point(Stage::Release)?;
+            self.stopped = false;
+        }
+        result
+    }
+
+    fn mutate<'a>(
+        &mut self,
+        prepare: impl for<'s> FnOnce(
+            &'s mut Exclusive,
+        ) -> std::result::Result<Prepared<'s, 'a>, PrepareError>,
+    ) -> Result<usize> {
+        let plan = prepare(&mut self.store).map_err(|e| match e {
+            PrepareError::Storage(e) => Error::Rejected(Rejection::Storage(e)),
+            PrepareError::Expire(e) => Error::Rejected(Rejection::Expire(e)),
+            PrepareError::Format(CodecError::Length | CodecError::Effect) => {
+                Error::Rejected(Rejection::Arguments)
+            }
+            _ => Error::Invariant,
+        })?;
+        self.journal.commit(plan)
+    }
+
+    pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.turn(|s| s.mutate(|db| db.prepare_set(key, value)).map(|_| ()))
+    }
+    pub fn del(&mut self, keys: &[&[u8]]) -> Result<usize> {
+        self.turn(|s| s.mutate(|db| db.prepare_del(keys, None)))
+    }
+    pub fn expire(&mut self, key: &[u8], seconds: i64) -> Result<bool> {
+        self.turn(|s| {
+            s.mutate(|db| db.prepare_expire(key, seconds))
+                .map(|n| n != 0)
+        })
+    }
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.turn(|s| {
+            check_key(key)?;
+            Ok(s.store.get(key))
+        })
+    }
+    pub fn ttl(&mut self, key: &[u8]) -> Result<Ttl> {
+        self.turn(|s| {
+            check_key(key)?;
+            Ok(s.store.ttl(key))
+        })
+    }
+    pub fn exists(&mut self, keys: &[&[u8]]) -> Result<usize> {
+        self.turn(|s| {
+            super::effect::validate_batch_bounds(keys, b"EXISTS")
+                .map_err(|_| Error::Rejected(Rejection::Arguments))?;
+            Ok(s.store.exists(keys))
+        })
+    }
+    pub fn dbsize(&mut self) -> Result<usize> {
+        self.turn(|s| Ok(s.store.dbsize()))
+    }
+    pub(super) fn take_clock_failure(&self) -> bool {
+        self.store.take_clock_failure()
+    }
+
+    pub fn maintain(&mut self) -> Result<usize> {
+        self.turn(|s| {
+            s.store
+                .maintain(&mut s.cursor, |time| s.journal.publish_floor(time))
+        })
+    }
+
+    /// Close the data descriptor before the directory and lock. A failed
+    /// owner performs no further writes, including on drop.
+    pub fn close(mut self) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        self.journal.check()?;
+        let dirty = self.journal.installed.synchronized_sequence != self.journal.accepted.sequence;
+        match self.journal.policy {
+            Durability::Everysec if dirty => self.journal.barrier(self.store.floor())?,
+            Durability::Always if dirty => return Err(Error::Invariant),
+            _ => {}
+        }
+        point(Stage::Close)?;
+        nix::unistd::close(self.journal.aof)?;
+        self.journal.dir.close()
+    }
+}
+
+fn check_key(key: &[u8]) -> Result<()> {
+    if key.len() > MAX_BULK {
+        return Err(Error::Rejected(Rejection::Arguments));
+    }
+    Ok(())
+}

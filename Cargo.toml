@@ -19,3 +19,6 @@ tracing-subscriber = { version = "0.3", features = [
     "env-filter",
     "fmt",
 ] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+nix = { version = "0.31.4", default-features = false, features = ["dir", "fs", "user"] }

@@ -1,9 +1,9 @@
 use std::sync::atomic::Ordering::SeqCst;
 
-use super::Store;
+use super::{Accounting, ShardState, Store};
 
-const SHARDS_PER_CYCLE: usize = 8;
-const CANDIDATES_PER_SHARD: usize = 4;
+pub(super) const SHARDS_PER_CYCLE: usize = 8;
+pub(super) const CANDIDATES_PER_SHARD: usize = 4;
 
 /// Keep one driver per store across cycles. Scheduling belongs to the caller.
 pub struct ExpirationMaintenance<'a> {
@@ -53,26 +53,11 @@ impl ExpirationMaintenance<'_> {
                 continue;
             };
 
-            // Fix the bound before unlinking. Each original member can be
-            // inspected at most once, even when only one live key remains.
             let mut next = *usage;
-            for _ in 0..CANDIDATES_PER_SHARD.min(shard.volatile) {
-                let key = shard.cursor.as_ref().expect("nonempty volatile list");
-                let links = shard.entries[key]
-                    .expiration
-                    .as_ref()
-                    .expect("linked volatile member");
-                work.inspected += 1;
-                if links.remaining(now).is_some() {
-                    shard.cursor = Some(links.next.clone());
-                } else {
-                    // The common unlink advances or clears the cursor.
-                    let key = key.clone();
-                    shard.remove_charged(&key, &mut next, || now);
-                    work.removed += 1;
-                }
-            }
+            let (inspected, removed) = shard.sweep(&mut next, now, CANDIDATES_PER_SHARD);
             *usage = next;
+            work.inspected += inspected;
+            work.removed += removed;
         }
         work
     }
@@ -80,5 +65,35 @@ impl ExpirationMaintenance<'_> {
     /// Consume coalesced failures from both foreground commands and cleanup.
     pub fn take_clock_failure(&self) -> bool {
         self.store.clock.failed.swap(false, SeqCst)
+    }
+}
+
+impl ShardState {
+    pub(super) fn sweep(
+        &mut self,
+        usage: &mut Accounting,
+        now: u64,
+        limit: usize,
+    ) -> (usize, usize) {
+        // Fix the bound before unlinking. Each original member can be
+        // inspected at most once, even when only one live key remains.
+        let inspected = limit.min(self.volatile);
+        let mut removed = 0;
+        for _ in 0..inspected {
+            let key = self.cursor.as_ref().expect("nonempty volatile list");
+            let links = self.entries[key]
+                .expiration
+                .as_ref()
+                .expect("linked volatile member");
+            if links.remaining(now).is_some() {
+                self.cursor = Some(links.next.clone());
+            } else {
+                // The common unlink advances or clears the cursor.
+                let key = key.clone();
+                self.remove_charged(&key, usage, || now);
+                removed += 1;
+            }
+        }
+        (inspected, removed)
     }
 }

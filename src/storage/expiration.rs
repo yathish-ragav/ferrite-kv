@@ -66,6 +66,19 @@ impl ShardState {
             .expect("resident under shard lock")
             .0
             .clone();
+        self.splice_in(stored, deadline);
+        self.volatile = self
+            .volatile
+            .checked_add(1)
+            .expect("bounded by shard length");
+        usage.volatile = usage
+            .volatile
+            .checked_add(1)
+            .expect("bounded by resident count");
+    }
+
+    /// The key handle has already been shared. Further clones only retain it.
+    pub(super) fn splice_in(&mut self, stored: Bytes, deadline: i64) {
         let (prev, next) = if let Some(head) = self.cursor.clone() {
             let tail = self.links_mut(&head).prev.clone();
             self.links_mut(&tail).next = stored.clone();
@@ -84,14 +97,6 @@ impl ShardState {
             prev,
             next,
         });
-        self.volatile = self
-            .volatile
-            .checked_add(1)
-            .expect("bounded by shard length");
-        usage.volatile = usage
-            .volatile
-            .checked_add(1)
-            .expect("bounded by resident count");
     }
 
     /// The caller has detached this record from its entry under both guards.
@@ -101,6 +106,10 @@ impl ShardState {
             .volatile
             .checked_sub(1)
             .expect("charged volatile resident");
+        self.splice_out(key, links);
+    }
+
+    pub(super) fn splice_out(&mut self, key: &[u8], links: Expiration) {
         if self.volatile == 0 {
             self.cursor = None;
             return;
@@ -156,6 +165,13 @@ impl ShardState {
     }
 }
 
+pub(super) fn deadline_at(now: u64, duration: i64) -> Result<i64, ExpireError> {
+    i64::try_from(now)
+        .ok()
+        .and_then(|t| t.checked_add(duration))
+        .ok_or(ExpireError::OutOfRange)
+}
+
 impl Store {
     /// Return a live key's remaining time without reclaiming expired residents.
     pub async fn ttl(&self, key: &[u8]) -> Ttl {
@@ -187,10 +203,7 @@ impl Store {
 
         // Validate the absolute time even for missing or already expired keys.
         let now = self.clock.sample().ok_or(ExpireError::ClockUnavailable)?;
-        let deadline = i64::try_from(now)
-            .ok()
-            .and_then(|t| t.checked_add(duration))
-            .ok_or(ExpireError::OutOfRange)?;
+        let deadline = deadline_at(now, duration)?;
         let Some(entry) = shard.entries.get_mut(key) else {
             return Ok(false);
         };

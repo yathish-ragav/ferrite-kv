@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrite_kv::config::{ConfigError, ServerConfig};
+use ferrite_kv::config::{ConfigError, PersistenceConfig, ServerConfig};
 use ferrite_kv::error::FerriteError;
 use ferrite_kv::server::{connection::handle_connection, listener};
 use ferrite_kv::storage::Store;
@@ -39,17 +39,31 @@ async fn run_server() -> Result<(), FerriteError> {
         std::env::var_os("FERRITE_BIND_ADDR").as_deref(),
         std::env::var_os("FERRITE_SHARD_COUNT").as_deref(),
     )?;
-    let store = Arc::new(
-        Store::with_shard_count(config.storage_limits, config.storage_shards)
-            .map_err(ConfigError::Storage)?,
-    );
-    // Register before binding, since bind logs the actual address.
+    let persistence = PersistenceConfig::from_overrides(
+        std::env::var_os("FERRITE_AOF_MODE").as_deref(),
+        std::env::var_os("FERRITE_AOF_DIR").as_deref(),
+        std::env::var_os("FERRITE_AOF_POLICY").as_deref(),
+    )?;
+    // Register before either persistent recovery or in-memory bind.
     let signal = shutdown_signal().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to register shutdown signals: {error}"),
         )
     })?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(settings) = persistence {
+        return ferrite_kv::server::persistent::run(config, settings, signal).await;
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    if persistence.is_some() {
+        return Err(ConfigError::InvalidPersistence.into());
+    }
+
+    let store = Arc::new(
+        Store::with_shard_count(config.storage_limits, config.storage_shards)
+            .map_err(ConfigError::Storage)?,
+    );
     let socket = listener::bind(&config).await?;
 
     let (shutdown, receiver) = watch::channel(false);
