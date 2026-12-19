@@ -1,14 +1,14 @@
 # FerriteKV Security
 
 **M5A accepted at `c104f65abbc794d611070b32611910af2db6b0f3` with CI #52.
-M5B loopback authentication is implemented and awaits independent engineering
-review and CI.** This document retains the accepted normative M5 contract.
+M5B loopback authentication accepted at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
+with CI #53 and 321 passing default Rust tests. M5C operational metadata is
+implemented pending independent engineering review and CI.** This document retains the accepted normative M5 contract.
 [ADR-007](adr/007-authentication-and-authorization.md) explains the choices.
 [M5 gates](ROADMAP.md#m5-security-gates) require separate approval for later
 increments. M5B implements AUTH, QUIT and the credential-file policy below.
 The accepted M4 binary provides no protection from a password setting.
-M5C operational metadata, M5D external exposure and M5E integrated acceptance
-remain separately gated.
+M5D external exposure and M5E integrated acceptance remain separately gated.
 
 ## Accepted M4 behavior
 
@@ -187,9 +187,10 @@ records as fallible even where ownership is trusted.
 
 ## Proposed M5 contract
 
-The M5A design is accepted. The startup, framing, authorization, AUTH and
-QUIT requirements are implemented in M5B. The later-gated provisions below
-remain the design contract for their respective increments.
+The M5A design and M5B startup, framing, authorization, AUTH and QUIT
+implementation are accepted. M5C implements the operational metadata section
+below. Later-gated provisions remain the design contract for their respective
+increments.
 
 The requirements below apply to the executable and its secure serving
 path. With the password disabled, retain the nine existing commands,
@@ -627,7 +628,8 @@ executed on another OS. Unprivileged ownership tests inject the wrong UID
 in entry metadata; they do not change a live file to another UID. A
 device node rejection is exercised through the private-path boundary.
 Bind-mount aliases and concurrent changes remain excluded deployment
-conditions. Independent engineering review and CI for M5B remain pending.
+conditions. This evidence records the M5B implementation before its independent acceptance
+and green CI #53.
 
 ## Redis 6.0.16 compatibility evidence
 
@@ -677,7 +679,7 @@ on fresh sockets too. No M5 implementation or benchmark was run.
   RESP2 requests. [The ping selection](https://github.com/redis/redis/blob/6.0.16/src/redis-benchmark.c#L1676-L1699)
   includes inline PING, which is terminal here. Only the multibulk form
   (`ping_mbulk`), plain SET and GET are targets among those built-ins.
-  Source inspection and future protocol fixtures establish expectations,
+  Source inspection and bounded protocol fixtures establish expectations,
   never throughput or end-to-end benchmark certification. Avoid real
   credentials in tool arguments, environment captures and shell history.
 
@@ -710,11 +712,45 @@ python3 -B tests/differential/redis_authentication.py \
   --redis-cli /path/to/redis-cli
 ```
 
+### M5C local verification evidence
+
+The full locked Rust suite passed on GNU/Linux x86-64 using real loopback
+sockets and supported ext4 fixtures. All 321 accepted M5B tests are retained,
+with five additional tests (258 library, 7 executable-unit, 34 server-runtime
+and 27 TCP tests, **326 total**). The new tests cover the independent golden
+descriptor bytes and encoder budgets, ordinary parser exclusion, deterministic
+TCP fragmentation, golden metadata replies and static errors across all
+eight backend/mode combinations, and pending denial and framing thresholds.
+Existing controlled shared-lock and persistent-FIFO regressions now also
+exercise authorized metadata and denial paths. The clock, accounting,
+expiration links, accepted AOF prefix and metadata bytes remain unchanged
+before the next authorized turn. The subsequent canonical SET and repeated
+recovery checks retain the M4 oracles.
+
+All seven repository checks passed (format, format check, locked check of all
+targets, full locked tests, Clippy with warnings denied, locked release build,
+and Git whitespace check). No dependency or CI fixture changes are needed.
+
+The same pinned [client correctness fixture](../tests/differential/redis_authentication.py)
+now covers the metadata subset as well as the M5B connection commands. The
+reference passed in both modes and FerriteKV passed all eight combinations.
+The fixture checks typed configuration discovery on a separate setup socket,
+seven-field COMMAND descriptors and GET help fields, fresh AUTH-prefixed
+PING/SET/GET/QUIT pipelines, explicit redis-cli INFO/CONFIG calls and actual
+redis-cli help startup with isolated history and configuration. The initial
+script run had an incorrect fixture indentation that closed the server before
+its metadata check. The corrected fixture passed in full. The reference Redis
+and redis-cli hashes above matched; the tested M5C release SHA-256 was
+`1bb7140b624954bc3c98c098ce3175e97b18471e9f4d465ab6351df5b7b7a6b9`.
+These bounded correctness cases make no workload or performance claim.
+Independent M5C engineering review and CI remain pending.
+
 ## Deterministic regression matrix
 
 This matrix governs M5 acceptance. M5B implements applicable S1–S11,
-loopback-only S13 and the AUTH/QUIT part of S14. M5C–M5E retain their
-separate acceptance requirements. Use fixed synthetic fixtures,
+loopback-only S13 and the AUTH/QUIT part of S14. M5C adds metadata coverage
+for S3, S5–S8, S10–S12 and relevant S14 client fixtures. M5D–M5E retain
+their separate acceptance requirements. Use fixed synthetic fixtures,
 controlled monotonic and storage clocks, manual polls, paused owners,
 barriers and bounded waits. Use real ephemeral loopback TCP sockets
 for network integration and private supported ext4 fixtures for AOF.

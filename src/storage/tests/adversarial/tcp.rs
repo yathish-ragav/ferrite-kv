@@ -310,32 +310,36 @@ async fn authentication_gate_preserves_shared_locks_clock_and_expiration() {
             SecurityPolicy::synthetic(),
             tokio::time::Instant::now(),
         ));
+        let before_calls = crate::command::EXECUTOR_CALLS.get();
         let denied = [
             request(&[b"GET", b"volatile"]),
             request(&[b"SET", b"permanent", b"bad"]),
             request(&[b"DEL", b"volatile"]),
             request(&[b"EXPIRE", b"volatile", b"0"]),
+            request(&[b"INFO"]),
             request(&[b"AUTH", b"wrong"]),
             request(&[b"AUTH", &[b'a'; 64]]),
             request(&[b"AUTH", &[b'a'; 64]]),
+            request(&[b"INFO", b"persistence"]),
+            request(&[b"CONFIG", b"GET", b"appendonly"]),
+            request(&[b"COMMAND"]),
+            request(&[b"CONFIG", b"SET", b"appendonly", b"yes"]),
         ]
         .concat();
         client.write_all(&denied).await.unwrap();
-        let mut response = vec![
-            0;
-            b"-NOAUTH Authentication required.\r\n".len() * 4
-                + b"-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n"
-                    .len()
-        ];
+        let expected = [
+            b"-NOAUTH Authentication required.\r\n".repeat(5),
+            b"-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n".to_vec(),
+            b"$30\r\n# Persistence\r\naof_enabled:0\r\n\r\n".to_vec(),
+            b"*2\r\n$10\r\nappendonly\r\n$2\r\nno\r\n".to_vec(),
+            crate::command::metadata::fixtures::COMMAND_REPLY.to_vec(),
+            b"-ERR unsupported command\r\n".to_vec(),
+        ]
+        .concat();
+        let mut response = vec![0; expected.len()];
         client.read_exact(&mut response).await.unwrap();
-        assert!(
-            response
-                == [
-                    b"-NOAUTH Authentication required.\r\n".repeat(4),
-                    b"-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n".to_vec()
-                ]
-                .concat()
-        );
+        assert!(response == expected);
+        assert_eq!(crate::command::EXECUTOR_CALLS.get(), before_calls);
         assert_eq!(clock.reads(), before);
         assert_eq!(db.clock.floor(), floor);
         assert_eq!(accounting.entries, 2);

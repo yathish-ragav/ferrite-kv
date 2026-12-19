@@ -102,6 +102,11 @@ async fn serve(
     shutdown: &watch::Receiver<bool>,
     mut session: Session<'_>,
 ) {
+    let aof_enabled = match database {
+        Database::Memory(_) => false,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        Database::Persistent(_) => true,
+    };
     let mut max_frame_bytes = session.decoder_limits().max_frame_bytes;
     let mut decoder = Decoder::new(session.decoder_limits()).expect("fixed valid session limits");
     let encoder = Encoder::default();
@@ -133,19 +138,27 @@ async fn serve(
                         login,
                     } => (response, terminal, login),
                     Gate::Authorized(request) => {
-                        let response = match Command::parse(request) {
-                            Ok(_) if stopping(shutdown) => return,
-                            Ok(command) => match database {
-                                Database::Memory(store) => command::execute(command, store).await,
-                                #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                                Database::Persistent(queue) => {
-                                    let Some(response) = queue.execute(command).await else {
-                                        return;
-                                    };
-                                    response
-                                }
-                            },
-                            Err(error) => Response::error(error.message()),
+                        let response = if let Some(response) =
+                            command::metadata::reply(&request, aof_enabled)
+                        {
+                            response
+                        } else {
+                            match Command::parse(request) {
+                                Ok(_) if stopping(shutdown) => return,
+                                Ok(command) => match database {
+                                    Database::Memory(store) => {
+                                        command::execute(command, store).await
+                                    }
+                                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                                    Database::Persistent(queue) => {
+                                        let Some(response) = queue.execute(command).await else {
+                                            return;
+                                        };
+                                        response
+                                    }
+                                },
+                                Err(error) => Response::error(error.message()),
+                            }
                         };
                         (response, false, false)
                     }

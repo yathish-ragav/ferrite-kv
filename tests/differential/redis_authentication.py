@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded M5B AUTH/QUIT correctness fixtures. No raw transaction reports."""
+"""Bounded M5B/M5C connection and metadata correctness fixtures."""
 
 import argparse
 import base64
@@ -24,7 +24,8 @@ FERRITE = args.ferrite.absolute()
 REDIS = args.redis_server.absolute()
 CLI = args.redis_cli.absolute()
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(("FERRITE_", "REDISCLI_"))}
-BASE.update(TOKIO_WORKER_THREADS="2", RUST_LOG="info", NO_COLOR="1")
+BASE.update(TOKIO_WORKER_THREADS="2", RUST_LOG="info", NO_COLOR="1",
+            REDISCLI_HISTFILE=os.devnull, REDISCLI_RCFILE=os.devnull)
 SECRET = secrets.token_hex(32)
 WRONG = secrets.token_hex(32)
 
@@ -119,6 +120,94 @@ def direct(connect, ferrite, protected):
         receive(sock, b"+OK\r\n")
         require(sock.recv(1) == b"", "QUIT did not close")
 
+def typed_reply(stream, depth=0):
+    # Source-derived client fixtures decode types without logging responses.
+    require(depth <= 8, "response nesting exceeds fixture limit")
+    line = stream.readline(129)
+    require(line.endswith(b"\r\n") and len(line) <= 128, "invalid reply header")
+    prefix, body = line[:1], line[1:-2]
+    if prefix in (b"+", b"-"):
+        redacted(body)
+        return prefix, body
+    if prefix == b":":
+        return prefix, int(body)
+    if prefix == b"$":
+        size = int(body)
+        if size == -1:
+            return prefix, None
+        require(0 <= size <= 2 * 1024 * 1024, "bulk exceeds fixture limit")
+        value = stream.read(size)
+        require(len(value) == size and stream.read(2) == b"\r\n", "incomplete bulk")
+        redacted(value)
+        return prefix, value
+    require(prefix == b"*", "unsupported response type")
+    size = int(body)
+    require(0 <= size <= 1024, "array exceeds fixture limit")
+    return prefix, [typed_reply(stream, depth + 1) for _ in range(size)]
+
+
+def metadata(connect, endpoint, ferrite, protected, aof_enabled=False):
+    login = wire("AUTH", SECRET) if protected else b""
+    appendonly = b"yes" if aof_enabled else b"no"
+    # Separate setup connection follows redis-benchmark's CONFIG discovery.
+    with connect() as sock:
+        sock.settimeout(5)
+        sock.sendall(login + wire("CONFIG", "GET", "save") +
+                     wire("CONFIG", "GET", "appendonly") + wire("COMMAND"))
+        with sock.makefile("rb") as stream:
+            if protected:
+                require(typed_reply(stream) == (b"+", b"OK"), "setup login failed")
+            require(typed_reply(stream) == (b"*", [(b"$", b"save"), (b"$", b"")]),
+                    "save setup mismatch")
+            require(typed_reply(stream) == (b"*", [(b"$", b"appendonly"), (b"$", appendonly)]),
+                    "appendonly setup mismatch")
+            kind, descriptors = typed_reply(stream)
+            require(kind == b"*" and all(row[0] == b"*" and len(row[1]) == 7
+                                        for row in descriptors), "invalid help descriptors")
+            by_name = {row[1][0][1]: row[1] for row in descriptors}
+            get = by_name[b"get"]
+            require(get[0] == (b"$", b"get") and get[1] == (b":", 2)
+                    and get[3:6] == [(b":", 1)] * 3, "GET help descriptor mismatch")
+            if ferrite:
+                require(list(by_name) == [b"auth", b"command", b"config", b"dbsize",
+                        b"del", b"echo", b"exists", b"expire", b"get", b"info",
+                        b"ping", b"quit", b"set", b"ttl"], "metadata descriptor order mismatch")
+    if protected:
+        with connect() as sock:
+            sock.settimeout(5)
+            sock.sendall(wire("INFO") + wire("COMMAND") + wire("CONFIG", "GET", "save"))
+            receive(sock, b"-NOAUTH Authentication required.\r\n" * 3)
+    # One fixed AUTH-prefixed pipeline on a fresh workload connection.
+    with connect() as sock:
+        sock.settimeout(5)
+        sock.sendall(login + wire("PING") + wire("SET", "fixture", "value") +
+                     wire("GET", "fixture") + wire("QUIT"))
+        receive(sock, (b"+OK\r\n" if protected else b"") +
+                b"+PONG\r\n+OK\r\n$5\r\nvalue\r\n+OK\r\n")
+        require(sock.recv(1) == b"", "workload fixture QUIT did not close")
+    env = dict(BASE)
+    if protected:
+        env["REDISCLI_AUTH"] = SECRET
+    for command, expected in [
+        (["INFO", "server"], b"server_name:ferrite-kv" if ferrite else b"redis_version:6.0.16"),
+        (["INFO", "persistence"], b"aof_enabled:" + (b"1" if aof_enabled else b"0")),
+        (["CONFIG", "GET", "appendonly"], b"appendonly\n" + appendonly),
+    ]:
+        result = subprocess.run([str(CLI), *endpoint, "--raw", *command], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        redacted(result.stdout)
+        redacted(result.stderr)
+        require(result.returncode == 0 and not result.stderr and expected in result.stdout,
+                "redis-cli metadata reply mismatch")
+    # The real redis-cli interactive startup consumes COMMAND to extend help.
+    result = subprocess.run([str(CLI), *endpoint], env=env, input=b"help GET\nquit\n",
+                            capture_output=True, timeout=5)
+    redacted(result.stdout)
+    redacted(result.stderr)
+    require(result.returncode == 0 and b"GET" in result.stdout and b"key" in result.stdout
+            and not result.stderr, "redis-cli help fixture mismatch")
+
+
 require(digest(REDIS) == "863e4221e24830415c0e1d052a254e0bdb57a61425d9dcbd5f1b71997dfecd1a",
         "Redis reference executable identity mismatch")
 require(digest(CLI) == "3577d41f5de7ff2dfd10431c365b920d4a445b34133cfd89f810f3387f7e9542",
@@ -129,7 +218,7 @@ require(b"v=6.0.16" in version.stdout and b"build=d6ed09173b889769" in version.s
 version = subprocess.run([str(CLI), "--version"], env=BASE, capture_output=True, timeout=5, check=True)
 require(version.stdout.strip() == b"redis-cli 6.0.16", "redis-cli version mismatch")
 
-with tempfile.TemporaryDirectory(prefix="ferrite-m5b-cli-", dir=args.ext4_root) as rootname:
+with tempfile.TemporaryDirectory(prefix="ferrite-m5-cli-", dir=args.ext4_root) as rootname:
     root = pathlib.Path(rootname)
     password_dir = root / "credential"
     password_dir.mkdir(mode=0o700)
@@ -152,6 +241,7 @@ with tempfile.TemporaryDirectory(prefix="ferrite-m5b-cli-", dir=args.ext4_root) 
                 sock.connect(str(endpoint))
                 return sock
             direct(connect, False, protected)
+            metadata(connect, ["-s", str(endpoint)], False, protected)
         print("reference", "required" if protected else "disabled", "PASS")
     for policy in (None, "always", "everysec", "never"):
         for protected in (False, True):
@@ -175,7 +265,9 @@ with tempfile.TemporaryDirectory(prefix="ferrite-m5b-cli-", dir=args.ext4_root) 
                 p = wait_ready(proc, port)
                 for credential, good in [(None, False), (WRONG, False), (SECRET if protected else None, protected)]:
                     cli(["-h", "127.0.0.1", "-p", str(p)], credential, protected, good)
-                direct(lambda: socket.create_connection(("127.0.0.1", p), timeout=5), True, protected)
+                connect = lambda: socket.create_connection(("127.0.0.1", p), timeout=5)
+                direct(connect, True, protected)
+                metadata(connect, ["-h", "127.0.0.1", "-p", str(p)], True, protected, policy is not None)
             print("ferrite", policy or "memory", "required" if protected else "disabled", "PASS")
 print("Ferrite executable SHA-256", digest(FERRITE))
 print("Redis server SHA-256", digest(REDIS))

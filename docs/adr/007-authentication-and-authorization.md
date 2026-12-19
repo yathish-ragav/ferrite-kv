@@ -1,8 +1,9 @@
 # ADR-007 — Authentication and authorization
 
 **M5A accepted** at `c104f65abbc794d611070b32611910af2db6b0f3`
-with CI #52. **M5B implementation pending independent engineering review
-and CI.** The [security contract](../SECURITY.md) defines the wire behavior,
+with CI #52. **M5B accepted** at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
+with CI #53 and 321 tests. **M5C implementation pending independent
+engineering review and CI.** The [security contract](../SECURITY.md) defines the wire behavior,
 limits, operator obligations and tests. The
 [roadmap](../ROADMAP.md#m5-security-gates) separates approval of the design
 from permission to implement later increments.

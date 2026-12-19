@@ -100,8 +100,11 @@ continues accepting connections.
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
 Each complete frame enters the shared [authorization gate](SECURITY.md#authorization-and-reply-precedence).
-The gate handles AUTH and QUIT locally and delegates only authorized
-ordinary requests to the [typed command path](PROTOCOL.md#supported-commands).
+The gate handles AUTH and QUIT locally. After authorization, INFO, COMMAND
+and CONFIG GET are parsed by the connection-local metadata module before
+ordinary requests enter the [typed command path](PROTOCOL.md#supported-commands).
+Metadata derives only the immutable AOF-enabled bit from the selected backend
+and cannot acquire storage locks or FIFO permits.
 The listener captures the monotonic accept time before spawning the handler.
 Pending sessions use 4096-byte frames, 1024-byte bulks and a 15-second
 absolute deadline through the full login reply. At the successful write
@@ -343,7 +346,7 @@ executable registers signals before starting recovery. It binds only after
 the owner reports readiness. Handlers use the same decoder, parser and
 encoder. All seven store commands transfer to the owner through one FIFO
 with 16 total queued and executing turns. The owner schedules expiration
-and synchronization between turns. PING, ECHO and parsing remain local as before. AUTH, QUIT and pending
+and synchronization between turns. PING, ECHO and parsing remain local as before. AUTH, QUIT, authorized metadata and pending
 denials are handled before either executor or FIFO admission. The private
 credential policy stays with serving tasks, outside owner configuration. A dropped handler can cancel admission until insertion. The owner
 then retains responsibility through completion or service failure.
@@ -357,10 +360,10 @@ listener and connections, abandons queued work and exits unsuccessfully.
 
 FerriteKV v1 is single-node.
 
-The current executable serves nine storage/ordinary commands and the two
-connection commands AUTH and QUIT over loopback TCP, with periodic bounded
-expiration cleanup. M5B authentication awaits independent review. Eviction
-and operational metadata are planned.
+The current executable serves nine ordinary commands and five connection
+commands AUTH, QUIT, INFO, COMMAND and CONFIG over loopback TCP, with periodic
+bounded expiration cleanup. M5B authentication is accepted and M5C metadata
+awaits independent review. Eviction is planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

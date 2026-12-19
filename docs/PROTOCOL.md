@@ -125,17 +125,23 @@ Direct library callers supply their own argument size and work limits.
 The decoder and encoder apply their respective framing and response limits
 when used. See the [library resource limits](SECURITY.md#library-commands-and-storage).
 
-## Planned v1 Functionality
+## Connection commands
 
-M5B implements password-only `AUTH` and zero-argument `QUIT` as
-connection commands, pending review. The nine-variant library command parser
-remains unchanged. See the [security contract](SECURITY.md#authorization-and-reply-precedence)
-for exact replies, state transitions and smaller pre-authentication limits.
-The roadmap includes limited `INFO`, `COMMAND`, `CONFIG GET` and eviction. [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) adds no wire commands.
+M5B implements password-only AUTH and zero-argument QUIT. M5C adds
+authorized INFO (bare, server or persistence), CONFIG GET (save or
+appendonly), and bare COMMAND with 14 descriptors. The nine-variant
+library command parser remains unchanged. See the
+[security contract](SECURITY.md#authorization-and-reply-precedence) for
+exact replies, state transitions and smaller pre-authentication limits,
+and the [metadata contract](SECURITY.md#operational-metadata) for exact
+arrays, sections, selectors and static errors. Metadata is connection-local
+and reports only fixed fields and the configured AOF-enabled bit.
+
+Eviction remains planned.
 
 ## Encoder Response Types
 
-The encoder supports the following RESP2 types. The supported commands use all except arrays.
+The encoder supports the following RESP2 types. The supported commands use all six types. Metadata uses arrays for CONFIG GET and COMMAND.
 
 - Simple strings.
 - Errors.
@@ -146,8 +152,9 @@ The encoder supports the following RESP2 types. The supported commands use all e
 
 ## TCP response limits (ENG-010)
 
-The TCP handler fixes both codecs at their defaults for every valid
-`ServerConfig`. Storage limits can restrict admission further. They cannot
+The TCP handler fixes the encoder and the authorized/disabled decoder at
+their defaults for every valid `ServerConfig`. Pending sockets use the
+smaller fixed M5B decoder limits. Storage limits can restrict admission further. They cannot
 increase the maximum network bulk payload. The 2 MiB request frame can hold a
 1,048,576-byte `PING` or `ECHO` message, or a short key and a `SET` value
 of that size. The largest bulk reply, including a later `GET`, adds 12 bytes
@@ -157,6 +164,9 @@ even for signed `i64`. Null and `+OK` take five bytes each, `+PONG` seven,
 and every current static error fits within 46 bytes including framing.
 The longest is `-ERR value is not an integer or out of range\r\n`.
 EXPIRE and TTL arity errors and the clock error also fit that budget.
+The maximum encoded INFO reply is 73 bytes, CONFIG GET 30 bytes and
+COMMAND 638 bytes (three array levels and at most 14 elements per array).
+All metadata errors fit the existing 46-byte static error budget.
 All mutation replies therefore fit independently of the stored data.
 Configuration validation has no codec override to reconcile with these
 fixed defaults. The encoder's independent custom limits remain available

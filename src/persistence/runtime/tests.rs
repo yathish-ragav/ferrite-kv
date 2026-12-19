@@ -560,7 +560,30 @@ async fn authentication_is_local_even_with_every_fifo_permit_occupied() {
         tokio::time::Instant::now(),
     ));
     let exchange = async {
-        auth_exchange(&mut client, &[wire(&[b"GET", b"k"]), wire(&[b"PING"]), wire(&[b"AUTH", b"wrong"]), wire(&[b"AUTH", &[b'a';64]]), wire(&[b"AUTH", &[b'a';64]])].concat(), b"-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n").await;
+        auth_exchange(
+            &mut client,
+            &[
+                wire(&[b"GET", b"k"]),
+                wire(&[b"PING"]),
+                wire(&[b"INFO"]),
+                wire(&[b"AUTH", b"wrong"]),
+                wire(&[b"AUTH", &[b'a'; 64]]),
+                wire(&[b"AUTH", &[b'a'; 64]]),
+                wire(&[b"INFO", b"persistence"]),
+                wire(&[b"CONFIG", b"GET", b"appendonly"]),
+                wire(&[b"COMMAND"]),
+            ]
+            .concat(),
+            &[
+                b"-NOAUTH Authentication required.\r\n".repeat(3),
+                b"-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n".to_vec(),
+                b"$30\r\n# Persistence\r\naof_enabled:1\r\n\r\n".to_vec(),
+                b"*2\r\n$10\r\nappendonly\r\n$3\r\nyes\r\n".to_vec(),
+                crate::command::metadata::fixtures::COMMAND_REPLY.to_vec(),
+            ]
+            .concat(),
+        )
+        .await;
     };
     {
         tokio::pin!(exchange);
@@ -675,12 +698,27 @@ async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
             wire(&[b"SET", b"permanent", b"bad"]),
             wire(&[b"DEL", b"volatile"]),
             wire(&[b"EXPIRE", b"volatile", b"0"]),
+            wire(&[b"CONFIG", b"GET", b"save"]),
             wire(&[b"AUTH", b"wrong"]),
             wire(&[b"AUTH", &[b'a'; 64]]),
             wire(&[b"AUTH", &[b'a'; 64]]),
+            wire(&[b"INFO"]),
+            wire(&[b"CONFIG", b"GET", b"save"]),
+            wire(&[b"CONFIG", b"GET", b"appendonly"]),
+            wire(&[b"COMMAND"]),
+            wire(&[b"CONFIG", b"SET", b"requirepass", b"bad"]),
         ]
         .concat();
-        let exchange = auth_exchange(&mut client, &pipeline, b"-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n");
+        let expected = [
+            b"-NOAUTH Authentication required.\r\n".repeat(5),
+            b"-WRONGPASS invalid username-password pair\r\n+OK\r\n+OK\r\n".to_vec(),
+            b"$66\r\n# Server\r\nserver_name:ferrite-kv\r\n\r\n# Persistence\r\naof_enabled:1\r\n\r\n".to_vec(),
+            b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n".to_vec(),
+            b"*2\r\n$10\r\nappendonly\r\n$3\r\nyes\r\n".to_vec(),
+            crate::command::metadata::fixtures::COMMAND_REPLY.to_vec(),
+            b"-ERR unsupported command\r\n".to_vec(),
+        ].concat();
+        let exchange = auth_exchange(&mut client, &pipeline, &expected);
         {
             tokio::pin!(exchange);
             tokio::select! {

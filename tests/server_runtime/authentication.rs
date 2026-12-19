@@ -253,7 +253,10 @@ fn authorization_precedence_and_binary_candidates_on_every_backend() {
                 b"-ERR wrong number of arguments for GET\r\n".as_slice(),
             ),
             (&[][..], b"-ERR empty request\r\n"),
-            (&[b"INFO".as_slice()][..], b"-ERR unsupported command\r\n"),
+            (
+                &[b"INFO".as_slice(), b"unknown"][..],
+                b"-ERR unsupported command\r\n",
+            ),
             (
                 &[b"EXPIRE".as_slice(), b"k", b"x"][..],
                 b"-ERR value is not an integer or out of range\r\n",
@@ -715,4 +718,223 @@ fn valid_security_preserves_recovery_before_bind_and_bind_failure_reopen() {
         check_redacted(&failed);
         assert!(fs::read(aof).unwrap() == corrupt);
     }
+}
+
+#[path = "../fixtures/metadata.rs"]
+mod metadata_fixture;
+use metadata_fixture::COMMAND_REPLY;
+
+const INFO_SERVER: &[u8] = b"$34\r\n# Server\r\nserver_name:ferrite-kv\r\n\r\n";
+const INFO_MEMORY: &[u8] =
+    b"$66\r\n# Server\r\nserver_name:ferrite-kv\r\n\r\n# Persistence\r\naof_enabled:0\r\n\r\n";
+const INFO_AOF: &[u8] =
+    b"$66\r\n# Server\r\nserver_name:ferrite-kv\r\n\r\n# Persistence\r\naof_enabled:1\r\n\r\n";
+const SAVE: &[u8] = b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n";
+const APPENDONLY_NO: &[u8] = b"*2\r\n$10\r\nappendonly\r\n$2\r\nno\r\n";
+const APPENDONLY_YES: &[u8] = b"*2\r\n$10\r\nappendonly\r\n$3\r\nyes\r\n";
+
+#[test]
+fn metadata_golden_replies_and_rejections_in_every_mode_and_backend() {
+    let password = PasswordFile::new();
+    assert_eq!(COMMAND_REPLY.len(), 638);
+    assert_eq!(INFO_AOF.len(), 73);
+    assert_eq!(APPENDONLY_YES.len(), 30);
+    for policy in [None, Some("always"), Some("everysec"), Some("never")] {
+        for required in [false, true] {
+            let db = policy.map(|_| Database::new());
+            let mut service = server(
+                required.then_some(&password),
+                db.as_ref().zip(policy),
+                "initialize",
+                |cmd| {
+                    cmd.env("RUST_LOG", "trace");
+                },
+            );
+            let address = ready(&mut service);
+            let persistence: &[u8] = if policy.is_some() {
+                b"$30\r\n# Persistence\r\naof_enabled:1\r\n\r\n"
+            } else {
+                b"$30\r\n# Persistence\r\naof_enabled:0\r\n\r\n"
+            };
+            let info = if policy.is_some() {
+                INFO_AOF
+            } else {
+                INFO_MEMORY
+            };
+            let appendonly = if policy.is_some() {
+                APPENDONLY_YES
+            } else {
+                APPENDONLY_NO
+            };
+            let success: &[(&[&[u8]], &[u8])] = &[
+                (&[b"iNfO"], info),
+                (&[b"INFO", b"sErVeR"], INFO_SERVER),
+                (&[b"INFO", b"pErSiStEnCe"], persistence),
+                (&[b"cOnFiG", b"gEt", b"SaVe"], SAVE),
+                (&[b"CONFIG", b"GET", b"aPpEnDoNlY"], appendonly),
+                (&[b"cOmMaNd"], COMMAND_REPLY),
+            ];
+            let unsupported = b"-ERR unsupported command\r\n".as_slice();
+            let invalid: &[(&[&[u8]], &[u8])] = &[
+                (&[b"INFO", b"all"], unsupported),
+                (&[b"INFO", b"memory"], unsupported),
+                (&[b"INFO", b""], unsupported),
+                (
+                    &[b"INFO", b"server", b"persistence"],
+                    b"-ERR wrong number of arguments for INFO\r\n",
+                ),
+                (&[b"INFO", b"\0\xff\r\n"], unsupported),
+                (&[b"INFO", b"candidate-payload-sentinel"], unsupported),
+                (&[b"CONFIG"], unsupported),
+                (
+                    &[b"CONFIG", b"GET"],
+                    b"-ERR wrong number of arguments for CONFIG\r\n",
+                ),
+                (
+                    &[b"CONFIG", b"GET", b"save", b"appendonly"],
+                    b"-ERR wrong number of arguments for CONFIG\r\n",
+                ),
+                (&[b"CONFIG", b"GET", b"*"], unsupported),
+                (&[b"CONFIG", b"GET", b"append*"], unsupported),
+                (&[b"CONFIG", b"GET", b"requirepass"], unsupported),
+                (&[b"CONFIG", b"GET", b"dir"], unsupported),
+                (&[b"CONFIG", b"GET", b"\0\xff"], unsupported),
+                (&[b"CONFIG", b"GET", &SECRET], unsupported),
+                (&[b"CONFIG", b"GET", b"private-path-sentinel"], unsupported),
+                (&[b"CONFIG", b"SET", b"requirepass", &SECRET], unsupported),
+                (&[b"CONFIG", b"SET", b"appendonly", b"yes"], unsupported),
+                (&[b"CONFIG", b"REWRITE"], unsupported),
+                (&[b"CONFIG", b"RESETSTAT"], unsupported),
+                (&[b"CONFIG", b"HELP"], unsupported),
+                (&[b"COMMAND", b"COUNT"], unsupported),
+                (&[b"COMMAND", b"INFO", b"GET"], unsupported),
+                (&[b"COMMAND", b"GETKEYS", b"GET", b"k"], unsupported),
+                (&[b"COMMAND", b"DOCS"], unsupported),
+                (&[b"COMMAND", b"HELP"], unsupported),
+                (&[b"COMMAND\0"], unsupported),
+            ];
+            let mut socket = connect(address);
+            if required {
+                // Every form, including malformed proposals, has NOAUTH precedence.
+                for chunk in success.iter().chain(invalid).collect::<Vec<_>>().chunks(7) {
+                    let mut pending = connect(address);
+                    for (args, _) in chunk {
+                        exchange(&mut pending, &request(args), NOAUTH);
+                    }
+                    exchange(&mut pending, &auth(&SECRET), OK);
+                }
+                exchange(&mut socket, &auth(&SECRET), OK);
+            }
+            for (args, expected) in success.iter().chain(invalid) {
+                exchange(
+                    &mut socket,
+                    &[request(args), PING.to_vec()].concat(),
+                    &[*expected, PONG].concat(),
+                );
+            }
+            // Rejected configuration requests do not change later responses.
+            exchange(
+                &mut socket,
+                &request(&[b"CONFIG", b"GET", b"appendonly"]),
+                appendonly,
+            );
+            // Metadata and ordinary commands share one ordered response path.
+            exchange(
+                &mut socket,
+                &[
+                    request(&[b"SET", b"k", b"\0\xff"]),
+                    request(&[b"INFO"]),
+                    request(&[b"GET", b"k"]),
+                    request(&[b"COMMAND"]),
+                ]
+                .concat(),
+                &[OK, info, b"$2\r\n\0\xff\r\n", COMMAND_REPLY].concat(),
+            );
+            if let Some(db) = &db {
+                let bytes = fs::read(db.0.join("data.aof")).unwrap();
+                let record =
+                    decode_record(&bytes[ferrite_kv::persistence::PROLOGUE_BYTES..]).unwrap();
+                assert_eq!(record.header.sequence, 1);
+                assert!(
+                    record.effect
+                        == Effect::Set {
+                            key: b"k",
+                            value: b"\0\xff"
+                        }
+                );
+                assert!(!bytes.windows(SECRET.len()).any(|part| part == SECRET));
+            }
+            stop(service);
+        }
+    }
+}
+
+#[test]
+fn metadata_pending_budgets_and_protocol_limits_preserve_terminal_order() {
+    each_backend(|address| {
+        let metadata = request(&[b"COMMAND"]);
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[metadata.repeat(7), auth(&SECRET), metadata.clone()].concat(),
+            &[NOAUTH.repeat(7), OK.to_vec(), COMMAND_REPLY.to_vec()].concat(),
+        );
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[metadata.repeat(8), auth(&SECRET), metadata.clone()].concat(),
+            &NOAUTH.repeat(8),
+        );
+        closed(&mut socket);
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[
+                request(&[b"INFO", &[b'x'; 1024]]),
+                auth(&SECRET),
+                request(&[b"INFO", &[b'x'; 1025]]),
+                PING.to_vec(),
+            ]
+            .concat(),
+            &[NOAUTH, OK, b"-ERR unsupported command\r\n", PONG].concat(),
+        );
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[
+                b"*2\r\n$4\r\nINFO\r\n$1025\r\n".to_vec(),
+                auth(&SECRET),
+                metadata.clone(),
+            ]
+            .concat(),
+            PROTOCOL,
+        );
+        closed(&mut socket);
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[
+                auth(&SECRET),
+                metadata.clone(),
+                auth(b"wrong"),
+                metadata.clone(),
+            ]
+            .concat(),
+            &[OK, COMMAND_REPLY, WRONG].concat(),
+        );
+        closed(&mut socket);
+        let mut socket = connect(address);
+        exchange(
+            &mut socket,
+            &[
+                auth(&SECRET),
+                metadata.clone(),
+                request(&[b"QUIT"]),
+                metadata,
+            ]
+            .concat(),
+            &[OK, COMMAND_REPLY, OK].concat(),
+        );
+        closed(&mut socket);
+    });
 }

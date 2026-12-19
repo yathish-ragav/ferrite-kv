@@ -6,6 +6,7 @@ use crate::protocol::Request;
 
 pub(crate) mod connection;
 mod executor;
+pub(crate) mod metadata;
 #[cfg(test)]
 mod tests;
 

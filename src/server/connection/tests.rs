@@ -437,3 +437,59 @@ async fn pending_connection_permit_is_reused_after_budget_exhaustion() {
         Ok(0) | Err(_)
     ));
 }
+
+#[tokio::test]
+async fn fragmented_metadata_waits_for_complete_frame_and_preserves_order() {
+    let request = b"*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$10\r\nappendonly\r\n";
+    let expected = b"*2\r\n$10\r\nappendonly\r\n$2\r\nno\r\n";
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let config = ServerConfig::default();
+    let policy = SecurityPolicy::synthetic();
+    for split in 1..request.len() {
+        let (mut client, socket) = pair().await;
+        let (_stop, receiver) = watch::channel(false);
+        client
+            .write_all(&[auth(), request[..split].to_vec()].concat())
+            .await
+            .unwrap();
+        // Ensure the prefix is already in the receiving socket before
+        // polling the handler, and withhold the suffix until it suspends.
+        let mut peek = vec![0; auth().len() + split];
+        timeout(Duration::from_secs(3), async {
+            while socket.peek(&mut peek).await.unwrap() < peek.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut handler = pin!(handle(
+            socket,
+            &config,
+            Database::Memory(&store),
+            receiver,
+            &policy,
+            Instant::now()
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(handler.as_mut().poll(&mut cx).is_pending());
+        // Read the AUTH reply, then release the rest of CONFIG and QUIT.
+        tokio::select! {
+            biased;
+            _ = &mut handler => panic!("handler exited before metadata suffix"),
+            _ = expect(&mut client, OK) => {}
+        }
+        client
+            .write_all(&[&request[split..], QUIT].concat())
+            .await
+            .unwrap();
+        let exchange = async {
+            expect(&mut client, &[expected.as_slice(), OK].concat()).await;
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(handler, exchange)
+        })
+        .await
+        .unwrap();
+    }
+}

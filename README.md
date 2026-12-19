@@ -14,8 +14,8 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
 accepted. ENG-001 is closed within the accepted persistence contract.
-M5A is accepted and M5B loopback authentication is implemented, pending
-independent engineering review and CI. The server is loopback-only, with
+M5A and M5B are accepted. M5C operational commands are implemented,
+pending independent engineering review and CI. The server is loopback-only, with
 optional per-connection authentication on GNU/Linux. It defaults to in-memory operation and loses all data
 on exit unless explicitly configured for persistence.
 
@@ -64,8 +64,8 @@ a response in progress can be truncated.
 | --- | --- |
 | Protocol | Bounded RESP2 arrays of bulk strings; binary-safe commands and values; fragmented and coalesced frames |
 | Networking | Tokio multi-thread runtime, bounded connection admission, ordered pipelining, TCP backpressure and TCP_NODELAY |
-| Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH and QUIT |
-| Security | Loopback-only, opt-in private credential file, bounded login attempts and monotonic deadline (M5B pending review) |
+| Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH, QUIT, INFO, COMMAND and CONFIG GET |
+| Security | Loopback-only, opt-in private credential file, bounded login attempts and monotonic deadline (M5B accepted) |
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
 | Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
@@ -88,6 +88,9 @@ a response in progress can be truncated.
 | `TTL key` | Rounded remaining seconds, -1 for permanent, -2 for missing or expired |
 | `AUTH password` | Authenticate this connection with the configured credential; required mode only |
 | `QUIT` | Reply OK and close this connection |
+| `INFO [server\|persistence]` | Fixed server and AOF configuration sections |
+| `CONFIG GET save\|appendonly` | Fixed configuration value as a two-bulk array |
+| `COMMAND` | Array of the 14 supported command descriptors |
 
 Command names ignore ASCII case; keys are case-sensitive. Empty keys and values
 are valid. TTL rounds to the nearest second with ties up; equality with an
@@ -96,8 +99,8 @@ and rejected mutations return controlled errors. Invalid RESP framing closes
 the connection.
 
 `SET` options, conditional `EXPIRE`, `PEXPIRE`, `PTTL` and `PERSIST` are
-unsupported. Clients that require `COMMAND`, `CONFIG GET` or `INFO` must wait for
-M5C. AUTH accepts password-only RESP2, and failed repeat AUTH closes the
+unsupported. Metadata commands require authorization and accept only the
+listed forms. AUTH accepts password-only RESP2, and failed repeat AUTH closes the
 connection. See the [security contract](docs/SECURITY.md#auth-and-quit) and
 [protocol contract](docs/PROTOCOL.md) for exact syntax, error semantics and
 compatibility boundaries.
@@ -111,7 +114,7 @@ flowchart TD
     H --> D[RESP2 decoder]
     D --> G[Connection authorization gate]
     G -->|Authorized ordinary command| X[Typed command parser and executor]
-    G -->|Connection reply| E[RESP2 response encoder]
+    G -->|Connection and metadata reply| E[RESP2 response encoder]
     X --> S[Shared Store]
     S --> S1[Shard 0]
     S --> S2[Shard 1]
@@ -354,7 +357,7 @@ embedding the library or changing network limits.
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
-| M5 — Security | M5A accepted; M5B loopback AUTH and QUIT implemented pending review; later gates planned |
+| M5 — Security | M5A and M5B accepted; M5C operational commands implemented pending review; later gates planned |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
