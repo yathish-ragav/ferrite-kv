@@ -2,9 +2,10 @@
 
 **Accepted for M4A at `7295d7ca253d19cf8d71193af7cabdbb22eee612`
 following independent architectural review and green CI.** This satisfies
-the ENG-001 architecture gate. Implementation evidence and acceptance
-remain milestone obligations. The [persistence contract](../PERSISTENCE.md)
-specifies the decision. The accepted [M2](../milestones/M2-ACCEPTANCE.md) and
+the ENG-001 architecture gate. M4B through M4E passed implementation
+review and CI. [Integrated verification](../milestones/M4-ACCEPTANCE.md)
+and final ENG-001 closure await independent M4F review and green CI.
+The [persistence contract](../PERSISTENCE.md) specifies the decision. The accepted [M2](../milestones/M2-ACCEPTANCE.md) and
 [M3](../milestones/M3-ACCEPTANCE.md) implementations remain in memory only.
 
 ## Decision
@@ -38,8 +39,8 @@ explain why adding an append to the executor alone would be insufficient.
 | `Store::del`, [expiration](../../src/storage/expiration.rs) | DEL holds the whole batch and accounting. One lazy time sample covers volatile targets. `remove_charged` removes each resident once, repairs links and releases charges, counting only live removals. EXPIRE checks positive multiplication before locking, then samples under shard and accounting and checks addition before lookup. Renew a live deadline, delete immediately for nonpositive seconds or reclaim an expired target for zero. |
 | [Clock](../../src/storage/clock.rs), [maintenance](../../src/storage/maintenance.rs) | Live through deadline equality. A process-local maximum prevents reversal. Failed samples use the floor for existing deadlines, reject positive assignments and skip cleanup. After a 10 ms delay the rotating driver tries up to eight shards with accounting last and up to four candidates per visited shard. Each successful volatile visit uses one sample. Reads never reclaim. |
 
-Today cancellation during acquisition drops even partially acquired guards
-and prepared bytes. Spare buckets may survive. Once synchronous application
+On the shared path, cancellation during acquisition drops partially acquired
+guards and prepared bytes. Spare buckets may survive. Once synchronous application
 begins, cancellation cannot split map, expiration links and accounting.
 A lost reply cannot roll it back. See [ADR-001](001-command-boundaries.md),
 [ADR-002](002-binary-ownership.md), [ADR-003](003-shared-storage.md),
@@ -95,3 +96,11 @@ from these alternatives.
   at each implementation increment. M4B covers the format codec and
   structural prefix checks. Semantic replay, the file owner and runtime
   integration have separate acceptance gates.
+
+The [accepted runtime](../PERSISTENCE.md#m4e-runtime-integration) at
+`031debfea0b3fa222672174312431d612b7d9d27` implements the decision with
+16 total queued and executing turns. Successful insertion transfers
+responsibility to the owner. Complete append commits it to applying the
+prepared effect or stopping service. The [policy](../PERSISTENCE.md#durability-policies)
+determines when the result can leave the owner. A socket error cannot undo
+an applied effect. The in-memory path retains its original cancellation rules.

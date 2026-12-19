@@ -33,7 +33,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | M4A–M4D accepted, M4E awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | M4A–M4E accepted, M4F pending independent review and green CI | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -52,9 +52,9 @@ not wait for the numbered final review.
 
 | Obligation | Current disposition | Closure requirement |
 | --- | --- | --- |
-| ENG-001 / ADR-006 | [Architecture accepted](adr/006-persistence-ordering.md) | Verify implementation of ordering, admission and recovery through the M4 acceptance gates |
+| ENG-001 / ADR-006 | [Architecture accepted](adr/006-persistence-ordering.md) | Final implementation closure requires independent review of [M4F evidence](milestones/M4-ACCEPTANCE.md) and green CI |
 | EXP-002 host qualification | Open; historical FAIL | Independently reviewed, genuinely qualified host and explicit operator approval; see next section |
-| M3 clock and recovery interaction | Open for M4 | Preserve absolute deadline semantics and define restart behavior, including rollback and unavailable clock handling |
+| M3 clock and recovery interaction | Implemented through M4E | Review M4F evidence for absolute deadlines, durable floors, rollback and unavailable clocks |
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
 | Slow all-shard DBSIZE and maintenance starvation | Documented limitation | Preserve correctness, measure contention and latency in M8; optimize only with evidence |
 | Compatibility, security and reliability | Remaining v1 scope | Close at relevant implementation and final acceptance gates |
@@ -64,11 +64,10 @@ not wait for the numbered final review.
 
 The accepted [persistence contract](PERSISTENCE.md#open-question-for-adr-006)
 and [implementation gates](PERSISTENCE.md#review-and-implementation-sequence)
-address the intended validate → append → apply → reply sequence. Current
-SET does two-stage admission and synchronous application; the first check
-does not reserve capacity through a later asynchronous append. Calling
-the ordinary Store API after appending therefore does not provide a valid
-persistence contract.
+address the validate → append → apply → reply sequence. The shared
+in-memory SET path checks admission twice and can lose capacity between
+checks. The persistent owner prepares and reserves the transition under
+exclusive access before append and retains it through application.
 
 The accepted M4A design covers the following areas.
 
@@ -99,9 +98,11 @@ and bounded semantic replay passed independent review and CI at
 [M4D](PERSISTENCE.md#m4d-file-owner) passed independent review at
 `6fd33993db86654ff8962f9b740b0636e32b0520`. The accepted baseline includes
 the ext4 CI correction at `3913d1f711c1d55d6a6f28d5a550151141312321`
-and green run #46. [M4E](PERSISTENCE.md#m4e-runtime-integration) implements
-opt-in runtime integration pending independent review and CI. M4F remains
-the integrated acceptance gate. Concurrency and memory trade-offs remain
+and green run #46. [M4E](PERSISTENCE.md#m4e-runtime-integration) passed
+independent review and CI at `031debfea0b3fa222672174312431d612b7d9d27`
+(run #47). [M4F](milestones/M4-ACCEPTANCE.md) records local integrated
+verification. M4 and ENG-001 remain open pending independent review and
+green CI. Concurrency and memory trade-offs remain
 subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded

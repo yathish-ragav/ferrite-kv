@@ -214,3 +214,194 @@ fn fatal_file_change_closes_live_connections_and_exits_nonzero() {
     assert!(!server.log.read().contains("shutdown complete"));
     assert!(TcpStream::connect_timeout(&addr, WAIT).is_err());
 }
+
+#[test]
+fn default_server_restarts_empty_without_creating_files() {
+    let working = Database::new();
+    for run in 0..2 {
+        let mut server = TestServer::configured("127.0.0.1:0", None, |cmd| {
+            cmd.current_dir(&working.0);
+        });
+        let mut client = connect(server.ready_address());
+        expect_response(&mut client, &[GET, SIZE].concat(), b"$-1\r\n:0\r\n");
+        if run == 0 {
+            expect_response(
+                &mut client,
+                &[SET, GET].concat(),
+                &[b"+OK\r\n".as_slice(), ECHO_RESPONSE].concat(),
+            );
+        }
+        server.send_signal("-TERM");
+        assert_clean_shutdown(&mut server, "SIGTERM");
+        assert!(fs::read_dir(&working.0).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn acknowledged_suffix_loss_and_damage_on_offline_copies() {
+    use ferrite_kv::persistence::{
+        Effect, HEADER_BYTES, PROLOGUE_BYTES, RecordHeader, decode_record, validate_replay,
+    };
+    use std::{collections::BTreeMap, os::unix::process::ExitStatusExt};
+
+    let source = Database::new();
+    let mut server = source.server("initialize", "always");
+    let expire = b"*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$4\r\n3600\r\n";
+    expect_response(
+        &mut connect(server.ready_address()),
+        &[SET, expire].concat(),
+        b"+OK\r\n:1\r\n",
+    );
+    server.send_signal("-TERM");
+    assert_clean_shutdown(&mut server, "SIGTERM");
+    let prefix = fs::read(source.0.join("data.aof")).unwrap();
+
+    let mut server = source.server("reopen", "never");
+    let mut stream = connect(server.ready_address());
+    let put = b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\nv\r\n";
+    let del = b"*4\r\n$3\r\nDEL\r\n$1\r\nk\r\n$1\r\nz\r\n$1\r\nk\r\n";
+    expect_response(
+        &mut stream,
+        &[put.as_slice(), del, GET, SIZE].concat(),
+        b"+OK\r\n:1\r\n$-1\r\n:1\r\n",
+    );
+    server.send_signal("-KILL");
+    assert_eq!(server.wait_for_exit().signal(), Some(nix::libc::SIGKILL));
+
+    let log = fs::read(source.0.join("data.aof")).unwrap();
+    let metadata = fs::read(source.0.join("data.meta")).unwrap();
+    let marker = Metadata::decode(&metadata).unwrap();
+    assert_eq!(marker.synchronized_sequence, 2);
+    assert_eq!(marker.synchronized_end as usize, prefix.len());
+    assert!(log.starts_with(&prefix));
+
+    // Fold the requested effects, independently of the records returned
+    // by the decoder. Recompute all charges from the surviving rows.
+    let mut rows = BTreeMap::new();
+    let mut offset = PROLOGUE_BYTES;
+    let mut ends = vec![];
+    for index in 1..=4 {
+        let header = RecordHeader::decode(&log[offset..offset + HEADER_BYTES]).unwrap();
+        let end = offset + header.record_len().unwrap();
+        let record = decode_record(&log[offset..end]).unwrap();
+        assert_eq!(record.header.sequence, index);
+        let k = b"k".as_slice();
+        let expected = match index {
+            1 => Effect::Set {
+                key: k,
+                value: b"\0\xff\r\n",
+            },
+            2 => Effect::PexpireAt {
+                key: k,
+                deadline: i64::try_from(header.time).unwrap() + 3_600_000,
+            },
+            3 => Effect::Set {
+                key: b"b",
+                value: b"v",
+            },
+            4 => Effect::Del(vec![k]),
+            _ => unreachable!(),
+        };
+        assert_eq!(record.effect, expected);
+        match expected {
+            Effect::Set { key, value } => {
+                rows.insert(key, (value, None));
+            }
+            Effect::PexpireAt { key, deadline } => rows.get_mut(key).unwrap().1 = Some(deadline),
+            Effect::Del(keys) => {
+                for key in keys {
+                    rows.remove(key).unwrap();
+                }
+            }
+        }
+        offset = end;
+        if index < 2 {
+            continue;
+        }
+        ends.push(end);
+        let copy = source.offline_copy(&log[..end]);
+        let report = validate_replay(
+            &log[..end],
+            end as u64,
+            &metadata,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(report.prefix.sequence, index);
+        assert_eq!(report.residents, rows.len());
+        assert_eq!(
+            report.payload_bytes,
+            rows.iter()
+                .map(|(k, (v, _))| k.len() + v.len())
+                .sum::<usize>()
+        );
+        assert_eq!(
+            report.volatile,
+            rows.values().filter(|(_, d)| d.is_some()).count()
+        );
+        for _ in 0..2 {
+            let mut reopened = copy.server("reopen", "always");
+            let mut client = connect(reopened.ready_address());
+            assert_eq!(copy.synced(), index);
+            for (key, get) in [
+                (k, GET),
+                (
+                    b"b".as_slice(),
+                    b"*2\r\n$3\r\nGET\r\n$1\r\nb\r\n".as_slice(),
+                ),
+            ] {
+                let reply = match rows.get(key) {
+                    None => b"$-1\r\n".to_vec(),
+                    Some((value, _)) => {
+                        [format!("${}\r\n", value.len()).as_bytes(), *value, b"\r\n"].concat()
+                    }
+                };
+                expect_response(&mut client, get, &reply);
+            }
+            expect_response(&mut client, SIZE, format!(":{}\r\n", rows.len()).as_bytes());
+            reopened.send_signal("-TERM");
+            assert_clean_shutdown(&mut reopened, "SIGTERM");
+            assert_eq!(fs::read(copy.0.join("data.aof")).unwrap(), &log[..end]);
+        }
+        eprintln!(
+            "modeled surviving sequence={index} residents={} payload={} volatile={}",
+            report.residents, report.payload_bytes, report.volatile
+        );
+    }
+    assert_eq!(ends[0], prefix.len());
+    assert_eq!(offset, log.len());
+
+    // Covered shortfall, incomplete suffix and complete interior/final damage.
+    let corrupt = |end: usize| {
+        let mut damaged = log.clone();
+        damaged[end - 1] ^= 1;
+        damaged
+    };
+    for damaged in [
+        log[..ends[0] - 1].to_vec(),
+        log[..ends[2] - 1].to_vec(),
+        corrupt(ends[1]),
+        corrupt(ends[2]),
+    ] {
+        let copy = source.offline_copy(&damaged);
+        for policy in ["never", "always"] {
+            assert!(rejected_startup(copy.server("reopen", policy)).contains("AOF replay failed"));
+            assert_eq!(fs::read(copy.0.join("data.aof")).unwrap(), damaged);
+            assert_eq!(fs::read(copy.0.join("data.meta")).unwrap(), metadata);
+        }
+    }
+    assert_eq!(fs::read(source.0.join("data.aof")).unwrap(), log);
+    assert_eq!(fs::read(source.0.join("data.meta")).unwrap(), metadata);
+}
+
+impl Database {
+    fn offline_copy(&self, bytes: &[u8]) -> Self {
+        let copy = Self::new();
+        for name in ["owner.lock", "data.meta", "data.aof"] {
+            fs::copy(self.0.join(name), copy.0.join(name)).unwrap();
+        }
+        fs::write(copy.0.join("data.aof"), bytes).unwrap();
+        copy
+    }
+}

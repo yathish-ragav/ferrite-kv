@@ -7,8 +7,10 @@ replay passed independent review and CI at
 `4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`. M4D passed independent review at
 `6fd33993db86654ff8962f9b740b0636e32b0520` with the ext4 CI correction at
 `3913d1f711c1d55d6a6f28d5a550151141312321` (green run #46).
-[M4E runtime integration](#m4e-runtime-integration) awaits independent
-review and CI. In-memory operation remains the default.
+[M4E runtime integration](#m4e-runtime-integration) passed independent
+review and CI at `031debfea0b3fa222672174312431d612b7d9d27` (run #47).
+[M4F verification](milestones/M4-ACCEPTANCE.md) and final ENG-001 closure
+await independent review and green CI. In-memory operation remains the default.
 
 ## Open question for ADR-006
 
@@ -16,8 +18,8 @@ Can one owner guarantee that every logged mutation was admissible, has a
 completion owner and replays in the same order, even across cancellation,
 expiration and disk failure? [Accepted ADR-006](adr/006-persistence-ordering.md)
 traces the existing code, compares alternatives and selects a bounded
-single coordinator. The ENG-001 design gate is satisfied. Storage and
-runtime evidence remain required.
+single coordinator. The ENG-001 design gate is satisfied. The verification
+record maps the storage and runtime evidence to the failure matrix.
 
 The contract separates five events for a successful mutation. Losing
 the connection after any of them can leave the client unsure of the result.
@@ -622,7 +624,11 @@ or drain expiry forces process exit with status 1 and requires recovery.
 [Runtime regressions](../src/persistence/runtime/tests.rs) control handoff,
 application failure, scheduling and watchdog deadlines. [Executable tests](../tests/server_runtime/persistent.rs)
 use loopback sockets, actual signals and private ext4 fixtures. These tests
-do not establish power-loss durability or complete M4F acceptance.
+exercise normal signals and fatal exits. The [M4F checkpoints](../src/persistence/owner/tests/crash.rs)
+run only in test builds. They stop a child during a TCP turn or clock-floor
+update, then verify the surviving pair. Separate executable tests model
+suffix loss and corruption on offline copies. Process termination leaves
+the OS page cache available. Neither method qualifies hardware durability.
 
 ## Supervision and shutdown
 
@@ -718,8 +724,8 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A through M4D gates satisfied.** The following dependency order
-governs separate implementation increments.
+**M4A through M4E gates satisfied. M4F awaits review and CI.**
+The following dependency order governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.
 

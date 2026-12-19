@@ -12,9 +12,9 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 **Current status**
 
-M2 and M3 are functionally accepted. M4A through M4D
-are accepted. [M4E runtime integration](docs/PERSISTENCE.md#m4e-runtime-integration)
-awaits independent review and CI. The server is loopback-only and
+M2 and M3 are functionally accepted. M4A through M4E have passed review
+and CI. [M4F verification and ENG-001 closure](docs/milestones/M4-ACCEPTANCE.md)
+await independent review and green CI. The server is loopback-only and
 unauthenticated. It defaults to in-memory operation and loses all data
 on exit unless explicitly configured for persistence.
 
@@ -67,6 +67,7 @@ a response in progress can be truncated.
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
 | Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
+| Persistence | Opt-in format-1 append-only file, exclusive ownership, startup replay and an offline repair API on GNU/Linux ext4 |
 | Lifecycle | Idle, frame assembly and write deadlines; supervised maintenance and graceful shutdown |
 | Verification | Deterministic clock and concurrency tests, real TCP/process regressions, Redis 6.0.16 differential correctness |
 
@@ -168,6 +169,19 @@ Use `initialize` once with an empty, service-owned 0700 directory, then
 prevent bind. Review the [durability policies](docs/PERSISTENCE.md#durability-policies)
 before choosing a mode.
 
+With `always`, mutation success follows application, full AOF synchronization
+and publication of the covered prefix. With `everysec` and `never`, success
+can precede that barrier. The former schedules synchronization one second
+after the first dirty append and drains on healthy shutdown. Delays can
+extend the loss window. The latter relies on OS writeback for new records.
+All modes synchronize recovery and clock-floor advances, even on reads.
+
+Monitor free space as the AOF grows. After an uncertain exit, keep the
+matching AOF, metadata and lock file together and use `reopen`. Replay can apply a complete
+record even if the client received no reply. If recovery refuses a tail, stop and
+follow the [offline review procedure](docs/PERSISTENCE.md#offline-repair-procedure).
+Never truncate a corrupt complete record or reinitialize to bypass an error.
+
 Invalid bind addresses or shard counts fail startup; there is no live
 resharding or public hash-seed override. The startup log reports the actual
 address and effective shard count.
@@ -217,6 +231,12 @@ cargo test --locked --example exp002
 python3 -B -m unittest discover -s tests/differential -v
 python3 -OB -m unittest discover -s tests/differential -v
 ```
+
+GNU/Linux persistence tests require supported local ext4. Set
+`FERRITE_TEST_EXT4_ROOT` to a suitable absolute directory if `/tmp` is
+unsuitable. The [M4F verification record](docs/milestones/M4-ACCEPTANCE.md)
+documents the 291 default Rust tests, additional suites, Redis comparisons
+and distinctions between process kills, injected errors and modeled loss.
 
 The accepted [M3 baseline](docs/milestones/M3-ACCEPTANCE.md) recorded:
 
@@ -311,7 +331,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | M4A–M4D accepted, M4E awaiting review |
+| M4 — Persistence and recovery | M4A–M4E accepted, M4F pending review and CI |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |

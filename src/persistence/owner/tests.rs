@@ -16,7 +16,8 @@ use std::{
 
 thread_local! {
     pub(in crate::persistence) static NOW:Cell<Option<Instant>>=const {Cell::new(None)};
-    static BEFORE_APPEND: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static PAUSE_AT:Cell<Stage>=const {Cell::new(Stage::Append)};
+    static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static FAIL:Cell<Option<Stage>>=const {Cell::new(None)};
     static EVENTS:RefCell<Vec<Stage>>=const {RefCell::new(Vec::new())};
     static WRITES:RefCell<VecDeque<Action>>=const {RefCell::new(VecDeque::new())};
@@ -24,8 +25,9 @@ thread_local! {
 
 pub(super) fn checkpoint(stage: Stage) -> Result<()> {
     EVENTS.with_borrow_mut(|v| v.push(stage));
-    if stage == Stage::Append
-        && let Some(hook) = BEFORE_APPEND.take()
+    crash::checkpoint(stage);
+    if stage == PAUSE_AT.get()
+        && let Some(hook) = HOOK.take()
     {
         hook();
     }
@@ -38,6 +40,7 @@ pub(super) fn checkpoint(stage: Stage) -> Result<()> {
 
 enum Action {
     Short(usize),
+    Pause,
     Fail(i32),
     Lost,
 }
@@ -45,6 +48,7 @@ pub(super) struct Scripted<'a>(pub(super) &'a mut File);
 impl Write for Scripted<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match WRITES.with_borrow_mut(VecDeque::pop_front) {
+            Some(Action::Pause) => crash::pause(),
             Some(Action::Fail(code)) => Err(io::Error::from_raw_os_error(code)),
             Some(Action::Short(n)) => self.0.write(&buf[..n.min(buf.len())]),
             Some(Action::Lost) => {
@@ -60,7 +64,18 @@ impl Write for Scripted<'_> {
 }
 
 pub(in crate::persistence) fn before_append(hook: impl FnOnce() + 'static) {
-    BEFORE_APPEND.set(Some(Box::new(hook)));
+    PAUSE_AT.set(Stage::Append);
+    HOOK.set(Some(Box::new(hook)));
+}
+
+pub(in crate::persistence) fn before_apply(hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Stage::Apply);
+    HOOK.set(Some(Box::new(hook)));
+}
+
+pub(in crate::persistence) fn after_apply(hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Stage::Applied);
+    HOOK.set(Some(Box::new(hook)));
 }
 
 pub(in crate::persistence) fn fail_next_sync() {
@@ -610,6 +625,7 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
     assert!(tmp.open(Reopen, Never).is_err());
     assert!(tmp.0.join("data.meta.tmp").exists());
 }
+mod crash;
 mod repair;
 
 #[test]

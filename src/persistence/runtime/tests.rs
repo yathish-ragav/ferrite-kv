@@ -370,3 +370,134 @@ async fn final_everysec_barrier_failure_is_reported_after_successful_reply() {
     assert_eq!(db.get(b"k").unwrap().unwrap(), b"dirty".as_slice());
     db.close().unwrap();
 }
+
+#[tokio::test]
+async fn paused_mutation_excludes_followers_and_preserves_admission_order_on_drain() {
+    use crate::{
+        persistence::{
+            Effect, HEADER_BYTES, PROLOGUE_BYTES, RecordHeader, decode_record,
+            owner::tests::{after_apply, before_apply},
+        },
+        storage::{ShardCount, StorageLimits},
+    };
+    for shards in [1, 3, 16, 64] {
+        for boundary in [before_append, before_apply, after_apply] {
+            let tmp = Arc::new(Temp::new());
+            let queue = Queue::new().unwrap();
+            let (ready, receive) = oneshot::channel();
+            let (paused, entered) = oneshot::channel();
+            let (release, resume) = mpsc::sync_channel(1);
+            let owner = {
+                let queue = queue.clone();
+                let tmp = tmp.clone();
+                tokio::task::spawn_blocking(move || {
+                    queue.supervise_open(
+                        || {
+                            let db = FileOwner::open(
+                                &tmp.0,
+                                Initialize,
+                                Always,
+                                StorageLimits {
+                                    max_entries: 2,
+                                    max_payload_bytes: 4,
+                                },
+                                ShardCount::new(shards).unwrap(),
+                            )?;
+                            boundary(move || {
+                                paused.send(()).unwrap();
+                                resume.recv_timeout(WAIT).unwrap();
+                            });
+                            Ok(db)
+                        },
+                        ready,
+                    )
+                })
+            };
+            timeout(WAIT, receive).await.unwrap().unwrap();
+            let first = start(&queue, set("v"));
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            drop(first);
+            let put = |key: &'static str| Command::Set {
+                key: key.into(),
+                value: "x".into(),
+            };
+            let expire = |seconds| Command::Expire {
+                key: "k".into(),
+                seconds,
+            };
+            let cases = [
+                (Command::Get("k".into()), Response::bulk("v")),
+                (put("b"), Response::simple_string("OK")),
+                (
+                    put("c"),
+                    Response::error("ERR storage entry limit exceeded"),
+                ),
+                (Command::DbSize, Response::integer(2)),
+                (expire(3600), Response::integer(1)),
+                (
+                    set("too big"),
+                    Response::error("ERR storage payload limit exceeded"),
+                ),
+                (expire(7200), Response::integer(1)),
+                (Command::DbSize, Response::integer(2)),
+                (
+                    Command::Exists(vec!["k".into(), "k".into(), "b".into()]),
+                    Response::integer(3),
+                ),
+                (
+                    Command::Del(vec!["b".into(), "k".into(), "b".into()]),
+                    Response::integer(2),
+                ),
+                (Command::DbSize, Response::integer(0)),
+                (put("c"), Response::simple_string("OK")),
+            ];
+            let replies = cases.map(|(command, expected)| (start(&queue, command), expected));
+            queue.drain();
+            assert_eq!(queue.lock().pending.len(), replies.len());
+            assert_eq!(tmp.metadata().synchronized_sequence, 0);
+            release.send(()).unwrap();
+            for (reply, expected) in replies {
+                assert_eq!(timeout(WAIT, reply).await.unwrap(), Some(expected));
+            }
+            timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+            assert_eq!(queue.slots.available_permits(), CAPACITY);
+            assert_eq!(tmp.metadata().synchronized_sequence, 6);
+
+            let log = std::fs::read(tmp.0.join("data.aof")).unwrap();
+            let mut bytes = &log[PROLOGUE_BYTES..];
+            for sequence in 1..=6 {
+                let header = RecordHeader::decode(&bytes[..HEADER_BYTES]).unwrap();
+                let (record, rest) = bytes.split_at(header.record_len().unwrap());
+                let expected = match sequence {
+                    1 => Effect::Set {
+                        key: b"k",
+                        value: b"v",
+                    },
+                    2 => Effect::Set {
+                        key: b"b",
+                        value: b"x",
+                    },
+                    3 | 4 => Effect::PexpireAt {
+                        key: b"k",
+                        deadline: header.time as i64
+                            + if sequence == 3 { 3_600_000 } else { 7_200_000 },
+                    },
+                    5 => Effect::Del(vec![b"b", b"k"]),
+                    6 => Effect::Set {
+                        key: b"c",
+                        value: b"x",
+                    },
+                    _ => unreachable!(),
+                };
+                assert_eq!(header.sequence, sequence);
+                assert_eq!(decode_record(record).unwrap().effect, expected);
+                bytes = rest;
+            }
+            assert!(bytes.is_empty());
+            let mut db = tmp.open(Reopen, Never).unwrap();
+            assert_eq!(db.dbsize(), Ok(1));
+            assert_eq!(db.get(b"c").unwrap().as_deref(), Some(&b"x"[..]));
+            db.close().unwrap();
+        }
+    }
+}
