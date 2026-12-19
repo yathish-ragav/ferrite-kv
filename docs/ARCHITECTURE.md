@@ -23,9 +23,11 @@ data integrity, recoverability, security and measurable performance.
 
 The executable starts a Tokio multi-thread runtime, initializes tracing
 with `RUST_LOG`, and validates the server configuration. The optional
-`FERRITE_BIND_ADDR` environment variable accepts an IPv4 or IPv6 loopback
-socket address and defaults to `127.0.0.1:6379`. Port zero requests a port
-from the OS. Startup validates the bind override first, then the optional
+`FERRITE_BIND_ADDR` accepts a numeric IPv4 or IPv6 socket address and
+defaults to `127.0.0.1:6379`. Loopback port zero requests a port from the OS.
+External addresses require a fixed port, a validated credential, exactly
+`FERRITE_ALLOW_EXTERNAL=1` and an eligible assigned private unicast address
+on GNU/Linux. Startup validates the bind override first, then the optional
 `FERRITE_SHARD_COUNT`. The shard override accepts ASCII decimal strings
 matching `[1-9][0-9]*` with numeric values from 1 through 64, including
 non-powers of two. It defaults to 16 when absent. Invalid configuration
@@ -47,8 +49,13 @@ servers have separate maps. Dropping the last handle releases the store.
 
 Startup registers SIGINT and SIGTERM handlers on Unix and a Ctrl+C
 handler on Windows before binding. The executable binds through the
-server listener, which logs the actual address and starts the bounded
-accept loop with the RESP2 connection handler. The `TCP accept loop started`
+policy-bound listener, which owns the socket, validated configuration and
+immutable security policy. It independently checks interface eligibility and
+the actual endpoint immediately after bind and at accept-loop entry, and
+logs the actual address only after those checks. The shared loop checks each
+accepted stream's local endpoint before dispatch to the fixed RESP2 handler.
+The legacy generic listener and public connected-stream handlers remain
+loopback-only. The `TCP accept loop started`
 event records the address, `max_connections` and the configured
 `storage_shards` used to construct the store.
 
@@ -361,9 +368,11 @@ listener and connections, abandons queued work and exits unsuccessfully.
 FerriteKV v1 is single-node.
 
 The current executable serves nine ordinary commands and five connection
-commands AUTH, QUIT, INFO, COMMAND and CONFIG over loopback TCP, with periodic
-bounded expiration cleanup. M5B authentication is accepted and M5C metadata
-awaits independent review. Eviction is planned.
+commands AUTH, QUIT, INFO, COMMAND and CONFIG over TCP, with periodic
+bounded expiration cleanup. M5B authentication and M5C metadata are accepted.
+M5D implements restricted external exposure pending review. Interface
+snapshots do not attest to trusted routing or firewall isolation. TCP is
+plaintext and external deployment remains unqualified. Eviction is planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

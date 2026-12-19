@@ -493,3 +493,51 @@ async fn fragmented_metadata_waits_for_complete_frame_and_preserves_order() {
         .unwrap();
     }
 }
+
+#[test]
+fn legacy_handlers_reject_external_and_failed_local_endpoint_lookups() {
+    for local in ["127.0.0.1:6379", "[::1]:6379"] {
+        assert!(loopback_endpoint(Ok(local.parse().unwrap())));
+    }
+    for local in [
+        "10.0.0.1:6379",
+        "[fc00::1]:6379",
+        "0.0.0.0:6379",
+        "[::ffff:127.0.0.1]:6379",
+    ] {
+        assert!(!loopback_endpoint(Ok(local.parse().unwrap())));
+    }
+    assert!(!loopback_endpoint(Err(std::io::Error::other("fixture"))));
+}
+
+#[tokio::test]
+async fn bound_handler_rejects_mismatched_stream_before_authentication() {
+    let (mut client, socket) = pair().await;
+    let config = ServerConfig::default();
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let (_stop, shutdown) = watch::channel(false);
+    let endpoint =
+        std::net::SocketAddr::from(([127, 0, 0, 2], socket.local_addr().unwrap().port()));
+    timeout(
+        Duration::from_secs(3),
+        handle_bound(
+            socket,
+            &config,
+            Database::Memory(&store),
+            shutdown,
+            &SecurityPolicy::synthetic(),
+            Instant::now(),
+            endpoint,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.dbsize().await, 0);
+}

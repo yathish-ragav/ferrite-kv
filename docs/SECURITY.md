@@ -2,13 +2,15 @@
 
 **M5A accepted at `c104f65abbc794d611070b32611910af2db6b0f3` with CI #52.
 M5B loopback authentication accepted at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
-with CI #53 and 321 passing default Rust tests. M5C operational metadata is
-implemented pending independent engineering review and CI.** This document retains the accepted normative M5 contract.
+with CI #53 and 321 passing default Rust tests. M5C operational metadata
+accepted at `30dc1522a50430e9865f87e8571fb484c92c586a` with CI #54 and
+326 default Rust tests.** M5D design and dependency proposal approved,
+implementation pending independent engineering review and CI. This document retains the accepted normative M5 contract.
 [ADR-007](adr/007-authentication-and-authorization.md) explains the choices.
 [M5 gates](ROADMAP.md#m5-security-gates) require separate approval for later
 increments. M5B implements AUTH, QUIT and the credential-file policy below.
 The accepted M4 binary provides no protection from a password setting.
-M5D external exposure and M5E integrated acceptance remain separately gated.
+M5D acceptance and M5E integrated verification remain separately gated.
 
 ## Accepted M4 behavior
 
@@ -276,10 +278,9 @@ out of shell history, process arguments, application data and diagnostics.
 
 ### Binding policy
 
-M5B keeps all server listeners loopback-only and rejects any presence of
-the reserved exposure switch. This restriction applies through M5C.
-The following is the proposed **M5D** executable policy, contingent on
-separate approval. Continue accepting numeric socket addresses only.
+M5B and M5C kept all server listeners loopback-only and rejected the exposure
+switch. M5D implements the independently approved executable policy below,
+pending engineering acceptance. Continue accepting numeric socket addresses only.
 Treat the IP family literally. Loopback means IPv4 127/8 or IPv6 `::1`.
 
 | Requested address | `FERRITE_ALLOW_EXTERNAL` | Password file | Result |
@@ -312,7 +313,47 @@ initialized pair or updated recovery metadata. Preserve it and follow
 [reopen rules](PERSISTENCE.md#m4e-runtime-integration). Never bind early
 just to test the address or undo recovery. Public generic listeners retain
 their configured and actual loopback checks. No opt-in for arbitrary
-callbacks, legacy wrappers or a supplied external listener.
+callbacks, legacy wrappers or a supplied external listener. Accepted stream
+local endpoints must match the verified listening socket before dispatch.
+
+### M5D dependency decision
+
+On GNU/Linux only, retain nix 0.31.4 with default features disabled and
+extend `dir`, `fs`, `user` with `net`. The approved resolved feature delta is
+`net`, `socket`, `memoffset`. The only lockfile additions are the nix edge to
+memoffset and these registry packages (both unyanked in the fetched index):
+
+| Package | License | SHA-256 (archive and registry checksum) |
+| --- | --- | --- |
+| memoffset 0.9.1 | MIT | `488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a` |
+| autocfg 1.5.1 | Apache-2.0 OR MIT (MIT notice selected) | `f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53` |
+
+The fetched archives match the approved identities. `cargo tree --locked -e
+features` confirms memoffset's empty default feature and autocfg as its build
+dependency only. The existing nix archive still matches its locked checksum.
+See [third-party notices](../THIRD-PARTY-NOTICES.md). No new unsafe FerriteKV
+code is needed. The existing M4D provenance record remains applicable.
+
+The safe `getifaddrs` iterator owns and releases the libc list. Use typed
+IPv4/IPv6 conversions, literal families and IPv6 scope IDs. Ignore absent and
+unsupported address families as assignment evidence. Require exactly one
+matching address before flag filtering, with `IFF_UP` and without
+`IFF_LOOPBACK`. `IFF_RUNNING` is informational. Reject missing, wrong-family
+or noncontiguous candidate masks, conflicting broadcast and point-to-point
+flags and missing same-family point-to-point destinations. A destination
+is never assignment evidence. Check explicit IPv4 broadcasts and calculated
+broadcasts across broadcast-capable interfaces, including down interfaces.
+Reject a matching subnet identifier on broadcast subnets through /30. For
+/31 and /32 exclude explicit broadcasts without inventing a calculated one.
+Missing or malformed broadcast evidence fails closed. Reject enumeration
+failures and nonzero scope on matching IPv6 assignments.
+
+Interface enumeration is a snapshot, and its kernel calls may delay startup.
+It cannot establish address-level readiness throughout serving, trusted routing,
+firewall policy, tunnel integrity or source isolation. Require those controls
+before external deployment. Authentication cannot provide confidentiality or
+resistance to reconnect and distributed guessing. No external host interface
+has been exposed for verification and no external deployment is qualified.
 
 ### Framing and pre-authentication limits
 
@@ -743,14 +784,38 @@ its metadata check. The corrected fixture passed in full. The reference Redis
 and redis-cli hashes above matched; the tested M5C release SHA-256 was
 `1bb7140b624954bc3c98c098ce3175e97b18471e9f4d465ab6351df5b7b7a6b9`.
 These bounded correctness cases make no workload or performance claim.
-Independent M5C engineering review and CI remain pending.
+M5C passed independent engineering review and CI #54 at
+`30dc1522a50430e9865f87e8571fb484c92c586a`.
+
+### M5D local verification evidence
+
+The implementation retains the 326 accepted test oracles and adds 16 tests
+(273 library, 7 executable-unit, 35 server-runtime and 27 TCP tests,
+342 total passing). The previous wildcard-socket fixture now checks the
+same non-loopback rejection with synthetic actual endpoints. Synthetic
+interface records cover unique and ambiguous assignments, flags, invalid
+masks, explicit and calculated broadcasts, /31 and /32, point-to-point
+destinations, absent and unsupported families, IPv6 scope and lookup
+failures. Tests exercise fresh snapshots and simulated endpoint swaps.
+Real loopback fixtures check invalid exposure preflight, handler rejection,
+and actual-endpoint failures after persistent recovery. Reopen checks verify
+valid files and owner lock release under all three durability policies.
+The existing authentication, metadata, storage and persistence tests pass.
+
+All seven repository verification commands passed. The initial sandboxed
+security test run failed because of restricted socket operations and mapped
+filesystem ownership. The authorized run on the real ext4 filesystem and
+loopback sockets passed. Archive and feature verification is recorded in the
+[dependency decision](#m5d-dependency-decision). No external address was bound,
+network settings changed or performance work performed. Independent M5D
+engineering review and CI remain pending.
 
 ## Deterministic regression matrix
 
 This matrix governs M5 acceptance. M5B implements applicable S1–S11,
 loopback-only S13 and the AUTH/QUIT part of S14. M5C adds metadata coverage
-for S3, S5–S8, S10–S12 and relevant S14 client fixtures. M5D–M5E retain
-their separate acceptance requirements. Use fixed synthetic fixtures,
+for S3, S5–S8, S10–S12 and relevant S14 client fixtures. M5D implements
+full S13 and retains applicable S1–S3 and S9–S11 coverage. M5E remains gated. Use fixed synthetic fixtures,
 controlled monotonic and storage clocks, manual polls, paused owners,
 barriers and bounded waits. Use real ephemeral loopback TCP sockets
 for network integration and private supported ext4 fixtures for AOF.
@@ -773,7 +838,7 @@ test-only hooks out of production.
 | S10 | Block a shared shard and separately fill all 16 persistent permits. Exercise denials and local replies on other sockets, then a valid authenticated store call. Stop before insertion, after insertion and during application or write. Inject fatal owner failure. | Local replies progress while healthy. Authorized work waits with backpressure. Dropped shared waiters leave state intact. Only inserted turns survive handler loss subject to owner failure. Verify cutoff, ordered drain, watchdog, join and absence of service after fatal stop. |
 | S11 | Seed permanent and volatile keys including a deadline at equality. Freeze time and isolate maintenance and scheduled sync after a clean barrier. Mix failed logins, denied overwrites, reads, DEL, EXPIRE, QUIT and authorized metadata. Then perform one authorized SET. | Compare values, absolute deadlines, links, charges, floor, AOF and metadata bytes, end and sequence before the SET. No change. Decode exactly one next canonical effect. Reopen twice and verify the authorized state, with recovery barriers accounted separately. Retain M4 corruption, loss and repair tests. |
 | S12 | Golden RESP2 fixtures for every metadata form, all descriptor fields, unsupported sections and subcommands, CONFIG GET wildcards, credential selectors and mutation attempts. Repeat across modes and AOF policies. | Compare full bytes, order, types, nesting, sizes and continuation. Only the documented backend fields vary. No storage query, configuration change or credential exposure. |
-| S13 | Table-test requested and simulated actual IPv4 and IPv6 endpoints, flags, file modes, invalid encodings, mapped, wildcard, multicast, public, scoped, port zero, family and port swaps, lookup failure and legacy wrappers. Exercise real loopback and mismatched supplied listeners. | Verify the exact bind table, separate preflight and post-bind failure effects and no accept on mismatch. Until M5D reject every external request. Do not expose a host interface for a test. |
+| S13 | Table-test requested and simulated actual IPv4 and IPv6 endpoints, flags, file modes, invalid encodings, mapped, wildcard, multicast, public, scoped, port zero, family and port swaps, lookup failure and legacy wrappers. Exercise real loopback and mismatched supplied listeners. | Verify the exact bind table, separate preflight and post-bind failure effects and no accept on mismatch. Only the policy-bound serving paths may accept eligible external endpoints. Use synthetic external addresses. Do not expose a host interface for a test. |
 | S14 | Isolated Redis 6.0.16 and redis-cli correct, missing and wrong login, reconnect, reauthentication, help, explicit INFO and QUIT. Replay source-derived benchmark setup and AUTH-prefixed RESP2 fixtures on separate sockets. | Pin executable identities, assert typed replies, stderr, closure and intentional differences above. Bound and reap children. Sanitize inherited settings. Keep auth traffic out of the existing [raw differential reports](../tests/differential/README.md). No timed workload. |
 
 ## Open review questions and limitations
@@ -784,10 +849,10 @@ test-only hooks out of production.
 - Are the pending budgets and deliberate failed-repeat disconnect suitable
   for the supported clients? Verify with the matrix before acceptance.
   Network-wide rate controls and host isolation remain operator duties.
-- Which safe interface-enumeration API and features pass review for M5D?
-  Can the intended deployment enforce private unicast, trusted routing,
-  firewall and tunnel requirements? Keep external binding disabled until
-  reviewed. Private address selection cannot attest to network isolation.
+- The M5D interface-enumeration API and feature delta have independent
+  approval. Each external deployment still requires review of trusted routing,
+  firewall and tunnel requirements. Private address selection cannot attest
+  to network isolation.
 - Process memory protection and guaranteed erasure, per-user ACLs,
   distributed security, TLS, authenticated storage, complete denial-of-service
   prevention and full Redis compatibility remain outside this contract.

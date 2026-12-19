@@ -32,7 +32,10 @@ independent architectural review and CI #52 at
 `c104f65abbc794d611070b32611910af2db6b0f3`. M5B dependency review passed
 independently. M5B passed independent engineering review and CI #53 at
 `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab` with 321 passing default Rust
-tests. M5C operational metadata is implemented pending review and CI.
+tests. M5C passed independent engineering review and CI #54 at
+`30dc1522a50430e9865f87e8571fb484c92c586a` with 326 default Rust tests.
+M5D design and dependency changes are approved. Implementation awaits
+independent engineering review and CI. External deployment remains unqualified.
 
 ## Milestones and acceptance gates
 
@@ -46,7 +49,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
-| M5 — Security | [M5B accepted, M5C implemented pending review](#m5-security-gates) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
+| M5 — Security | [M5C accepted, M5D implemented pending review](#m5-security-gates) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
@@ -121,7 +124,7 @@ file growth, disk exhaustion and operational limitations in the design.
 
 The [security contract](SECURITY.md#proposed-m5-contract) and
 [ADR-007](adr/007-authentication-and-authorization.md) were accepted in M5A.
-M5A was design only. M5B is accepted. M5C implementation is pending review. **M5B through M5E each require separate authorization**
+M5A was design only. M5B and M5C are accepted. M5D implementation awaits review. **M5B through M5E each require separate authorization**
 after acceptance of the preceding increment. Each gate requires a scoped
 diff, recorded verification, independent review and green GitHub Actions
 for the reviewed revision. Run the [repository checks](../AGENTS.md)

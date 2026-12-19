@@ -169,6 +169,28 @@ impl ServerConfig {
         bind_addr: Option<&OsStr>,
         shard_count: Option<&OsStr>,
     ) -> Result<Self, ConfigError> {
+        Self::parse_overrides(bind_addr, shard_count, false)
+    }
+
+    /// Parse executable settings before credential I/O. Serving still requires
+    /// policy validation, including local interface assignment.
+    pub fn from_startup_overrides(
+        bind_addr: Option<&OsStr>,
+        shard_count: Option<&OsStr>,
+        allow_external: Option<&OsStr>,
+    ) -> Result<Self, ConfigError> {
+        Self::parse_overrides(
+            bind_addr,
+            shard_count,
+            security::external_opt_in(allow_external)?,
+        )
+    }
+
+    fn parse_overrides(
+        bind_addr: Option<&OsStr>,
+        shard_count: Option<&OsStr>,
+        external: bool,
+    ) -> Result<Self, ConfigError> {
         let mut config = Self::default();
         if let Some(address) = bind_addr {
             config.bind_addr = address
@@ -176,7 +198,8 @@ impl ServerConfig {
                 .and_then(|address| address.parse().ok())
                 .ok_or(ConfigError::InvalidBindAddress)?;
         }
-        config.validate()?;
+        security::validate_address(config.bind_addr, external)?;
+        config.validate_limits()?;
         if let Some(count) = shard_count {
             let count = count.to_str().ok_or(ConfigError::InvalidShardCount)?;
             let digits = count.as_bytes();
@@ -196,12 +219,19 @@ impl ServerConfig {
 
     /// Validate configuration before starting the server.
     ///
-    /// Non-loopback addresses remain disabled through M5C.
+    /// Legacy entry points remain loopback-only.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !self.bind_addr.ip().is_loopback() {
-            return Err(ConfigError::NonLoopbackBindAddress);
-        }
+        security::validate_address(self.bind_addr, false)?;
+        self.validate_limits()
+    }
 
+    /// Complete security preflight before allocating a store or starting an owner.
+    pub fn validate_with_policy(&self, policy: &SecurityPolicy) -> Result<(), ConfigError> {
+        policy.validate_endpoint(self.bind_addr)?;
+        self.validate_limits()
+    }
+
+    fn validate_limits(&self) -> Result<(), ConfigError> {
         if self.max_connections == 0 {
             return Err(ConfigError::ZeroMaxConnections);
         }

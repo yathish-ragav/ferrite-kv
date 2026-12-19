@@ -74,12 +74,42 @@ pub(crate) async fn handle(
     policy: &SecurityPolicy,
     accepted_at: Instant,
 ) {
-    if !stream
-        .local_addr()
-        .is_ok_and(|addr| addr.ip().is_loopback())
+    if !loopback_endpoint(stream.local_addr()) {
+        return;
+    }
+    serve_connection(stream, config, database, shutdown, policy, accepted_at).await;
+}
+
+fn loopback_endpoint(local: std::io::Result<std::net::SocketAddr>) -> bool {
+    local.is_ok_and(|addr| addr.ip().is_loopback())
+}
+
+/// Only the internally bound listener supplies an expected external endpoint.
+pub(super) async fn handle_bound(
+    stream: TcpStream,
+    config: &ServerConfig,
+    database: Database<'_>,
+    shutdown: watch::Receiver<bool>,
+    policy: &SecurityPolicy,
+    accepted_at: Instant,
+    endpoint: std::net::SocketAddr,
+) {
+    if !stream.local_addr().is_ok_and(|actual| actual == endpoint)
+        || policy.validate_endpoint_mode(endpoint).is_err()
     {
         return;
     }
+    serve_connection(stream, config, database, shutdown, policy, accepted_at).await;
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    config: &ServerConfig,
+    database: Database<'_>,
+    shutdown: watch::Receiver<bool>,
+    policy: &SecurityPolicy,
+    accepted_at: Instant,
+) {
     // Poll shutdown first on every wake, including a contended store lock.
     // A handed-off persistent turn survives cancellation of this handler.
     let mut signal = shutdown.clone();

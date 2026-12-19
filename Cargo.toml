@@ -22,7 +22,7 @@ tracing-subscriber = { version = "0.3", features = [
 ] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-nix = { version = "0.31.4", default-features = false, features = ["dir", "fs", "user"] }
+nix = { version = "0.31.4", default-features = false, features = ["dir", "fs", "user", "net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

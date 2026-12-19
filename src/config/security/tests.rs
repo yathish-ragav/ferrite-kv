@@ -89,3 +89,75 @@ fn unsupported_target_fails_closed() {
         ConfigError::InvalidSecurity
     );
 }
+
+#[test]
+fn external_opt_in_and_literal_address_table() {
+    for value in ["", "0", "01", "true", " 1", "1\n", "١"] {
+        assert_eq!(
+            external_opt_in(Some(OsStr::new(value))),
+            Err(ConfigError::InvalidSecurity)
+        );
+    }
+    assert_eq!(external_opt_in(None), Ok(false));
+    assert_eq!(external_opt_in(Some(OsStr::new("1"))), Ok(true));
+    for (address, loopback, external) in [
+        ("127.0.0.1:0", true, false),
+        ("127.255.255.255:1234", true, false),
+        ("[::1]:0", true, false),
+        ("10.0.0.1:1", false, true),
+        ("172.16.0.1:65535", false, true),
+        ("172.31.255.1:1", false, true),
+        ("192.168.0.1:1", false, true),
+        ("[fc00::1]:1", false, true),
+        ("[fdff::1]:1", false, true),
+        ("10.0.0.1:0", false, false),
+        ("[fd00::1]:0", false, false),
+        ("0.0.0.0:1", false, false),
+        ("[::]:1", false, false),
+        ("255.255.255.255:1", false, false),
+        ("224.0.0.1:1", false, false),
+        ("[ff02::1]:1", false, false),
+        ("8.8.8.8:1", false, false),
+        ("172.15.0.1:1", false, false),
+        ("172.32.0.1:1", false, false),
+        ("169.254.0.1:1", false, false),
+        ("100.64.0.1:1", false, false),
+        ("[fe80::1%1]:1", false, false),
+        ("[fc00::1%1]:1", false, false),
+        ("[::ffff:10.0.0.1]:1", false, false),
+        ("[::ffff:127.0.0.1]:1", false, false),
+        ("[2001:db8::1]:1", false, false),
+    ] {
+        let addr = address.parse().unwrap();
+        assert_eq!(validate_address(addr, false).is_ok(), loopback, "{address}");
+        assert_eq!(validate_address(addr, true).is_ok(), external, "{address}");
+        let disabled = SecurityPolicy::default();
+        let authenticated = SecurityPolicy::synthetic();
+        for policy in [disabled, authenticated] {
+            assert_eq!(
+                policy
+                    .validate_endpoint_with(addr, |_| panic!("legacy policy performed lookup"))
+                    .is_ok(),
+                loopback
+            );
+        }
+        let opted_in = SecurityPolicy {
+            external: true,
+            ..SecurityPolicy::synthetic()
+        };
+        assert_eq!(
+            opted_in.validate_endpoint_with(addr, |_| Ok(())).is_ok(),
+            external
+        );
+        let missing_credential = SecurityPolicy {
+            external: true,
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            missing_credential
+                .validate_endpoint_with(addr, |_| panic!("missing credential reached lookup"))
+                .is_err()
+        );
+    }
+    assert!(SecurityPolicy::from_overrides(None, None, Some(OsStr::new("1")), None).is_err());
+}

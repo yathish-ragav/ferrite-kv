@@ -14,9 +14,10 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
 accepted. ENG-001 is closed within the accepted persistence contract.
-M5A and M5B are accepted. M5C operational commands are implemented,
-pending independent engineering review and CI. The server is loopback-only, with
-optional per-connection authentication on GNU/Linux. It defaults to in-memory operation and loses all data
+M5A through M5C are accepted (CI #54, 326 default Rust tests at
+`30dc1522a50430e9865f87e8571fb484c92c586a`). M5D restricted exposure is
+implemented pending independent engineering review and CI. The server defaults
+to loopback with optional per-connection authentication on GNU/Linux. It defaults to in-memory operation and loses all data
 on exit unless explicitly configured for persistence.
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
@@ -166,13 +167,14 @@ RUST_LOG=info \
 
 | Environment variable | Default | Supported use |
 | --- | --- | --- |
-| `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | IPv4 or IPv6 loopback socket address; port 0 requests an available port |
+| `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | Numeric IPv4 or IPv6 socket address; loopback permits port 0, external addresses require a fixed port and the exposure policy |
 | `FERRITE_SHARD_COUNT` | `16` | Canonical decimal integer from 1 to 64; fixed at startup |
 | `FERRITE_AOF_MODE` | Unset | `initialize` or `reopen` |
 | `FERRITE_AOF_DIR` | Unset | Existing private directory with an absolute path |
 | `FERRITE_AOF_POLICY` | Unset | `always`, `everysec` or `never` |
 | `FERRITE_PASSWORD_FILE` | Unset | Required-auth mode using a validated private file on GNU/Linux |
-| `FERRITE_PASSWORD`, `FERRITE_ALLOW_EXTERNAL` | Unset | Reserved; any presence is rejected |
+| `FERRITE_PASSWORD` | Unset | Any presence is rejected |
+| `FERRITE_ALLOW_EXTERNAL` | Unset | Exactly `1` for an eligible assigned private IPv4 or unscoped IPv6 ULA address with required authentication |
 | `RUST_LOG` | `info` (fallback) | Controls tracing log filtering |
 
 With `FERRITE_PASSWORD_FILE` absent, loopback clients have unrestricted
@@ -184,8 +186,20 @@ exit before persistent initialization, recovery or binding. A new connection
 must AUTH within 15 seconds, with at most three failed AUTH attempts or eight
 denied frames. Restart to rotate credentials. Follow the
 [credential provisioning requirements](docs/SECURITY.md#startup-and-credential-ownership).
-TCP is plaintext; protect local access and never expose a forwarded listener
-to untrusted peers.
+For restricted external binding on GNU/Linux, set `FERRITE_ALLOW_EXTERNAL=1`,
+a valid `FERRITE_PASSWORD_FILE`, and an explicit assigned unicast address in
+`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7` with a nonzero
+port. Leave the exposure switch absent on loopback. The server rejects
+wildcards, scoped external IPv6, mapped addresses, broadcasts and ambiguous
+assignments. Interface checks take snapshots before owner startup, after bind
+and before accepting. Read the [binding policy](docs/SECURITY.md#binding-policy)
+before enabling the switch. External deployment has not been qualified.
+
+TCP carries reusable credentials and data in plaintext. Configure trusted
+routing, source-restricted firewalls and rate limits before startup, prevent
+untrusted forwarding and isolate both ends of trusted encrypted tunnels.
+Private numbering and per-socket login limits cannot establish isolation or
+prevent reconnect and distributed guessing.
 
 Leave all three AOF variables unset for in-memory operation. To enable
 persistence, set all three on [supported GNU/Linux ext4 storage](docs/PERSISTENCE.md#supported-environment).
@@ -332,8 +346,9 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 ## Security and limitations
 
 - Local processes can access all keys without credentials in disabled mode.
-  Binding remains loopback-only even with authentication enabled. Do not expose the
-  server directly to the internet; TLS is outside v1 scope.
+  Restricted external binding requires authentication and explicit opt-in.
+  Interface snapshots cannot guarantee ongoing assignment or network isolation.
+  Keep the server off the public internet. TLS is outside v1 scope.
 - AOF files contain plaintext data and grow without a fixed bound.
   Acknowledged changes can be lost under `everysec` and `never`.
   Even `always` depends on reliable device flushes.
@@ -357,7 +372,7 @@ embedding the library or changing network limits.
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
-| M5 — Security | M5A and M5B accepted; M5C operational commands implemented pending review; later gates planned |
+| M5 — Security | M5A–M5C accepted. M5D implemented pending review. M5E planned |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |

@@ -213,3 +213,38 @@ fn entry_owner_and_opened_identity_must_match() {
     assert!(!valid_entry(&entry, uid, dev));
     assert!(verify(&File::open(path).unwrap(), &entry, uid.wrapping_add(1)).is_err());
 }
+
+#[test]
+fn external_switch_requires_a_valid_loaded_credential() {
+    use crate::config::SecurityPolicy;
+    let dir = Private::new();
+    let path = dir.file("password", &[b'a'; 64]);
+    let policy = SecurityPolicy::from_overrides(
+        Some(path.as_os_str()),
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        None,
+    )
+    .unwrap();
+    assert!(policy.required());
+    assert!(
+        policy
+            .validate_endpoint_with("10.0.0.1:6379".parse().unwrap(), |_| Ok(()))
+            .is_ok()
+    );
+    assert!(
+        policy
+            .validate_endpoint("127.0.0.1:0".parse().unwrap())
+            .is_err()
+    );
+    fs::write(&path, b"invalid").unwrap();
+    assert!(
+        SecurityPolicy::from_overrides(
+            Some(path.as_os_str()),
+            None,
+            Some(std::ffi::OsStr::new("1")),
+            None
+        )
+        .is_err()
+    );
+}

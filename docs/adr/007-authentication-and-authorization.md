@@ -2,8 +2,10 @@
 
 **M5A accepted** at `c104f65abbc794d611070b32611910af2db6b0f3`
 with CI #52. **M5B accepted** at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
-with CI #53 and 321 tests. **M5C implementation pending independent
-engineering review and CI.** The [security contract](../SECURITY.md) defines the wire behavior,
+with CI #53 and 321 tests. **M5C accepted** at
+`30dc1522a50430e9865f87e8571fb484c92c586a` with CI #54 and 326 tests.
+M5D design and dependency proposal approved. Implementation awaits independent
+review and CI. The [security contract](../SECURITY.md) defines the wire behavior,
 limits, operator obligations and tests. The
 [roadmap](../ROADMAP.md#m5-security-gates) separates approval of the design
 from permission to implement later increments.
@@ -26,7 +28,7 @@ startup paths and one ordered request loop.
 | Existing path | Constraint on M5 |
 | --- | --- |
 | [Main](../../src/main.rs) reads [configuration](../../src/config.rs), registers signals and constructs the shared store or calls [persistent startup](../../src/server/persistent.rs). | Finish security validation before either branch. Persistent startup can create a lock, initialize a database or publish recovery metadata before bind. A check solely in the listener is too late. |
-| [Listener](../../src/server/listener.rs) validates configuration in `bind` and `run`. Only `run` enforces actual loopback using `local_addr()`. A permit precedes accept and stays with the task. | Check the actual socket before announcing readiness or accepting, including supplied listeners. The public generic callback cannot guarantee authentication. Keep that path loopback-only. |
+| [Listener](../../src/server/listener.rs) validates configuration in `bind` and `run`. The historical M4 `run` enforces actual loopback using `local_addr()`. A permit precedes accept and stays with the task. | Check the actual socket before announcing readiness or accepting, including supplied listeners. The public generic callback cannot guarantee authentication. Keep that path loopback-only. |
 | Both handlers enter `handle` and `serve`. The [decoder](../../src/protocol/decoder.rs) copies bulk payloads even while assembling a request. [Command parsing](../../src/command/mod.rs) consumes it and can fail before dispatch. | Share the gate across both handlers. Classify only complete frames. A decoder rule cannot decide session permissions. Parsing every command first would leak unsupported names and argument rules through errors. |
 | The [memory executor](../../src/command/executor.rs) handles PING and ECHO itself. [Queue::execute](../../src/persistence/runtime.rs) checks serving state and answers both locally before acquiring a permit for the other seven commands. | Gating the store misses echoes. Gating only the public executor misses persistent traffic. Gating inside the owner lets unauthorized work compete for 16 permits and potentially publish time even on a read. |
 | The handler awaits one result and one [encoded](../../src/protocol/encoder.rs) write before the next decode. The outer biased select can drop the loop. | No preauthorization of a batch, speculative execution, concurrent verification job or detached response. Keep the existing stop checks, write backpressure and terminal close path. |
@@ -59,6 +61,28 @@ startup paths and one ordered request loop.
   paired with an arbitrary callback or disabled policy. Direct store,
   owner and custom library calls remain trusted capabilities.
 
+## M5D serving decision
+
+The executable parses the exposure switch separately from configuration limits,
+loads the credential and completes assignment preflight before either backend.
+`ServerConfig::validate` and existing configuration parsers retain the
+loopback-only policy. The immutable security policy carries the exact opt-in
+and credential. `BoundListener` owns the internally created socket, validated
+configuration, policy and actual endpoint. Its fixed memory and persistent
+handlers share the same accept loop and session gate. Public generic callbacks
+and connected-stream handlers retain loopback checks. The persistent owner
+receives only storage configuration, and recovery readiness precedes bind.
+
+Repeat interface validation immediately after bind and before accept entry.
+Match the actual endpoint against the requested endpoint and recheck accepted
+stream endpoints. No raw socket or callback injection API is exposed by
+`BoundListener`. Preflight or actual-address failure exits without accepting;
+a started owner is drained and joined, retaining valid recovered files.
+The [approved dependency decision](../SECURITY.md#m5d-dependency-decision)
+uses safe nix interface enumeration on GNU/Linux. Interface snapshots leave
+routing, firewall, plaintext transport and distributed guessing risks with the
+operator. No external deployment has been qualified.
+
 ## Alternatives and costs
 
 | Choice | Rationale and alternatives considered |
@@ -68,7 +92,7 @@ startup paths and one ordered request loop.
 | Reviewed equality primitive | Prefer the safe API of [subtle](https://docs.rs/subtle/latest/subtle/trait.ConstantTimeEq.html) for equal-size inputs over ordinary equality, a handwritten loop or a general crypto stack. The dependency proposal for subtle 2.6.1 with default features disabled has independent approval. See the [recorded decision](../SECURITY.md#m5b-dependency-decision) for the exact approved call path and residual limitations. |
 | Per-handler state and counters | A flag on the shared store or owner would authenticate unrelated clients. Peer-address caches conflate clients and need eviction. Fixed counters and a monotonic deadline need no shared registry. Reconnects bypass local budgets, so operators still need network controls. |
 | One gate before routing | Separate checks in two executors can drift. A local typed path avoids changing the persistent command vocabulary. Keeping the public parser unchanged means embedders must deliberately select secure serving. |
-| Loopback by default, restricted external opt-in later | Password presence alone cannot establish a safe network. Wildcards widen exposure when interfaces change. An explicit private address, separate switch and verified actual endpoint narrow operator mistakes. Remaining loopback-only is the fallback if review cannot establish safe deployment. |
+| Loopback by default, restricted external opt-in | Password presence alone cannot establish a safe network. Wildcards widen exposure when interfaces change. An explicit private address, separate switch and verified actual endpoint narrow operator mistakes. Remaining loopback-only is the fallback if review cannot establish safe deployment. |
 
 ## Invariants retained
 

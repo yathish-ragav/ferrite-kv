@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ferrite_kv::config::{ConfigError, PersistenceConfig, SecurityPolicy, ServerConfig};
 use ferrite_kv::error::FerriteError;
-use ferrite_kv::server::{connection::handle_connection_with_policy, listener};
+use ferrite_kv::server::listener::BoundListener;
 use ferrite_kv::storage::Store;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -35,9 +35,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run_server() -> Result<(), FerriteError> {
-    let config = ServerConfig::from_overrides(
+    let allow_external = std::env::var_os("FERRITE_ALLOW_EXTERNAL");
+    let config = ServerConfig::from_startup_overrides(
         std::env::var_os("FERRITE_BIND_ADDR").as_deref(),
         std::env::var_os("FERRITE_SHARD_COUNT").as_deref(),
+        allow_external.as_deref(),
     )?;
     let persistence = PersistenceConfig::from_overrides(
         std::env::var_os("FERRITE_AOF_MODE").as_deref(),
@@ -53,10 +55,8 @@ async fn run_server() -> Result<(), FerriteError> {
     })?;
     let password_file = std::env::var_os("FERRITE_PASSWORD_FILE");
     let literal_password = std::env::var_os("FERRITE_PASSWORD");
-    let allow_external = std::env::var_os("FERRITE_ALLOW_EXTERNAL");
     tokio::pin!(signal);
-    let requires_file_io =
-        password_file.is_some() && literal_password.is_none() && allow_external.is_none();
+    let requires_file_io = password_file.is_some() && literal_password.is_none();
     let load = move || {
         let policy = SecurityPolicy::from_overrides(
             password_file.as_deref(),
@@ -64,7 +64,8 @@ async fn run_server() -> Result<(), FerriteError> {
             allow_external.as_deref(),
             persistence.as_ref(),
         )?;
-        Ok::<_, ConfigError>((persistence, policy))
+        config.validate_with_policy(&policy)?;
+        Ok::<_, ConfigError>((config, persistence, policy))
     };
     let load = async move {
         if requires_file_io {
@@ -75,7 +76,7 @@ async fn run_server() -> Result<(), FerriteError> {
             load()
         }
     };
-    let (persistence, policy) = tokio::select! {
+    let (config, persistence, policy) = tokio::select! {
         biased;
         signal = &mut signal => {
             info!(signal, "FerriteKV shutdown initiated");
@@ -103,27 +104,12 @@ async fn run_server() -> Result<(), FerriteError> {
             info!(signal, "FerriteKV shutdown initiated");
             return Ok(());
         }
-        result = listener::bind(&config) => result?,
+        result = BoundListener::bind(config, policy) => result?,
     };
 
     let (shutdown, receiver) = watch::channel(false);
     let maintenance = maintain(Arc::clone(&store), receiver.clone());
-    let handler_config = config.clone();
-    let server = listener::run_with_accept_time(
-        socket,
-        config,
-        receiver.clone(),
-        move |stream, _, accepted_at| {
-            handle_connection_with_policy(
-                stream,
-                handler_config.clone(),
-                Arc::clone(&store),
-                receiver.clone(),
-                policy.clone(),
-                accepted_at,
-            )
-        },
-    );
+    let server = socket.run_memory(store, receiver);
     supervise(signal, server, maintenance, shutdown).await
 }
 

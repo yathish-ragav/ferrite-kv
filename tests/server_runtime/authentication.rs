@@ -156,6 +156,7 @@ fn rejected(mut server: TestServer) {
         "unexpected security configuration diagnostic"
     );
     assert!(!server.log.read().contains("TCP listener bound"));
+    assert!(!server.log.read().contains("TCP accept loop started"));
     check_redacted(&server);
 }
 
@@ -610,6 +611,55 @@ fn invalid_security_has_no_persistent_startup_effects() {
             cmd.env("FERRITE_PASSWORD_FILE", db.0.join("password"));
         }));
         assert!(snapshot(&db) == before, "overlap changed database");
+    }
+}
+
+#[test]
+fn invalid_exposure_preflight_on_every_backend_has_no_file_or_bind_effects() {
+    let password = PasswordFile::new();
+    for policy in [None, Some("always"), Some("everysec"), Some("never")] {
+        let db = policy.map(|_| Database::new());
+        let backend = db.as_ref().zip(policy);
+        for mode in ["initialize", "reopen"] {
+            if mode == "reopen" {
+                if backend.is_none() {
+                    continue;
+                }
+                let mut service = server(Some(&password), backend, "initialize", |_| {});
+                let mut socket = connect(ready(&mut service));
+                exchange(
+                    &mut socket,
+                    &[auth(&SECRET), request(&[b"SET", b"k", b"v"])].concat(),
+                    &[OK, OK].concat(),
+                );
+                stop(service);
+            }
+            let before = db.as_ref().map(snapshot);
+            for (address, flag, credential) in [
+                ("127.0.0.1:0", OsStr::new("1"), true),
+                ("[::1]:0", OsStr::new("1"), true),
+                ("10.0.0.1:0", OsStr::new("1"), true),
+                ("[fc00::1]:0", OsStr::new("1"), true),
+                ("[fc00::1%1]:6379", OsStr::new("1"), true),
+                ("[::ffff:10.0.0.1]:6379", OsStr::new("1"), true),
+                ("10.0.0.1:6379", OsStr::new("1"), false),
+                ("10.0.0.1:6379", OsStr::from_bytes(b"\xff"), true),
+            ] {
+                rejected(server(
+                    credential.then_some(&password),
+                    backend,
+                    mode,
+                    |cmd| {
+                        cmd.env("FERRITE_BIND_ADDR", address)
+                            .env("FERRITE_ALLOW_EXTERNAL", flag);
+                    },
+                ));
+                assert!(
+                    db.as_ref().map(snapshot) == before,
+                    "invalid exposure changed database"
+                );
+            }
+        }
     }
 }
 
