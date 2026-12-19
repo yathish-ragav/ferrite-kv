@@ -18,7 +18,7 @@ predictable failure behavior.
   can read, overwrite or delete any key in the shared database.
 - TLS is outside v1 scope.
 
-## Persistence library
+## Persistence files
 
 The [M4D file owner](PERSISTENCE.md#m4d-file-owner) requires a private
 directory and exclusive operational control. Use a dedicated service
@@ -27,7 +27,8 @@ Protect the offline preservation directory as carefully as the database.
 Advisory locking coordinates cooperating owners. It cannot prevent an
 external process with sufficient privileges from modifying files or
 replacing directories. CRCs detect many accidental errors and provide
-no authentication. The network server still runs entirely in memory.
+no authentication. Enabling the AOF makes unauthenticated local client
+writes persist across restarts. Protect access to the host accordingly.
 
 ## Authentication
 
@@ -143,11 +144,16 @@ to the handler must construct it with the intended topology and limits. See
 
 ## Persistence
 
-Persistence is planned. Persistence files must receive appropriate
-permissions.
-Recovery must reject unsafe or malformed complete records.
-Incomplete trailing records may be handled only according to
-the documented recovery policy.
+[Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) requires
+explicit startup mode, directory and durability policy. Failed recovery
+prevents bind. Incomplete tails require separate offline review. The
+single owner holds at most 16 queued or executing requests (32 MiB of
+visible request bytes) and prepares one mutation at a time. Budget for
+one decoded request per waiting connection, replies, retained snapshots,
+record scratch and map capacity separately. File growth is unbounded.
+Disk exhaustion can stop reads as well as writes because even a read
+may require a durable clock-floor update. A watchdog shutdown is a crash
+with unknown outcome.
 
 ## Memory Safety
 

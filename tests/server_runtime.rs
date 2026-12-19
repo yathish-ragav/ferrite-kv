@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "server_runtime/persistent.rs"]
+mod persistent;
+
 const WAIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_LOG_BYTES: u64 = 8 * 1024;
@@ -98,6 +102,14 @@ impl TestServer {
     }
 
     fn spawn_with_shards(bind_addr: impl AsRef<OsStr>, shard_count: Option<&OsStr>) -> Self {
+        Self::configured(bind_addr, shard_count, |_| {})
+    }
+
+    fn configured(
+        bind_addr: impl AsRef<OsStr>,
+        shard_count: Option<&OsStr>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         // Redirect to files so neither stream can block on a full pipe.
         let (log, file) = TestLog::create();
         let (stderr, error_file) = TestLog::create();
@@ -105,6 +117,9 @@ impl TestServer {
         command
             .env("FERRITE_BIND_ADDR", bind_addr)
             .env_remove("FERRITE_SHARD_COUNT")
+            .env_remove("FERRITE_AOF_MODE")
+            .env_remove("FERRITE_AOF_DIR")
+            .env_remove("FERRITE_AOF_POLICY")
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -113,6 +128,7 @@ impl TestServer {
         if let Some(count) = shard_count {
             command.env("FERRITE_SHARD_COUNT", count);
         }
+        configure(&mut command);
         Self {
             process: TestProcess(command.spawn().unwrap()),
             log,

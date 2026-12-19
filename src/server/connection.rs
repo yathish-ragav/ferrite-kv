@@ -27,14 +27,29 @@ pub async fn handle_connection(
     store: Arc<Store>,
     shutdown: watch::Receiver<bool>,
 ) {
+    handle(stream, &config, Database::Memory(&store), shutdown).await;
+}
+
+pub(super) enum Database<'a> {
+    Memory(&'a Store),
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    Persistent(&'a crate::persistence::runtime::Queue),
+}
+
+pub(super) async fn handle(
+    stream: TcpStream,
+    config: &ServerConfig,
+    database: Database<'_>,
+    shutdown: watch::Receiver<bool>,
+) {
     // Poll shutdown first on every wake, including a contended store lock.
-    // Dropping serve cancels a queued operation but cannot undo an applied one.
+    // A handed-off persistent turn survives cancellation of this handler.
     let mut signal = shutdown.clone();
     tokio::select! {
         biased;
 
         _ = signal.wait_for(|stop| *stop) => {}
-        _ = serve(stream, &config, &store, &shutdown) => {}
+        _ = serve(stream, config, database, &shutdown) => {}
     }
 }
 
@@ -45,7 +60,7 @@ fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
 async fn serve(
     mut stream: TcpStream,
     config: &ServerConfig,
-    store: &Store,
+    database: Database<'_>,
     shutdown: &watch::Receiver<bool>,
 ) {
     let mut decoder = Decoder::default();
@@ -72,7 +87,16 @@ async fn serve(
                 let response = match Command::parse(request) {
                     // Shutdown may have arrived during a large decode.
                     Ok(_) if stopping(shutdown) => return,
-                    Ok(command) => command::execute(command, store).await,
+                    Ok(command) => match database {
+                        Database::Memory(store) => command::execute(command, store).await,
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        Database::Persistent(queue) => {
+                            let Some(response) = queue.execute(command).await else {
+                                return;
+                            };
+                            response
+                        }
+                    },
                     Err(error) => Response::error(error.message()),
                 };
                 (response, false)
@@ -117,6 +141,9 @@ async fn serve(
             Ok(None) | Err(_) => (Response::error("ERR protocol error"), true),
         };
 
+        if stopping(shutdown) {
+            return;
+        }
         output.clear();
         if encoder.encode(&response, &mut output).is_err() {
             return;

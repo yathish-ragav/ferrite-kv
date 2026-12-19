@@ -11,7 +11,7 @@ use bytes::Bytes;
 use files::Directory;
 use std::{
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ mod files;
 mod repair;
 pub use repair::{RepairEvidence, RepairReview};
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
@@ -126,7 +126,7 @@ fn point(stage: Stage) -> Result<()> {
     Ok(())
 }
 
-fn monotonic() -> Instant {
+pub(super) fn monotonic() -> Instant {
     #[cfg(test)]
     if let Some(now) = tests::NOW.get() {
         return now;
@@ -134,11 +134,41 @@ fn monotonic() -> Instant {
     Instant::now()
 }
 
-fn write_all(writer: &mut impl Write, mut bytes: &[u8]) -> Result<()> {
+/// Report completed work. Only private recovery may act on the stop flag.
+pub(super) type Progress = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct RecoveryReader<'a> {
+    dir: &'a Directory,
+    file: &'a mut File,
+    cancelled: bool,
+}
+
+impl Read for RecoveryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if self.dir.progress() {
+            self.cancelled = true;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(n)
+    }
+}
+
+fn write_all(writer: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    write_progress(writer, bytes, || {})
+}
+
+fn write_progress(writer: &mut impl Write, mut bytes: &[u8], progress: impl Fn()) -> Result<()> {
     while !bytes.is_empty() {
         match writer.write(bytes) {
             Ok(0) => return Err(Error::Io(io::ErrorKind::WriteZero)),
-            Ok(n) => bytes = bytes.get(n..).ok_or(Error::Extent)?,
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Extent)?;
+                // Complete append goes straight to acceptance and application.
+                if !bytes.is_empty() {
+                    progress();
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
@@ -195,6 +225,7 @@ impl Journal {
         }
         point(Stage::AofSync)?;
         self.aof.sync_all()?;
+        self.dir.progress();
         self.dir.check_aof(&self.aof, p.end_offset)?;
         let next = Metadata {
             floor,
@@ -236,7 +267,9 @@ impl Journal {
         let writer = &mut tests::Scripted(&mut self.aof);
         #[cfg(not(test))]
         let writer = &mut self.aof;
-        write_all(writer, &self.buffer)?;
+        write_progress(writer, &self.buffer, || {
+            self.dir.progress();
+        })?;
         self.accepted = Prefix {
             sequence,
             time,
@@ -247,6 +280,7 @@ impl Journal {
         point(Stage::Apply)?;
         let result = plan.apply();
         point(Stage::Applied)?;
+        self.dir.progress();
         self.dir.check_aof(&self.aof, end_offset)?;
         match self.policy {
             Durability::Always => self.barrier(time)?,
@@ -291,11 +325,28 @@ impl FileOwner {
         shards: ShardCount,
         clock: impl Clock + 'static,
     ) -> Result<Self> {
+        Self::open_observed(path, mode, policy, limits, shards, clock, None)
+    }
+
+    pub(super) fn open_observed(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        limits: StorageLimits,
+        shards: ShardCount,
+        clock: impl Clock + 'static,
+        progress: Option<Progress>,
+    ) -> Result<Self> {
         limits
             .validate()
             .map_err(|e| Error::Rejected(Rejection::Storage(e)))?;
         let create = mode == OpenMode::Initialize;
-        let dir = Directory::acquire(path, create)?;
+        let mut dir = Directory::acquire(path, create)?;
+        dir.progress = progress;
+        if dir.progress() {
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
         let mut aof = dir.open_aof(create)?;
         let meta = if create {
             files::initialize(&dir, &mut aof)?
@@ -317,14 +368,35 @@ impl FileOwner {
         let extent = aof.metadata()?.len();
         aof.rewind()?;
         point(Stage::Replay)?;
-        let (store, accepted) = replay::replay(
-            &mut aof,
+        if dir.progress() {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        let mut reader = RecoveryReader {
+            dir: &dir,
+            file: &mut aof,
+            cancelled: false,
+        };
+        let result = replay::replay(
+            &mut reader,
             extent,
             &installed.encode()?,
             limits,
             shards,
             clock,
-        )?;
+        );
+        if reader.cancelled {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
+        let (store, accepted) = result?;
+        if dir.progress() {
+            nix::unistd::close(aof)?;
+            dir.close()?;
+            return Err(Error::Stopped);
+        }
         dir.check_aof(&aof, extent)?;
         dir.remove_stale()?;
         let mut buffer = Vec::new();
@@ -460,6 +532,10 @@ impl FileOwner {
     pub fn dbsize(&mut self) -> Result<usize> {
         self.turn(|s| Ok(s.store.dbsize()))
     }
+    pub(super) fn take_clock_failure(&self) -> bool {
+        self.store.take_clock_failure()
+    }
+
     pub fn maintain(&mut self) -> Result<usize> {
         self.turn(|s| {
             s.store

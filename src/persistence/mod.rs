@@ -63,3 +63,6 @@ impl std::error::Error for CodecError {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod runtime;

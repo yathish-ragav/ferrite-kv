@@ -342,6 +342,13 @@ thread_local! {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl Exclusive {
+    pub(crate) fn take_clock_failure(&self) -> bool {
+        self.store
+            .clock
+            .failed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn get(&mut self, key: &[u8]) -> Option<Bytes> {
         let index = self.store.shard_index(key);
         let entry = self.store.shards[index].state.get_mut().entries.get(key)?;

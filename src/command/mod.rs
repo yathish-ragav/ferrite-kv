@@ -9,6 +9,8 @@ mod executor;
 mod tests;
 
 pub use executor::execute;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use executor::execute_persistent;
 
 /// Parsed commands. Multi-key arguments retain their order and duplicates.
 #[derive(Debug, PartialEq, Eq)]

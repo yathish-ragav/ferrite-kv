@@ -4,10 +4,11 @@
 M4B format and structural validation passed independent review and CI at
 `310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C storage transitions and semantic
 replay passed independent review and CI at
-`4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`. M4D implements a blocking
-file owner and controlled offline repair, pending independent review and
-CI. The executable remains in-memory only and retains the
-[current architecture](ARCHITECTURE.md).
+`4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`. M4D passed independent review at
+`6fd33993db86654ff8962f9b740b0636e32b0520` with the ext4 CI correction at
+`3913d1f711c1d55d6a6f28d5a550151141312321` (green run #46).
+[M4E runtime integration](#m4e-runtime-integration) awaits independent
+review and CI. In-memory operation remains the default.
 
 ## Open question for ADR-006
 
@@ -50,7 +51,7 @@ file I/O, a channel wait or network I/O.
   Process one turn at a time in successful insertion order. PING, ECHO and
   parser errors remain connection-local while healthy. One handler still
   waits for and writes each reply before executing the next frame.
-- Propose **16 permits total**, including queued and executing requests.
+- Use **16 permits total**, including queued and executing requests.
   Acquire asynchronously before enqueue, transfer the permit with the work
   and release on completion or disposal. Couple final insertion with the
   shutdown cutoff. No reserved permit can enqueue after closure. Use one
@@ -270,7 +271,7 @@ use exclusive mutex access without acquiring guards. The shared API keeps
 its existing ascending shard order with accounting last. A plan holds no
 bucket references, locks or asynchronous work. Dropping it before acceptance
 can leave spare capacity, shared key backing or a higher floor. Application
-consumes it once. A later file owner must complete accepted work even after
+consumes it once. The file owner must complete accepted work even after
 loss of the reply path, or stop and recover.
 
 SET checks physical admission twice around reservation in the target map
@@ -279,7 +280,7 @@ distinct resident removals and retains only live keys in the canonical
 effect. EXPIRE fixes one absolute deadline or uses deletion semantics.
 A no-effect plan can still reclaim dead residents. The owner can inspect
 the effective floor on errors and the plan time on success. Serialization,
-sequence and offset checks must finish before a future append.
+sequence and offset checks must finish before append.
 
 Application installs prepared bytes, splices current neighbors sequentially
 and publishes checked local list lengths and global R/P/V. Insertion spends
@@ -366,8 +367,8 @@ monotonic deadline. Every turn checks it before new work. A blocking idle
 caller can use `wait_for_sync`, or wake at `sync_deadline` and call
 `sync_if_due`. The caller must drive the owner during idle periods.
 `maintain` performs one bounded cycle. No thread, timer task, network
-configuration or command submission queue starts here. The production
-driver and supervision remain M4E work.
+configuration or command submission queue starts in the library owner.
+The executable uses the M4E driver below.
 
 ### Offline repair procedure
 
@@ -571,6 +572,58 @@ D2 and a subsequent DEL removes the version it follows.
    discard the private store. Repeated recovery of the same prefix at the
    same effective time must produce the same logical state.
 
+## M4E runtime integration
+
+The executable reads three [configuration overrides](../src/config.rs)
+after validating the bind address and shard count. Leave **all three**
+absent for the shared in-memory store. Set all three to enable the AOF.
+
+| Variable | Required value |
+| --- | --- |
+| `FERRITE_AOF_MODE` | `initialize` for an empty private directory or `reopen` for an existing pair |
+| `FERRITE_AOF_DIR` | Absolute path to an existing service-owned 0700 directory in the [supported environment](#supported-environment) |
+| `FERRITE_AOF_POLICY` | `always`, `everysec` or `never` |
+
+Partial configuration, unknown modes or policies, unsupported platforms and
+failed recovery stop startup. Initialization can create a valid database
+even if a subsequent bind fails. Inspect the directory and use `reopen`
+for a valid existing pair. Never treat a startup failure as authority to
+delete or reinitialize files.
+
+[Startup](../src/main.rs) registers signals first. The [persistent server](../src/server/persistent.rs)
+waits for a one-shot readiness notification before bind. A scoped, dedicated
+thread constructs and exclusively owns the file owner. A blocking-pool
+supervisor waits on a separate condition variable and joins that thread.
+The async parent initiates drain even when dropped. The supervisor retains
+join responsibility independently of the parent. No Tokio worker waits
+synchronously for file operations or thread exit.
+
+The [runtime queue](../src/persistence/runtime.rs) uses a semaphore and
+a preallocated FIFO. Insertion and stop share one mutex. No I/O or await
+holds that mutex. A handler suspended before insertion holds at most one
+decoded request. After insertion the owner completes the turn even if the
+one-shot reply receiver disappears. The listener and handlers observe a
+shared stop notification. An owner error or unwind closes admission,
+discards queued requests and terminates service. A storage rejection
+returns its existing static response. Lost connections leave outcomes
+uncertain even after graceful shutdown.
+
+The owner wakes for submissions, stop, the first dirty sync deadline or
+the next 10 ms maintenance cycle. It checks for due synchronization and
+maintenance before another command. Maintenance schedules from completion.
+Drain skips new maintenance while retaining policy barriers. Recovery
+reports progress on reads and honors stop at safe boundaries. A started
+initialization or metadata replacement can finish before stop takes effect.
+The watchdog tracks completed file stages, partial writes, recovery reads
+and completed turns. Idle time ends at the next scheduled deadline or
+first insertion. New arrivals do not extend an active deadline. Watchdog
+or drain expiry forces process exit with status 1 and requires recovery.
+
+[Runtime regressions](../src/persistence/runtime/tests.rs) control handoff,
+application failure, scheduling and watchdog deadlines. [Executable tests](../tests/server_runtime/persistent.rs)
+use loopback sockets, actual signals and private ext4 fixtures. These tests
+do not establish power-loss durability or complete M4F acceptance.
+
 ## Supervision and shutdown
 
 Register shutdown signals before recovery. The executable must supervise
@@ -593,7 +646,7 @@ recalled. A failed per-client reply send alone is harmless. Monitor disk
 headroom externally. File growth and startup scan time have no fixed bound.
 ENOSPC can affect even a floor update.
 
-Propose a monotonic 10 s no-progress watchdog and a 10 s total owner drain
+Use a provisional monotonic 10 s no-progress watchdog and a 10 s total owner drain
 deadline, independent of socket timeouts. Watch pending work, active turns,
 recovery and due barriers even when no client remains. Count only actual
 progress such as completed stages, records or bytes transferred. Exclude
@@ -665,7 +718,7 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A through M4C gates satisfied.** The following dependency order
+**M4A through M4D gates satisfied.** The following dependency order
 governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.

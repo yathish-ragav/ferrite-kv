@@ -90,3 +90,58 @@ fn storage_error_response(error: StorageError) -> Response {
         StorageError::ReservationFailed => "ERR storage reservation failed",
     })
 }
+
+/// Only the bounded TCP path can hand commands to the file owner. Any
+/// unexpected owner error must reach the supervisor without a wire reply.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn execute_persistent(
+    command: Command,
+    store: &mut crate::persistence::owner::FileOwner,
+) -> Result<Response, crate::persistence::owner::Error> {
+    use crate::persistence::owner::{Error, Rejection};
+
+    let result = match command {
+        Command::Set { key, value } => store
+            .set(&key, &value)
+            .map(|()| Response::simple_string("OK")),
+        Command::Get(key) => store
+            .get(&key)
+            .map(|v| v.map_or_else(Response::null, Response::bulk)),
+        Command::DbSize => store.dbsize().map(count_response),
+        Command::Expire { key, seconds } => store
+            .expire(&key, seconds)
+            .map(|v| Response::integer(i64::from(v))),
+        Command::Ttl(key) => store.ttl(&key).map(ttl_response),
+        Command::Del(ref keys) | Command::Exists(ref keys) => {
+            let delete = matches!(command, Command::Del(_));
+            if keys.is_empty() {
+                let error = if delete {
+                    CommandError::WrongDelArity
+                } else {
+                    CommandError::WrongExistsArity
+                };
+                return Ok(Response::error(error.message()));
+            }
+            // Fixed scratch also bounds the DEL result before any mutation.
+            let mut slices = [&[][..]; 63];
+            let keys_ref = slices.get_mut(..keys.len()).ok_or(Error::Invariant)?;
+            for (slot, key) in keys_ref.iter_mut().zip(keys) {
+                *slot = key;
+            }
+            if delete {
+                store.del(keys_ref)
+            } else {
+                store.exists(keys_ref)
+            }
+            .map(count_response)
+        }
+        Command::Ping(_) | Command::Echo(_) => return Err(Error::Invariant),
+    };
+    match result {
+        Err(Error::Rejected(Rejection::Storage(error))) => Ok(storage_error_response(error)),
+        Err(Error::Rejected(Rejection::Expire(error))) => Ok(expiration_error_response(error)),
+        // Decoder and parser already bounded and validated these arguments.
+        Err(Error::Rejected(Rejection::Arguments)) => Err(Error::Invariant),
+        other => other,
+    }
+}

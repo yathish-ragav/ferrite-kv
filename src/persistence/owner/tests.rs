@@ -15,7 +15,8 @@ use std::{
 };
 
 thread_local! {
-    pub(super) static NOW:Cell<Option<Instant>>=const {Cell::new(None)};
+    pub(in crate::persistence) static NOW:Cell<Option<Instant>>=const {Cell::new(None)};
+    static BEFORE_APPEND: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static FAIL:Cell<Option<Stage>>=const {Cell::new(None)};
     static EVENTS:RefCell<Vec<Stage>>=const {RefCell::new(Vec::new())};
     static WRITES:RefCell<VecDeque<Action>>=const {RefCell::new(VecDeque::new())};
@@ -23,6 +24,11 @@ thread_local! {
 
 pub(super) fn checkpoint(stage: Stage) -> Result<()> {
     EVENTS.with_borrow_mut(|v| v.push(stage));
+    if stage == Stage::Append
+        && let Some(hook) = BEFORE_APPEND.take()
+    {
+        hook();
+    }
     if FAIL.get() == Some(stage) {
         FAIL.set(None);
         return Err(Error::Io(io::ErrorKind::Other));
@@ -53,9 +59,17 @@ impl Write for Scripted<'_> {
     }
 }
 
-struct Temp(PathBuf);
+pub(in crate::persistence) fn before_append(hook: impl FnOnce() + 'static) {
+    BEFORE_APPEND.set(Some(Box::new(hook)));
+}
+
+pub(in crate::persistence) fn fail_next_sync() {
+    FAIL.set(Some(Stage::AofSync));
+}
+
+pub(in crate::persistence) struct Temp(pub(in crate::persistence) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(in crate::persistence) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::var_os("FERRITE_TEST_EXT4_ROOT")
             .map(PathBuf::from)
@@ -71,7 +85,11 @@ impl Temp {
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
-    fn open(&self, mode: OpenMode, policy: Durability) -> Result<FileOwner> {
+    pub(in crate::persistence) fn open(
+        &self,
+        mode: OpenMode,
+        policy: Durability,
+    ) -> Result<FileOwner> {
         FileOwner::open(
             &self.0,
             mode,
@@ -93,7 +111,7 @@ impl Temp {
             clock.clone(),
         )
     }
-    fn metadata(&self) -> Metadata {
+    pub(in crate::persistence) fn metadata(&self) -> Metadata {
         Metadata::decode(&fs::read(self.0.join(files::META)).unwrap()).unwrap()
     }
     fn log(&self) -> Vec<u8> {
@@ -671,4 +689,37 @@ fn read_batch_limits_include_the_full_opcode_and_failure_never_releases_a_miss()
     assert!(matches!(db.get(b"k"), Err(Error::Io(_))));
     assert_eq!(db.ttl(b"k"), Err(Error::Stopped));
     assert_eq!(tmp.metadata().floor, 0);
+}
+
+#[test]
+fn persistent_maintenance_rotates_with_bounded_work_and_no_delete_records() {
+    let tmp = Temp::new();
+    let clock = Arc::new(Manual::default());
+    let mut db = FileOwner::open_with_clock(
+        &tmp.0,
+        Initialize,
+        Never,
+        StorageLimits::default(),
+        ShardCount::new(16).unwrap(),
+        clock.clone(),
+    )
+    .unwrap();
+    for key in 0..64u8 {
+        db.set(&[key], b"value").unwrap();
+        db.expire(&[key], 1).unwrap();
+    }
+    let end = db.status().unwrap().0;
+    clock.set(1001);
+    let mut total = 0;
+    // Even if all 64 keys share a shard, sixteen visits suffice.
+    for cycle in 0..32 {
+        let removed = db.maintain().unwrap();
+        assert!(removed <= 8 * 4);
+        assert_eq!(db.cursor, if cycle % 2 == 0 { 8 } else { 0 });
+        total += removed;
+    }
+    assert_eq!(total, 64);
+    assert_eq!(db.status().unwrap().0, end);
+    assert_eq!(tmp.metadata().floor, 1001);
+    db.close().unwrap();
 }

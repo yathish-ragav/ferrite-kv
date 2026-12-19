@@ -357,7 +357,7 @@ connection grace period and abort/join behavior. A synchronous cycle already
 underway can finish before cancellation is polled. No guard survives into
 sleep or drain. Embedders can drive cycles independently of TCP.
 
-## Future persistence boundary
+## Persistence boundary
 
 At M3 acceptance, ENG-001 and ADR-006 remained open. The
 [M4A persistence contract](PERSISTENCE.md#open-question-for-adr-006) now
@@ -392,9 +392,11 @@ apply and reply order and the configured durability policy still apply.
 
 ADR-006 defines the design for stable admission and allocation across
 append, time passing during append, ordering of reclamation relative to
-later writes, bounded replay, failure and cancellation. Its implementation
-requires the remaining M4 gates. Neither current SET check authorizes a
-durable append.
+later writes, bounded replay, failure and cancellation. The
+[M4E runtime](PERSISTENCE.md#m4e-runtime-integration) drives the private
+file owner and its rotating maintenance cursor. The owner persists each
+floor advance before another observation or reuse of released capacity.
+The separate M3 maintenance future runs only in memory mode.
 
 ## Deterministic regression matrix
 

@@ -154,11 +154,16 @@ fn regular(dir: &File, name: &str, flags: OFlag, create: bool) -> Result<File> {
 
 // Keep the lock descriptor last, including on early return and unwind.
 pub(super) struct Directory {
+    pub(super) progress: Option<super::Progress>,
     dir: File,
     lock: File,
 }
 
 impl Directory {
+    pub(super) fn progress(&self) -> bool {
+        self.progress.as_ref().is_some_and(|report| report())
+    }
+
     pub(super) fn acquire(path: &Path, initialize: bool) -> Result<Self> {
         let dir = directory(path)?;
         let lock = match regular(&dir, LOCK, OFlag::O_RDWR, false) {
@@ -169,7 +174,11 @@ impl Directory {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Error(e) => Error::from(e),
         })?;
-        let this = Self { dir, lock };
+        let this = Self {
+            progress: None,
+            dir,
+            lock,
+        };
         this.check()?;
         if initialize {
             let mut entries = Dir::openat(
@@ -246,8 +255,10 @@ impl Directory {
         let mut temp = regular(&self.dir, TEMP, OFlag::O_WRONLY, true)?;
         point(Stage::MetadataWrite)?;
         write_all(&mut temp, &encoded)?;
+        self.progress();
         point(Stage::MetadataSync)?;
         temp.sync_all()?;
+        self.progress();
         verify(&self.dir, TEMP, &temp)?;
         close(temp)?;
         let flags = if let Some(old) = prior {
@@ -260,8 +271,10 @@ impl Directory {
         };
         point(Stage::Replace)?;
         renameat2(&self.dir, TEMP, &self.dir, META, flags)?;
+        self.progress();
         point(Stage::DirectorySync)?;
         self.dir.sync_all()?;
+        self.progress();
         Ok(())
     }
 
@@ -312,8 +325,10 @@ pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
     };
     point(Stage::PrologueWrite)?;
     write_all(aof, &prologue.encode())?;
+    dir.progress();
     point(Stage::PrologueSync)?;
     aof.sync_all()?;
+    dir.progress();
     point(Stage::PrologueDirectory)?;
     dir.sync()?;
     let metadata = Metadata::initial(prologue);

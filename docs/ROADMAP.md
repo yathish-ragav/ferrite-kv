@@ -33,7 +33,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M1 — RESP/TCP | Functionally accepted | Bounded binary-safe framing, ordered pipelines, TCP resource controls and lifecycle |
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
-| M4 — Persistence | M4A–M4C accepted, M4D awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
+| M4 — Persistence | M4A–M4D accepted, M4E awaiting review | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
@@ -96,10 +96,12 @@ M4B passed independent review and CI at
 `310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C private storage transitions
 and bounded semantic replay passed independent review and CI at
 `4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`.
-[M4D](PERSISTENCE.md#m4d-file-owner) implements the blocking file owner,
-durability policies, recovery and controlled offline repair. Independent
-review and CI are pending. M4E covers opt-in runtime integration and M4F
-covers integrated acceptance. Concurrency and memory trade-offs remain
+[M4D](PERSISTENCE.md#m4d-file-owner) passed independent review at
+`6fd33993db86654ff8962f9b740b0636e32b0520`. The accepted baseline includes
+the ext4 CI correction at `3913d1f711c1d55d6a6f28d5a550151141312321`
+and green run #46. [M4E](PERSISTENCE.md#m4e-runtime-integration) implements
+opt-in runtime integration pending independent review and CI. M4F remains
+the integrated acceptance gate. Concurrency and memory trade-offs remain
 subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded
