@@ -2,10 +2,12 @@
 
 **M4A architecture accepted at `7295d7ca253d19cf8d71193af7cabdbb22eee612`.**
 M4B format and structural validation passed independent review and CI at
-`310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C implements private storage
-transitions and semantic replay, pending independent review and CI.
-The executable remains in-memory only. This contract specifies the future enabled mode. Disabled
-remains the default and retains the [current architecture](ARCHITECTURE.md).
+`310c3b0c9fc3e8321bd5bd9c096880bbecfcdec4`. M4C storage transitions and semantic
+replay passed independent review and CI at
+`4e8dcf6b7d9442b4f8303475e9f8d89a7cbac432`. M4D implements a blocking
+file owner and controlled offline repair, pending independent review and
+CI. The executable remains in-memory only and retains the
+[current architecture](ARCHITECTURE.md).
 
 ## Open question for ADR-006
 
@@ -305,15 +307,105 @@ this read-only API. It authorizes no publication or repair.
 [flat sequential model](../src/storage/exclusive/tests/model.rs) on 1, 3,
 16 and 64 shards, replay under changed routing, dropped plans and reply
 receivers, and [fragmented streaming and recovery failures](../src/storage/exclusive/tests/replay_tests.rs).
-Record survival is simulated in memory. No file writes, metadata publication,
-durability barrier, production coordinator or TCP integration are included.
+Those M4C tests simulate record survival in memory. M4D adds separate
+real-file tests.
+
+## M4D file owner
+
+The [blocking library API](../src/persistence/owner.rs) is available on
+GNU/Linux. Use `FileOwner::open` with an absolute path to an existing
+directory, explicit `OpenMode::Initialize` or `OpenMode::Reopen`, a
+`Durability` policy, storage limits and shard count. Initialization
+requires an empty directory apart from the stable `owner.lock`. Reopen
+requires the lock file and the installed `data.aof` and `data.meta`.
+Initialization uses a fresh OS-random ID, synchronizes the prologue and
+directory and installs sequence-zero metadata. Both modes then run the
+same streaming recovery, fresh clock check and mandatory barrier.
+
+### Supported environment
+
+- [File handling](../src/persistence/owner/files.rs) supports local ext4.
+  It checks the opened directory with `fstatfs` and the mount ID and type
+  via Linux procfs. It rejects other types, known disabled barrier or
+  recovery options, unavailable mount information and files on different
+  mounts. The host must provide trusted procfs, /dev/urandom, normal ext4
+  journaling and reliable flush semantics. Filesystem identification cannot
+  establish these hardware and operational properties.
+- Use mode 0700 and the service UID for the directory. Each ancestor
+  must belong to root or the service and deny group and other writes,
+  except for root-owned sticky ancestors such as /tmp. Every component is
+  opened separately without following symlinks. Files must be regular,
+  single-link, mode 0600 and service-owned. Creation uses exclusive
+  opens. Locking is nonblocking and advisory. The service account must
+  have exclusive operational control throughout, including during repair.
+- The target-specific `nix` dependency uses only the dir, fs and user
+  features for safe, descriptor-relative traversal, enumeration,
+  replacement and removal, filesystem and identity checks and checked
+  close. Rust's file APIs provide locking, reads, writes and synchronization.
+  No unsafe Rust is added to FerriteKV.
+- Metadata replacement uses the reserved name `data.meta.tmp`. A stale
+  temporary can be removed under lock only after validating the installed
+  pair and checking its type, owner, link count, permissions and size.
+  It can never substitute for missing metadata. Failed initialization
+  can leave evidence that prevents another initialization.
+
+### Driving one owner
+
+The owner serializes storage calls by mutable access. `status` reports
+the accepted end and last fully published metadata. A floor-only update
+retains the synchronized sequence, offset and CRC even when the accepted
+end is further ahead. Reads, arithmetic rejections, no-ops and each timed
+maintenance visit must publish clock advances before the next observation.
+Only `Error::Rejected` permits further turns after an operation error.
+An I/O error, unexpected extent, invariant failure or application unwind
+leaves the owner stopped. Drop it and recover privately.
+
+Use `close` for checked shutdown. Dropping an owner skips explicit drain
+and close checks. With `Everysec` the first dirty append sets an absolute
+monotonic deadline. Every turn checks it before new work. A blocking idle
+caller can use `wait_for_sync`, or wake at `sync_deadline` and call
+`sync_if_due`. The caller must drive the owner during idle periods.
+`maintain` performs one bounded cycle. No thread, timer task, network
+configuration or command submission queue starts here. The production
+driver and supervision remain M4E work.
+
+### Offline repair procedure
+
+1. Stop service. Use [`RepairReview::inspect`](../src/persistence/owner/repair.rs)
+   with the database directory, a separate empty private preservation
+   directory, recovery limits and shard count. It locks the database,
+   validates the installed pair and semantically replays every complete
+   record at its historical time. Clean EOF and corrupt input are ineligible.
+2. If only trailer bytes are missing, the checker can reconstruct the
+   checksum and validate the entire effect. For an incomplete header or
+   payload supply a possible complete format-1 record matching **every**
+   observed byte. It must satisfy the chain, time, size and semantic rules,
+   including admission and target liveness. Without this evidence the
+   review fails closed. The candidate is discarded and never written.
+3. Review holds both locks and preserves `original.aof` and `original.meta`
+   as exclusive, synchronized, byte-checked copies. Budget disk space for
+   the full pair. Obtain explicit operator approval for the review ID,
+   database ID, validated boundary, tail length and CRC returned by
+   `evidence`. Dropping the review leaves the source untouched. The API
+   supplies no operator authentication or command-line tool.
+4. Only on approval pass that evidence to `authorize_truncation`. It
+   repeats validation, checks file identities and compares the preserved
+   bytes again. It truncates exactly at the verified end, synchronizes,
+   replays from the beginning, publishes the recovery barrier and closes.
+   Reopen separately. On failure after truncation keep the original pair
+   and service stopped pending review. Never retry blindly.
+
+[Owner tests](../src/persistence/owner/tests.rs) and
+[repair tests](../src/persistence/owner/tests/repair.rs) use real private
+directories and injected write outcomes, failures and clocks. They cover
+a separate lock contender and interrupted application. They do not simulate
+power loss, prove stable hardware flushes or qualify production deployment.
 
 ## File ownership and writes
 
-Propose a supported local Linux filesystem first. Require tested exclusive
-locking, stable file and directory synchronization and atomic same-directory
-replacement. Reject unsupported environments when AOF is requested. Do not
-fall back to an empty or in-memory server.
+Require exclusive locking, stable file and directory synchronization and
+atomic same-directory replacement. Reject unsupported environments when
+AOF is requested. Do not fall back to an empty or in-memory server.
 
 1. Validate mode, explicit initialization versus reopening, absolute data
    directory, explicit durability policy, positive bounds and checked buffer
@@ -568,10 +660,8 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A and M4B gates satisfied.** Independent review approved the ordering
-proof, time evidence, file format, failure policy, test plan and structural
-codec implementation. The following
-dependency order governs separate implementation increments.
+**M4A through M4C gates satisfied.** The following dependency order
+governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.
 
@@ -588,15 +678,11 @@ results, independent review and green CI before acceptance.
 - Measure the cost of serializing store reads and writes and synchronizing
   metadata on advancing time samples. Queue depth and watchdog values
   remain provisional engineering bounds. Performance tuning requires evidence.
-- Which local filesystems and safe Rust interfaces can meet the locking,
-  path, replacement and synchronization assumptions? Verify the concrete
-  allocation and handle-sharing behavior before accepting the storage plan.
-  Review any dependency separately.
-- Is refusal on a plausible torn tail with explicit offline repair the
-  desired availability trade-off? Define the operator authorization and
-  evidence procedure before enabling repair. A lost metadata file, a bad
-  forward clock jump or rollback of the entire pair needs operational
-  handling beyond automatic replay.
+- Qualify actual ext4 mount, device flush and power-loss behavior before
+  deployment. Review each additional filesystem or platform independently.
+- The offline API requires a trusted caller to obtain operator authorization.
+  A lost metadata file, a bad forward clock jump or rollback of the entire
+  pair needs operational handling beyond automatic replay.
 - Can the deployment sustain indefinite file growth and potentially slow
   pressure sweeps? Establish disk monitoring and backup procedures before
   deployment. No rotation, compaction or release readiness is implied.

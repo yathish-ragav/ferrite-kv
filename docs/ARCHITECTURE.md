@@ -320,8 +320,18 @@ for the accounting workload, repetitions and limitations.
 M4A accepted the persistence ordering architecture. M4B provides a
 bounded record codec and read-only structural prefix validator. M4C adds
 [private storage transitions and semantic replay](PERSISTENCE.md#m4c-storage-and-replay-boundary).
-The executable continues to use the shared in-memory store. File ownership,
-durable recovery and runtime integration have separate gates.
+The [M4D file owner](PERSISTENCE.md#m4d-file-owner) combines these paths
+in a blocking library API. A single mutable owner holds the directory,
+lock and append descriptor alongside the private store. Each turn checks
+due barriers, persists any required clock advance and completes before the
+next turn. A prepared mutation spans file I/O without holding a guard.
+Any uncertain outcome closes access to the store. Recovery constructs
+a new owner only after validating the full stream and publishing the
+recovery barrier. Offline repair is a separate, explicit operation.
+
+The executable continues to use the shared in-memory store. Opt-in
+configuration, submission queues, worker scheduling and supervision remain
+M4E work.
 
 ## Scope
 

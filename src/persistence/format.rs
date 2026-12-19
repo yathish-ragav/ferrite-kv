@@ -232,6 +232,18 @@ pub fn encode_record(
     predecessor_crc: u32,
     effect: &Effect<'_>,
 ) -> Result<Vec<u8>, CodecError> {
+    let mut bytes = Vec::new();
+    encode_into(&mut bytes, sequence, time, predecessor_crc, effect)?;
+    Ok(bytes)
+}
+
+pub(super) fn encode_into(
+    bytes: &mut Vec<u8>,
+    sequence: u64,
+    time: u64,
+    predecessor_crc: u32,
+    effect: &Effect<'_>,
+) -> Result<(RecordHeader, u32), CodecError> {
     let payload = effect::encoding(effect, time)?;
     let header = RecordHeader {
         sequence,
@@ -239,15 +251,15 @@ pub fn encode_record(
         payload_len: u32::try_from(payload.len()).map_err(|_| CodecError::Length)?,
         predecessor_crc,
     };
-    let mut bytes = Vec::new();
+    bytes.clear();
     bytes
         .try_reserve_exact(header.record_len()?)
         .map_err(|_| CodecError::Allocation)?;
     bytes.extend_from_slice(&header.encode()?);
-    payload.append_to(&mut bytes);
-    let trailer = crc32c(&bytes).to_be_bytes();
-    bytes.extend_from_slice(&trailer);
-    Ok(bytes)
+    payload.append_to(bytes);
+    let checksum = crc32c(bytes);
+    bytes.extend_from_slice(&checksum.to_be_bytes());
+    Ok((header, checksum))
 }
 
 pub fn decode_record(bytes: &[u8]) -> Result<Record<'_>, CodecError> {

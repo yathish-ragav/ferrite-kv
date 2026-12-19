@@ -1,10 +1,12 @@
 //! Format-1 AOF records, structural validation and private semantic replay.
 //!
 //! A structurally valid effect is not necessarily applicable to a database.
-//! Replay never serves state, repairs a tail or establishes a durability barrier.
+//! Read-only validation is separate from the Linux file owner and offline repair.
 
 mod effect;
 mod format;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod owner;
 mod prefix;
 pub(crate) mod replay;
 

@@ -12,8 +12,8 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 **Current status:** development through M3 is functionally accepted. The server is
 in-memory only, loopback-only and unauthenticated. Stopping or crashing the process
-loses all data. Append-only persistence, recovery, authentication and eviction are
-still planned for v1; this is not a production release or a complete Redis replacement.
+loses all data. The library includes a [blocking AOF file owner](docs/PERSISTENCE.md#m4d-file-owner)
+under review. Server integration, authentication and eviction remain planned.
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
 [Roadmap](docs/ROADMAP.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
@@ -275,10 +275,9 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 - Local processes can access all keys without credentials. Non-loopback
   binding is rejected until authentication is implemented. Do not expose the
   server directly to the internet; TLS is outside v1 scope.
-- The current server is **not durable**. The AOF and recovery subsystem is
-  under implementation. M4A defines the ordering and failure contract,
-  M4B supplies the format codec and structural prefix validator, and M4C
-  adds private storage transitions and read-only semantic replay.
+- The current server is **not durable**. M4D implements Linux file ownership,
+  recovery and offline repair in the library. The executable has no AOF
+  configuration or persistence worker.
 - The clock floor is process-local. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
 - The memory limits do not guarantee RSS. Eviction, configurable
@@ -297,7 +296,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | M4A and M4B accepted, M4C awaiting review |
+| M4 — Persistence and recovery | M4A–M4C accepted, M4D awaiting review |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
@@ -321,7 +320,7 @@ ferrite-kv/
 │   ├── server/         Listener and connection lifecycle
 │   ├── command/        Typed command parsing and execution
 │   ├── storage/        Shards, admission, expiration and maintenance
-│   ├── persistence/    AOF codec and structural prefix validation
+│   ├── persistence/    AOF codec, replay and Linux file owner
 │   ├── config.rs       Validated runtime configuration
 │   └── main.rs         Startup, signal handling and supervision
 ├── tests/              Runtime, TCP and differential verification

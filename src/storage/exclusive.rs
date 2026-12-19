@@ -118,6 +118,11 @@ impl Prepared<'_, '_> {
                     .deadline = deadline;
             }
         }
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        assert!(
+            !INTERRUPT_APPLICATION.replace(false),
+            "injected application interruption"
+        );
         *self.store.accounting.get_mut() = self.next;
         self.result
     }
@@ -327,5 +332,91 @@ impl Exclusive {
             effect: Some(effect),
             result: 1,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+thread_local! {
+    pub(crate) static INTERRUPT_APPLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Exclusive {
+    pub(crate) fn get(&mut self, key: &[u8]) -> Option<Bytes> {
+        let index = self.store.shard_index(key);
+        let entry = self.store.shards[index].state.get_mut().entries.get(key)?;
+        entry
+            .is_live(|| self.store.clock.now_or_floor())
+            .then(|| entry.value.clone())
+    }
+
+    pub(crate) fn ttl(&mut self, key: &[u8]) -> super::Ttl {
+        let index = self.store.shard_index(key);
+        let Some(entry) = self.store.shards[index].state.get_mut().entries.get(key) else {
+            return super::Ttl::Missing;
+        };
+        match &entry.expiration {
+            None => super::Ttl::Permanent,
+            Some(links) => links
+                .remaining(self.store.clock.now_or_floor())
+                .map_or(super::Ttl::Missing, super::Ttl::RemainingMillis),
+        }
+    }
+
+    pub(crate) fn exists(&mut self, keys: &[&[u8]]) -> usize {
+        let mut count = 0;
+        let mut time = None;
+        for &key in keys {
+            let index = self.store.shard_index(key);
+            let entry = self.store.shards[index].state.get_mut().entries.get(key);
+            if entry.is_some_and(|e| {
+                e.is_live(|| *time.get_or_insert_with(|| self.store.clock.now_or_floor()))
+            }) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub(crate) fn dbsize(&mut self) -> usize {
+        let usage = self.store.accounting.get_mut();
+        if usage.volatile == 0 {
+            return usage.entries;
+        }
+        let now = self.store.clock.now_or_floor();
+        self.store
+            .shards
+            .iter_mut()
+            .try_fold(0usize, |total, s| {
+                total.checked_add(s.state.get_mut().live_count(now))
+            })
+            .expect("live count bounded by resident ceiling")
+    }
+
+    /// Publish the clock after each visited shard, before another visit
+    /// or foreground turn can use the released capacity.
+    pub(crate) fn maintain<E>(
+        &mut self,
+        cursor: &mut usize,
+        mut publish: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        use super::maintenance::{CANDIDATES_PER_SHARD, SHARDS_PER_CYCLE};
+        let mut removed = 0;
+        let count = self.store.shards.len();
+        for _ in 0..count.min(SHARDS_PER_CYCLE) {
+            let state = self.store.shards[*cursor].state.get_mut();
+            *cursor = (*cursor + 1) % count;
+            if state.volatile == 0 {
+                continue;
+            }
+            let Some(now) = self.store.clock.sample() else {
+                continue;
+            };
+            removed += state
+                .sweep(self.store.accounting.get_mut(), now, CANDIDATES_PER_SHARD)
+                .1;
+            publish(now)?;
+        }
+        Ok(removed)
     }
 }

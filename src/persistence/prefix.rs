@@ -84,7 +84,11 @@ fn next_sequence(prefix: Prefix) -> Result<u64, CodecError> {
     prefix.sequence.checked_add(1).ok_or(CodecError::Sequence)
 }
 
-fn validate_header(header: RecordHeader, prefix: Prefix, floor: u64) -> Result<(), CodecError> {
+pub(super) fn validate_header(
+    header: RecordHeader,
+    prefix: Prefix,
+    floor: u64,
+) -> Result<(), CodecError> {
     if header.sequence != next_sequence(prefix)? {
         return Err(CodecError::Sequence);
     }

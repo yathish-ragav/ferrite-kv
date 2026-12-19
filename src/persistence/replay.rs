@@ -103,6 +103,30 @@ pub(crate) fn replay(
         last_valid: None,
         kind,
     })?;
+    let (mut owner, scan) = replay_prefix(reader, extent, metadata, limits, shards, clock)?;
+    let failure = |kind| ReplayError {
+        last_valid: Some(scan.prefix),
+        kind,
+    };
+    if scan.tail != Tail::Clean {
+        return Err(failure(ReplayFailure::IncompleteTail));
+    }
+    owner
+        .finish_replay(metadata.floor)
+        .map_err(|error| failure(error.into()))?;
+    Ok((owner, scan.prefix))
+}
+
+/// Historical state only. The saved floor and recovery clock must not be
+/// applied before checking any candidate tail against its own timestamp.
+pub(super) fn replay_prefix(
+    reader: impl Read,
+    extent: u64,
+    metadata: Metadata,
+    limits: StorageLimits,
+    shards: ShardCount,
+    clock: impl Clock + 'static,
+) -> Result<(Exclusive, super::PrefixReport), ReplayError> {
     let mut owner = Exclusive::new(limits, shards, clock).map_err(|error| ReplayError {
         last_valid: None,
         kind: ReplayFailure::Storage(error),
@@ -115,15 +139,5 @@ pub(crate) fn replay(
                 kind: error.into(),
             })
     })?;
-    let failure = |kind| ReplayError {
-        last_valid: Some(scan.prefix),
-        kind,
-    };
-    if scan.tail != Tail::Clean {
-        return Err(failure(ReplayFailure::IncompleteTail));
-    }
-    owner
-        .finish_replay(metadata.floor)
-        .map_err(|error| failure(error.into()))?;
-    Ok((owner, scan.prefix))
+    Ok((owner, scan))
 }

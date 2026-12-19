@@ -143,10 +143,14 @@ fn with_bulk(len: usize, n: usize) -> Result<usize, CodecError> {
 
 /// Bound the original batch before reducing duplicate and absent targets.
 pub(crate) fn validate_del_bounds(keys: &[&[u8]]) -> Result<(), CodecError> {
+    validate_batch_bounds(keys, b"DEL")
+}
+
+pub(super) fn validate_batch_bounds(keys: &[&[u8]], opcode: &[u8]) -> Result<(), CodecError> {
     if !(1..=MAX_KEYS).contains(&keys.len()) {
         return Err(CodecError::Effect);
     }
-    let prefix = Shape::Del(keys.len()).prefix(&mut [0; 32]).len();
+    let prefix = 3 + digits(keys.len() + 1) + bulk_size(opcode.len());
     keys.iter()
         .try_fold(prefix, |len, key| with_bulk(len, key.len()))?;
     Ok(())

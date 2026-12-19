@@ -2,8 +2,8 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::{Accounting, ShardState, Store};
 
-const SHARDS_PER_CYCLE: usize = 8;
-const CANDIDATES_PER_SHARD: usize = 4;
+pub(super) const SHARDS_PER_CYCLE: usize = 8;
+pub(super) const CANDIDATES_PER_SHARD: usize = 4;
 
 /// Keep one driver per store across cycles. Scheduling belongs to the caller.
 pub struct ExpirationMaintenance<'a> {

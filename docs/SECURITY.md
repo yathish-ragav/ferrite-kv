@@ -18,6 +18,17 @@ predictable failure behavior.
   can read, overwrite or delete any key in the shared database.
 - TLS is outside v1 scope.
 
+## Persistence library
+
+The [M4D file owner](PERSISTENCE.md#m4d-file-owner) requires a private
+directory and exclusive operational control. Use a dedicated service
+account. Anyone with access to its files can read plaintext values.
+Protect the offline preservation directory as carefully as the database.
+Advisory locking coordinates cooperating owners. It cannot prevent an
+external process with sufficient privileges from modifying files or
+replacing directories. CRCs detect many accidental errors and provide
+no authentication. The network server still runs entirely in memory.
+
 ## Authentication
 
 Authentication is planned. The design calls for one configured password
