@@ -12,9 +12,9 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 **Current status**
 
-M2 and M3 are functionally accepted. M4A through M4E have passed review
-and CI. [M4F verification and ENG-001 closure](docs/milestones/M4-ACCEPTANCE.md)
-await independent review and green CI. The server is loopback-only and
+M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
+accepted. ENG-001 is closed within the accepted persistence contract.
+The server is loopback-only and
 unauthenticated. It defaults to in-memory operation and loses all data
 on exit unless explicitly configured for persistence.
 
@@ -331,7 +331,7 @@ embedding the library or changing network limits.
 | M1 — RESP2 and TCP server | Functionally accepted |
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
-| M4 — Persistence and recovery | M4A–M4E accepted, M4F pending review and CI |
+| M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |

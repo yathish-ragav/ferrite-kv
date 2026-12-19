@@ -2,9 +2,9 @@
 
 **Accepted for M4A at `7295d7ca253d19cf8d71193af7cabdbb22eee612`
 following independent architectural review and green CI.** This satisfies
-the ENG-001 architecture gate. M4B through M4E passed implementation
+the ENG-001 architecture gate. M4B through M4F passed implementation
 review and CI. [Integrated verification](../milestones/M4-ACCEPTANCE.md)
-and final ENG-001 closure await independent M4F review and green CI.
+closes ENG-001 within the accepted persistence contract.
 The [persistence contract](../PERSISTENCE.md) specifies the decision. The accepted [M2](../milestones/M2-ACCEPTANCE.md) and
 [M3](../milestones/M3-ACCEPTANCE.md) implementations remain in memory only.
 

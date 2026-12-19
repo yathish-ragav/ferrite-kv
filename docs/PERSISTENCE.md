@@ -9,8 +9,10 @@ replay passed independent review and CI at
 `3913d1f711c1d55d6a6f28d5a550151141312321` (green run #46).
 [M4E runtime integration](#m4e-runtime-integration) passed independent
 review and CI at `031debfea0b3fa222672174312431d612b7d9d27` (run #47).
-[M4F verification](milestones/M4-ACCEPTANCE.md) and final ENG-001 closure
-await independent review and green CI. In-memory operation remains the default.
+[M4F verification](milestones/M4-ACCEPTANCE.md) passed independent review
+and CI at `4f33febbbb1bde732079d49848c3adeb872bc8f4` (run #48).
+M4 is functionally accepted and ENG-001 is closed within the defined contract.
+In-memory operation remains the default.
 
 ## Open question for ADR-006
 
@@ -724,7 +726,7 @@ reopen after failure.
 
 ## Review and implementation sequence
 
-**M4A through M4E gates satisfied. M4F awaits review and CI.**
+**M4A through M4F gates satisfied. M4 is functionally accepted.**
 The following dependency order governs separate implementation increments.
 Each needs explicit authorization, repository verification, documented
 results, independent review and green CI before acceptance.

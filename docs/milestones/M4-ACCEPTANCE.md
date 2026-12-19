@@ -1,10 +1,14 @@
 # M4 integrated persistence verification
 
-**M4F awaits independent engineering review and green GitHub Actions.**
-M4 and final ENG-001 implementation closure remain pending. The ADR-006
-design gate and M4A through M4E are accepted. This record covers local
-verification on 2026-12-19. No M4F commit, CI result or tag exists for this
-working tree.
+**M4 is functionally accepted.** M4F passed independent engineering
+review and [GitHub Actions run #48](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50484187931)
+at revision `4f33febbbb1bde732079d49848c3adeb872bc8f4`,
+identified by the `m4-functional-baseline` tag. ENG-001 implementation
+closure is complete within the accepted persistence contract. This record
+covers local verification on 2026-12-19. The independent review verified
+patch identities, test-only checkpoints and all 17 Python self-tests in
+both modes; CI independently passed all 291 default Rust tests. Hardware
+power-loss durability and production readiness are not established.
 
 The review found coverage gaps around process death inside a turn, crash
 during read-only clock publication, loss of acknowledged records, and
@@ -30,6 +34,7 @@ locally and remotely. The accepted commit identities follow.
 | M4D | `6fd33993db86654ff8962f9b740b0636e32b0520` | File ownership, barriers, recovery and repair |
 | M4D CI | `3913d1f711c1d55d6a6f28d5a550151141312321` | Disposable ext4 test mount, green run #46 |
 | M4E | `031debfea0b3fa222672174312431d612b7d9d27` | Supervised persistent runtime, green run #47 and 286 default tests |
+| M4F | `4f33febbbb1bde732079d49848c3adeb872bc8f4` | Integrated acceptance, green run #48 and 291 default tests |
 
 ## End-to-end audit
 
@@ -283,4 +288,6 @@ These hashes give local provenance without source-to-binary attestation.
   and public primary reporting remain disabled. No readiness rehearsal,
   benchmark, M5 work, compaction or rotation was performed.
 
-Stop for independent M4F review and green CI before any acceptance decision.
+M4 functional acceptance is complete. Further implementation requires
+separate milestone authorization. All remaining risks and research
+obligations above remain explicit.
