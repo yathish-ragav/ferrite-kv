@@ -57,7 +57,13 @@ struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = PathBuf::from("/tmp").join(format!(
+        let root = std::env::var_os("FERRITE_TEST_EXT4_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        assert!(root.is_absolute(), "persistence test root must be absolute");
+        let root_dir = File::open(&root).expect("open persistence test root");
+        files::filesystem(&root_dir).expect("persistence tests require supported ext4");
+        let path = root.join(format!(
             "ferrite-owner-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, SeqCst)

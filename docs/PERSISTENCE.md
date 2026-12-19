@@ -400,6 +400,11 @@ driver and supervision remain M4E work.
 directories and injected write outcomes, failures and clocks. They cover
 a separate lock contender and interrupted application. They do not simulate
 power loss, prove stable hardware flushes or qualify production deployment.
+The file-owner fixture defaults to /tmp; set
+`FERRITE_TEST_EXT4_ROOT` to an absolute directory on supported ext4 when
+/tmp is unsuitable. CI provisions a disposable ext4 loopback mount and
+runs the entire Rust suite with file-owner fixtures directed to that
+mount without relaxing production checks or skipping filesystem tests.
 
 ## File ownership and writes
 
