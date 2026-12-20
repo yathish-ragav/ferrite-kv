@@ -55,7 +55,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
-| M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
+| M6 — Memory management | M6A proposed, pending review | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
@@ -152,6 +152,33 @@ No gate changes [ADR-006](adr/006-persistence-ordering.md), reopens ENG-001
 or authorizes performance work. Client compatibility checks use bounded
 correctness fixtures. EXP-002 historical FAIL, frozen evidence and disabled
 primary execution and reporting remain unchanged.
+
+### M6 memory management gates
+
+M6A starts on `m6/memory-management` at the M5 merge into `main`,
+`566525d571be642a6f1e7ca71b86d94208635e7c` (main CI #59 passed).
+The M5 functional tag and its 344 accepted default Rust tests remain the
+functional baseline. [Proposed ADR-008](adr/008-memory-accounting-and-eviction.md)
+and the [memory management contract](MEMORY.md) define the proposed design
+and [deterministic acceptance matrix](MEMORY.md#deterministic-acceptance-matrix).
+M6A is design only and requires independent architectural acceptance.
+M6B–M6F each require separate authorization after acceptance of the preceding
+increment, scoped diff, repository checks, recorded evidence, independent
+engineering review and green CI for the reviewed revision.
+
+| Increment | Proposed scope | Required evidence |
+| --- | --- | --- |
+| M6A · Architecture | Accounting, budget and skew policy, recency and bounded sampling, atomic transitions, versioned AOF and recovery, configuration and test plan | Baseline identity and ancestry, live remote main, source review, links, anchors, arithmetic, contract consistency and whitespace. No Rust implementation or test rerun. |
+| M6B · Accounting and index | Shared local/global charge primitives, optional noeviction ceiling in private and shared storage, recency and dense index primitives tested internally. No enabled eviction or executable selector. | M6-01–04 for available primitives, preserve all removal paths and disabled behavior, allocation and reverse-index invariants. |
+| M6C · Versioned codec | Format-2 canonical effect, framing, prefix and structural validation. Keep legacy APIs working and format 1 fixtures identical. No serving or repair changes. | M6-08 golden bytes, corruption, bounds and partial-tail checks independent of runtime. |
+| M6D · Atomic storage and semantic replay | Use B/C primitives for bounded local planning, recency, exclusive composite transition and v2 historical replay. No executable opt-in or durable file writer enabled yet. | Full M6-01–07 and M6-09, including independent model, failure injection, cancellation, topology changes and pure replay. |
+| M6E · File owner and runtime | Versioned initialization/reopen, exact effect append/apply, explicit repair, durability and startup settings on both backends after security preflight. Enable sampled LRU only with complete storage and persistence contracts. | M6-10–12, selected integrated M6-01–09, real files and real loopback, crash/restart, static errors, disabled baseline and security. |
+| M6F · Integrated acceptance | Repeat the integrated correctness and fault matrix, reconcile evidence and document operation, limits and remaining risks. | M6-01–13, full accepted suite inventory, compatibility verification and independent review. |
+
+M6 keeps ENG-001 closed within M4 and extends its future-eviction contract
+through a separately reviewed format. EXP-002 historical FAIL and outstanding
+host qualification remain unchanged. No timed benchmarks, readiness
+rehearsals, primary experiment execution or M7 work belongs to these gates.
 
 ### EXP-002 research obligation
 

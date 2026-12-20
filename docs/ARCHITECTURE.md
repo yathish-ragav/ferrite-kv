@@ -216,7 +216,13 @@ Deadlines are absolute Unix milliseconds. Equality is live. Reads leave
 expired residents charged until removal or replacement. With deadlines,
 DBSIZE traverses all volatile entries and may delay unrelated requests.
 M3C exposes `EXPIRE` and `TTL` through the command and TCP paths.
-The planned eviction design uses approximate memory accounting and sampled LRU.
+The [proposed M6 memory contract](MEMORY.md) and [ADR-008](adr/008-memory-accounting-and-eviction.md)
+add nominal resident accounting, elastic shard budgets and bounded local
+sampled LRU through separately authorized implementation gates. The
+proposal preserves exact R/P/V, lock order, immutable snapshots and
+maintenance bounds. Its durable composite effect extends the accepted
+[persistence architecture](PERSISTENCE.md#future-eviction). Eviction is
+not implemented at M6A.
 
 ### Bounded expiration maintenance
 

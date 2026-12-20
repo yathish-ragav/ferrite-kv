@@ -125,6 +125,16 @@ Direct library callers supply their own argument size and work limits.
 The decoder and encoder apply their respective framing and response limits
 when used. See the [library resource limits](SECURITY.md#library-commands-and-storage).
 
+### Proposed M6 storage errors
+
+The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) proposes
+`ERR storage memory limit exceeded` and
+`ERR storage eviction record limit exceeded` as additional static SET
+rejections. Both fit the existing 46-byte line reply budget, permit pipeline
+continuation and leave the prepared mutation unapplied. The accepted error
+mapping above remains current at M6A. The proposed internal AOF EVICTSET
+effect adds no client command or wire syntax.
+
 ## Connection commands
 
 M5B implements password-only AUTH and zero-argument QUIT. M5C adds

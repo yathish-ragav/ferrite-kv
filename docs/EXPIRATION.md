@@ -236,6 +236,20 @@ after which SET B can succeed. SET A could instead have reused the slot.
 Library stores without a cleanup driver retain untouched charges until a
 foreground removal or replacement.
 
+### Proposed M6 interaction
+
+The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) proposes
+an optional pressure path for SET. The accepted M3 noeviction path above
+remains the default. Expired residents remain charged until physical removal,
+and the deadline equality and monotone-floor rules are unchanged. Sampled
+pressure decisions use a lazy effective time at each admission check and
+stage expired residents ahead of live candidates within the sample. No
+victim is removed on a rejected SET. A prepared composite removal and SET
+publishes counters, expiry links and sampling slots together. Durable live
+victims require an explicit atomic record, while expiry removals retain their
+historical D < T proof. Background maintenance and exact DBSIZE keep their
+existing bounds and semantics. See the [proposed durable transition](MEMORY.md#durable-transition).
+
 ### Exact DBSIZE
 
 1. Read accounting alone. If V is zero, return R at that protected read.

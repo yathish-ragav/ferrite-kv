@@ -148,6 +148,21 @@ before store allocation or network binding. Embedders supplying a store
 to the handler must construct it with the intended topology and limits. See
 [response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
 
+#### Proposed M6 resource limits
+
+The [proposed M6 contract](MEMORY.md#accounting-model) adds nominal resident
+accounting and an optional inclusive memory ceiling alongside exact entry
+and payload limits. Its estimate includes occupied sampling metadata but
+excludes retained snapshots, spare capacity, temporary preparation and
+allocator overhead. Sampled LRU bounds foreground candidate probes and
+removals, with the same networking and owner queue limits. All new startup
+settings must pass validation after existing security preflight and before
+allocation, AOF startup or bind. Authorized ordinary SET is the only client
+operation that can initiate eviction. Authentication, metadata responses,
+command descriptors and connection-local authorization precedence retain
+the M5 contract. Format selection and replay preserve M4's fail-closed
+behavior. M6A introduces no runtime setting or behavior.
+
 ### Persistence
 
 [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) requires

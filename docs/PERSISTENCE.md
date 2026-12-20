@@ -676,6 +676,25 @@ together in sequence without resampling or consulting access history.
 Independent evictions also require ordered explicit records. Format 1
 rejects unknown forms. No eviction is introduced here.
 
+### Proposed M6 format extension
+
+[ADR-008](adr/008-memory-accounting-and-eviction.md) and the
+[proposed M6 contract](MEMORY.md#durable-transition) address this obligation.
+Format 2 uses distinct prologue, metadata and record magic and retains the
+M4 CRC chain, sizes and prefix rules. Its closed EVICTSET effect contains
+1–16 distinct live victims and the dependent SET in one record. An expired
+resident selected for physical reclamation retains the D < T time proof.
+The owner prepares all resources before append and applies the exact effect
+without resampling. Replay uses recorded T and victim keys independent of
+routing, configured live policy or access history. Explicit v2 selection is
+required for persistent sampled LRU, with no implicit migration. V1 remains
+the legacy default. See [format, replay and repair](MEMORY.md#format-2-and-recovery)
+and [configuration](MEMORY.md#configuration-and-public-interfaces) for the
+proposed details, including version-aware partial tails, historical admission,
+and unchanged durability boundaries. M4's accepted contract remains in
+force at M6A and ENG-001 remains closed within M4. Format 2 and eviction
+require separate implementation acceptance.
+
 ## Failure state matrix
 
 For each independent fault start from a verified prefix P and inject
