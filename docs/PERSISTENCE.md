@@ -287,8 +287,12 @@ the effective floor on errors and the plan time on success. Serialization,
 sequence and offset checks must finish before append.
 
 Application installs prepared bytes, splices current neighbors sequentially
-and publishes checked local list lengths and global R/P/V. Insertion spends
-the reserved bucket. With locked `bytes` 1.12.2, the first clone of a
+and publishes checked local and global R/P/V. Insertion spends
+the reserved bucket and, when indexed, the prepared dense slot. M6B adds
+an optional nominal ceiling to private preparation and verifies per-shard
+charges during clean-EOF reconciliation. Private historical replay proceeds
+without an active sampling index; an internal rebuild path reserves and
+verifies the dense index before publication. With locked `bytes` 1.12.2, the first clone of a
 Vec-backed key can allocate shared metadata. Preparation makes that clone
 before the first link. All existing neighbors already share backing.
 Application only retains shared handles or moves existing ones. This
@@ -679,7 +683,7 @@ rejects unknown forms. No eviction is introduced here.
 ### Proposed M6 format extension
 
 [ADR-008](adr/008-memory-accounting-and-eviction.md) and the
-[proposed M6 contract](MEMORY.md#durable-transition) address this obligation.
+[accepted M6 contract](MEMORY.md#durable-transition) address this obligation.
 Format 2 uses distinct prologue, metadata and record magic and retains the
 M4 CRC chain, sizes and prefix rules. Its closed EVICTSET effect contains
 1–16 distinct live victims and the dependent SET in one record. An expired
@@ -692,7 +696,7 @@ the legacy default. See [format, replay and repair](MEMORY.md#format-2-and-recov
 and [configuration](MEMORY.md#configuration-and-public-interfaces) for the
 proposed details, including version-aware partial tails, historical admission,
 and unchanged durability boundaries. M4's accepted contract remains in
-force at M6A and ENG-001 remains closed within M4. Format 2 and eviction
+force at M6B and ENG-001 remains closed within M4. Format 2 and eviction
 require separate implementation acceptance.
 
 ## Failure state matrix

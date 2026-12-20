@@ -99,8 +99,29 @@ pub(super) async fn reconcile(db: &Store, now: u64, expected: (usize, usize, usi
         let guards = db.lock_shards(u64::MAX >> (64 - db.shards.len())).await;
         let usage = db.accounting.lock().await;
         let (mut residents, mut payload, mut volatile) = (0, 0, 0);
+        let mut charge = 0u128;
         for (index, guard) in guards.iter().flatten().enumerate() {
             ring(guard);
+            let local = Accounting {
+                entries: guard.entries.len(),
+                payload_bytes: guard
+                    .entries
+                    .iter()
+                    .map(|(key, entry)| key.len() + entry.value.len())
+                    .sum(),
+                volatile: guard
+                    .entries
+                    .values()
+                    .filter(|entry| entry.expiration.is_some())
+                    .count(),
+            };
+            assert_eq!(guard.usage(), local);
+            assert_eq!(
+                local.charge(),
+                local.payload_bytes as u128 + 256 * local.entries as u128
+            );
+            charge += guard.usage().charge();
+            assert!(guard.valid_index());
             for (key, entry) in &guard.entries {
                 assert_eq!(index, db.shard_index(key));
                 residents += 1;
@@ -119,6 +140,8 @@ pub(super) async fn reconcile(db: &Store, now: u64, expected: (usize, usize, usi
             (usage.entries, usage.payload_bytes, usage.volatile),
             expected
         );
+        assert_eq!(charge, usage.charge());
+        assert_eq!(charge, payload as u128 + 256 * residents as u128);
         assert!(residents <= db.limits.max_entries && payload <= db.limits.max_payload_bytes);
     }
     assert_eq!(db.dbsize().await, live);

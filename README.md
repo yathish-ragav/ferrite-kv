@@ -70,7 +70,7 @@ a response in progress can be truncated.
 | Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH, QUIT, INFO, COMMAND and CONFIG GET |
 | Security | Loopback by default, opt-in private credential file, bounded login attempts and monotonic deadline, restricted authenticated external opt-in |
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
-| Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
+| Admission | Atomic local/global resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
 | Persistence | Opt-in format-1 append-only file, exclusive ownership, startup replay and an offline repair API on GNU/Linux ext4 |
 | Lifecycle | Idle, frame assembly and write deadlines; supervised maintenance and graceful shutdown |
@@ -357,8 +357,9 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 - The clock floor is process-local in memory mode and synchronized to
   metadata in AOF mode. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
-- The memory limits do not guarantee RSS. Eviction, configurable
-  approximate memory accounting and memory-pressure validation are planned.
+- The memory limits do not guarantee RSS. M6B adds a library-only optional
+  approximate resident ceiling (A = P + 256R). Executable memory settings
+  and eviction are planned.
 - Controlled shutdown can lose a reply after a mutation has applied.
   No durability, exact reclamation latency or production SLO is guaranteed.
 
@@ -375,7 +376,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
+| M6 — Memory management | M6A accepted; M6B accounting/index primitives pending review |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

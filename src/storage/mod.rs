@@ -11,6 +11,10 @@ mod clock;
 pub(crate) mod exclusive;
 mod expiration;
 mod maintenance;
+mod memory;
+mod resident_index;
+#[cfg(test)]
+mod sampling;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +23,8 @@ pub(crate) use clock::{Clock, SystemClock};
 use expiration::Expiration;
 pub use expiration::{ExpireError, Ttl};
 pub use maintenance::{ExpirationMaintenance, MaintenanceStats};
+use memory::MemoryBudget;
+use resident_index::{ResidentIndex, Stamp};
 
 pub const DEFAULT_SHARD_COUNT: usize = 16;
 pub const MAX_SHARD_COUNT: usize = u64::BITS as usize;
@@ -79,6 +85,7 @@ pub enum StorageError {
     InvalidLimits,
     EntryLimitExceeded,
     PayloadLimitExceeded,
+    MemoryLimitExceeded,
     ReservationFailed,
 }
 
@@ -88,6 +95,7 @@ impl std::fmt::Display for StorageError {
             Self::InvalidLimits => "storage limits must be greater than zero",
             Self::EntryLimitExceeded => "storage entry limit exceeded",
             Self::PayloadLimitExceeded => "storage payload limit exceeded",
+            Self::MemoryLimitExceeded => "storage memory limit exceeded",
             Self::ReservationFailed => "storage reservation failed",
         })
     }
@@ -98,6 +106,8 @@ impl std::error::Error for StorageError {}
 struct Entry {
     value: Bytes,
     expiration: Option<Expiration>,
+    slot: Option<usize>,
+    stamp: Stamp,
 }
 
 #[derive(Default)]
@@ -105,6 +115,9 @@ struct ShardState {
     entries: HashMap<Bytes, Entry>,
     cursor: Option<Bytes>,
     volatile: usize,
+    residents: usize,
+    payload_bytes: usize,
+    index: Option<ResidentIndex>,
 }
 
 struct Shard {
@@ -113,7 +126,7 @@ struct Shard {
 
 type ShardGuards<'a> = [Option<MutexGuard<'a, ShardState>>; MAX_SHARD_COUNT];
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Accounting {
     entries: usize,
     // Sum of key.len() + entry.value.len() over all committed entries.
@@ -123,20 +136,53 @@ struct Accounting {
 }
 
 enum PreparedSet {
-    Insert { key: Bytes, value: Bytes },
+    Insert {
+        key: Bytes,
+        value: Bytes,
+        index_key: Option<Bytes>,
+    },
     Overwrite(Bytes),
 }
 
 impl ShardState {
+    fn usage(&self) -> Accounting {
+        Accounting {
+            entries: self.residents,
+            payload_bytes: self.payload_bytes,
+            volatile: self.volatile,
+        }
+    }
+
     /// Insertion capacity and independent payloads must already be prepared.
     fn install_set(&mut self, key: &[u8], prepared: PreparedSet) -> Option<Expiration> {
-        match prepared {
-            PreparedSet::Insert { key, value } => {
+        let links = match prepared {
+            PreparedSet::Insert {
+                key,
+                value,
+                index_key,
+            } => {
+                self.residents = self
+                    .residents
+                    .checked_add(1)
+                    .expect("admitted local resident");
+                self.payload_bytes = self
+                    .payload_bytes
+                    .checked_add(key.len())
+                    .and_then(|p| p.checked_add(value.len()))
+                    .expect("admitted local payload");
+                let slot = index_key.map(|handle| {
+                    let index = self.index.as_mut().expect("prepared index");
+                    let slot = index.keys.len();
+                    index.keys.push(handle);
+                    slot
+                });
                 self.entries.insert(
                     key,
                     Entry {
                         value,
                         expiration: None,
+                        slot,
+                        stamp: Stamp::default(),
                     },
                 );
                 None
@@ -146,10 +192,15 @@ impl ShardState {
                     .entries
                     .get_mut(key)
                     .expect("shard retained through SET");
+                self.payload_bytes = release(self.payload_bytes, entry.value.len())
+                    .checked_add(value.len())
+                    .expect("admitted local payload");
                 entry.value = value;
                 entry.expiration.take()
             }
-        }
+        };
+        self.touch(key);
+        links
     }
 
     fn prepare_set(
@@ -164,14 +215,30 @@ impl ShardState {
             self.entries
                 .try_reserve(1)
                 .map_err(|_| StorageError::ReservationFailed)?;
+            if let Some(index) = &mut self.index {
+                #[cfg(test)]
+                exclusive::tests::reservation("index")?;
+                index
+                    .keys
+                    .try_reserve(1)
+                    .map_err(|_| StorageError::ReservationFailed)?;
+            }
             #[cfg(test)]
             exclusive::tests::reservation("key")?;
             let key = copy_payload(key)?;
+            let index_key = if self.index.is_some() {
+                #[cfg(test)]
+                exclusive::tests::reservation("index_handle")?;
+                Some(key.clone())
+            } else {
+                None
+            };
             #[cfg(test)]
             exclusive::tests::reservation("value")?;
             Ok(PreparedSet::Insert {
                 key,
                 value: copy_payload(value)?,
+                index_key,
             })
         } else {
             #[cfg(test)]
@@ -189,6 +256,7 @@ impl ShardState {
 pub struct Store {
     clock: StoreClock,
     limits: StorageLimits,
+    memory_budget: Option<MemoryBudget>,
     routing: RandomState,
     shards: Vec<Shard>,
     accounting: Mutex<Accounting>,
@@ -213,7 +281,26 @@ impl Store {
         shard_count: ShardCount,
         clock: impl Clock + 'static,
     ) -> Result<Self, StorageError> {
+        Self::with_clock_and_memory(limits, shard_count, clock, None)
+    }
+
+    /// Construct a noeviction store with an optional nominal resident byte ceiling.
+    pub fn with_memory_limit(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        max_memory_bytes: Option<usize>,
+    ) -> Result<Self, StorageError> {
+        Self::with_clock_and_memory(limits, shard_count, SystemClock, max_memory_bytes)
+    }
+
+    fn with_clock_and_memory(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        clock: impl Clock + 'static,
+        max_memory_bytes: Option<usize>,
+    ) -> Result<Self, StorageError> {
         limits.validate()?;
+        let memory_budget = max_memory_bytes.map(MemoryBudget::new).transpose()?;
         let mut shards = Vec::new();
         shards
             .try_reserve_exact(shard_count.get())
@@ -224,6 +311,7 @@ impl Store {
         Ok(Self {
             clock: StoreClock::new(clock),
             limits,
+            memory_budget,
             routing: RandomState::new(),
             shards,
             accounting: Mutex::new(Accounting::default()),
@@ -251,11 +339,8 @@ impl Store {
 
     /// Clone an immutable snapshot only for a logically live value.
     pub async fn get(&self, key: &[u8]) -> Option<Bytes> {
-        let state = self.shards[self.shard_index(key)].state.lock().await;
-        let entry = state.entries.get(key)?;
-        entry
-            .is_live(|| self.clock.now_or_floor())
-            .then(|| entry.value.clone())
+        let mut state = self.shards[self.shard_index(key)].state.lock().await;
+        state.get_live(key, || self.clock.now_or_floor())
     }
 
     /// Copy only the visible bytes of a new key and each accepted value.
@@ -265,7 +350,7 @@ impl Store {
         let old_len = shard.entries.get(key).map(|entry| entry.value.len());
         {
             let current = self.accounting.lock().await;
-            self.admit_set(*current, old_len, key.len(), value.len())?;
+            self.admit_set(*current, shard.usage(), old_len, key.len(), value.len())?;
         }
 
         // Keep the key stable while allowing other shards to commit during
@@ -291,7 +376,7 @@ impl Store {
         value_len: usize,
         prepared: Result<PreparedSet, StorageError>,
     ) -> Result<(), StorageError> {
-        let mut next = self.admit_set(*current, old_len, key.len(), value_len)?;
+        let mut next = self.admit_set(*current, shard.usage(), old_len, key.len(), value_len)?;
         // A deterministic limit error takes precedence over a reservation failure.
         if let Some(links) = shard.install_set(key, prepared?) {
             shard.unlink(key, links, &mut next);
@@ -303,10 +388,12 @@ impl Store {
     fn admit_set(
         &self,
         mut usage: Accounting,
+        local: Accounting,
         old_len: Option<usize>,
         key_len: usize,
         value_len: usize,
     ) -> Result<Accounting, StorageError> {
+        let before = usage;
         if let Some(len) = old_len {
             usage.payload_bytes = release(usage.payload_bytes, len);
         } else {
@@ -318,6 +405,19 @@ impl Store {
             usage.payload_bytes = self.admit_bytes(usage.payload_bytes, key_len)?;
         }
         usage.payload_bytes = self.admit_bytes(usage.payload_bytes, value_len)?;
+        if let Some(budget) = self.memory_budget {
+            let other = before
+                .charge()
+                .checked_sub(local.charge())
+                .expect("local charge included in global total");
+            let projected = usage
+                .charge()
+                .checked_sub(other)
+                .expect("SET preserves other shard charges");
+            if projected > budget.effective(before, local) {
+                return Err(StorageError::MemoryLimitExceeded);
+            }
+        }
         Ok(usage)
     }
 
@@ -358,17 +458,14 @@ impl Store {
         if keys.is_empty() {
             return 0;
         }
-        let guards = self.lock_shards(self.shard_mask(keys)).await;
+        let mut guards = self.lock_shards(self.shard_mask(keys)).await;
         let now = LazyCell::new(|| self.clock.now_or_floor());
         keys.iter()
             .filter(|key| {
                 let shard = guards[self.shard_index(key)]
-                    .as_ref()
+                    .as_mut()
                     .expect("shard in EXISTS mask");
-                shard
-                    .entries
-                    .get(*key)
-                    .is_some_and(|entry| entry.is_live(|| *now))
+                shard.exists_live(key, || *now)
             })
             .count()
     }

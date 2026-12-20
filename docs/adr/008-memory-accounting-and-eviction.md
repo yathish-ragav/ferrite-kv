@@ -1,7 +1,8 @@
 # ADR-008 — Approximate memory accounting and sampled LRU eviction
 
-**Proposed in M6A, pending independent architectural review.** The
-[proposed memory contract](../MEMORY.md) specifies the detailed behavior,
+**Independently accepted in M6A** at
+`94492c768c55cdb8bba4e57ca8b5eac5a818b78c` with GitHub Actions #60. The
+[memory contract](../MEMORY.md) specifies the detailed behavior,
 format and deterministic acceptance matrix. The accepted M2–M5 architecture
 remains in force until separately authorized and verified implementation.
 
@@ -19,7 +20,7 @@ before append and replays canonical effects at historical time. The
 [future eviction requirement](../PERSISTENCE.md#future-eviction) specifically
 requires atomic recording of victims and dependent writes.
 
-## Proposed decision
+## Accepted decision
 
 - Preserve exact local/global R/P/V and derive a portable approximate
   resident charge A = P + 256R, inclusive of nominal entry, expiration
@@ -92,4 +93,5 @@ The [acceptance matrix](../MEMORY.md#deterministic-acceptance-matrix) and
 [implementation gates](../ROADMAP.md#m6-memory-management-gates) require
 accounting/index primitives first, versioned codec next, then atomic
 storage and semantic replay, file owner/runtime integration and final
-verification. No implementation gate is approved by this proposal.
+verification. M6B is implemented and pending independent engineering
+review. Subsequent implementation gates require separate authorization.

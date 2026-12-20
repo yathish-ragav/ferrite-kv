@@ -1,8 +1,9 @@
 # FerriteKV memory management contract
 
-**Proposed M6A architecture, pending independent review.** This is the
-normative proposed contract for M6B–M6F, including its acceptance matrix.
-All production behavior at the M6A entry revision remains the accepted
+**M6A architecture independently accepted; M6B implementation pending
+independent engineering review.** This is the normative contract for
+M6B–M6F, including its acceptance matrix. The M6A entry revision retains
+the accepted
 [M2](milestones/M2-ACCEPTANCE.md), [M3](milestones/M3-ACCEPTANCE.md),
 [M4](milestones/M4-ACCEPTANCE.md) and [M5](milestones/M5-ACCEPTANCE.md)
 behavior. See [ADR-008](adr/008-memory-accounting-and-eviction.md) for the
@@ -13,7 +14,38 @@ alternatives and [roadmap](ROADMAP.md#m6-memory-management-gates) for gates.
 M6A starts on `m6/memory-management` at
 `566525d571be642a6f1e7ca71b86d94208635e7c` (main merge of M5, CI #59,
 344 accepted default Rust tests). The M5 functional tag identifies
-`4a3c151dfcdab0a197749800f52c2138bb9acdf6`. M6A changes documentation only.
+`4a3c151dfcdab0a197749800f52c2138bb9acdf6`. M6A changed documentation only.
+Independent architectural review and
+GitHub Actions #60 passed at
+`94492c768c55cdb8bba4e57ca8b5eac5a818b78c`.
+
+M6B implements exact local and global resident accounting, the derived
+charge and elastic effective ceiling checks in both storage paths.
+`Store::with_memory_limit` accepts an optional inclusive ceiling for direct
+library use, with a minimum configured ceiling of 256 bytes. The existing
+constructors select no ceiling. The private owner
+has the corresponding construction path. Recency, dense index preparation,
+removal repair and private rebuild are internally exercised, with the
+sampling overlay and nominal-share arithmetic available in the internal
+test build for deterministic checks. The executable still uses format 1
+and noeviction without an approximate ceiling. Pressure-driven victim
+selection and startup settings belong to later gates.
+
+### M6B local verification
+
+The implementation retains 344 accepted default Rust tests and adds 11
+M6B tests (355 passing in total: 285 library, 7 executable unit, 36
+server-runtime and 27 TCP integration tests). The new tests exercise
+M6-01–04 at the primitive gate, with controlled final-admission and
+cancellation polls, independent local/global reconciliation, all 64
+supported shard counts, nominal arithmetic boundaries, recovery with
+inactive indexing, injected preparation failures, reverse-slot repair,
+logical clock carry/saturation and scripted bounded draws. All seven
+repository verification commands completed successfully on the local
+revision. The first sandboxed test attempt passed the new tests but was
+blocked on existing loopback/socket and filesystem operations; the final
+full suite passed with host access. Independent engineering review and
+M6B CI remain pending.
 
 | Source boundary | Consequence for M6 |
 | --- | --- |

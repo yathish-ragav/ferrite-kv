@@ -128,13 +128,28 @@ impl ShardState {
         usage: &mut Accounting,
         now: impl FnOnce() -> u64,
     ) -> bool {
-        let Some((stored, entry)) = self.entries.remove_entry(key) else {
-            return false;
-        };
-        let live = entry.is_live(now);
+        self.remove_resident(key, usage, |entry| entry.is_live(now))
+            .unwrap_or(false)
+    }
+
+    /// Remove a prepared or foreground resident using the same accounting and indexes.
+    pub(super) fn remove_resident<T>(
+        &mut self,
+        key: &[u8],
+        usage: &mut Accounting,
+        observe: impl FnOnce(&Entry) -> T,
+    ) -> Option<T> {
+        let (stored, entry) = self.entries.remove_entry(key)?;
+        let result = observe(&entry);
         if let Some(links) = entry.expiration {
             self.unlink(&stored, links, usage);
         }
+        self.remove_slot(entry.slot);
+        self.residents = self
+            .residents
+            .checked_sub(1)
+            .expect("removed local resident");
+        self.payload_bytes = release(release(self.payload_bytes, stored.len()), entry.value.len());
         usage.entries = usage
             .entries
             .checked_sub(1)
@@ -143,7 +158,7 @@ impl ShardState {
             release(usage.payload_bytes, stored.len()),
             entry.value.len(),
         );
-        live
+        Some(result)
     }
 
     pub(super) fn live_count(&self, now: u64) -> usize {
@@ -175,18 +190,30 @@ pub(super) fn deadline_at(now: u64, duration: i64) -> Result<i64, ExpireError> {
 impl Store {
     /// Return a live key's remaining time without reclaiming expired residents.
     pub async fn ttl(&self, key: &[u8]) -> Ttl {
-        let shard = self.shards[self.shard_index(key)].state.lock().await;
-        let Some(entry) = shard.entries.get(key) else {
+        let mut shard = self.shards[self.shard_index(key)].state.lock().await;
+        shard.ttl_live(key, || self.clock.now_or_floor())
+    }
+}
+
+impl ShardState {
+    pub(super) fn ttl_live(&mut self, key: &[u8], now: impl FnOnce() -> u64) -> Ttl {
+        let Some(entry) = self.entries.get(key) else {
             return Ttl::Missing;
         };
-        match &entry.expiration {
+        let ttl = match &entry.expiration {
             None => Ttl::Permanent,
             Some(links) => links
-                .remaining(self.clock.now_or_floor())
+                .remaining(now())
                 .map_or(Ttl::Missing, Ttl::RemainingMillis),
+        };
+        if ttl != Ttl::Missing {
+            self.touch(key);
         }
+        ttl
     }
+}
 
+impl Store {
     /// Assign seconds from the protected decision, or immediately delete for
     /// nonpositive seconds. Only a live target yields true.
     pub async fn expire(&self, key: &[u8], seconds: i64) -> Result<bool, ExpireError> {
@@ -216,6 +243,7 @@ impl Store {
         } else {
             shard.link(key, deadline, &mut usage);
         }
+        shard.touch(key);
         Ok(true)
     }
 }

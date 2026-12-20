@@ -82,40 +82,41 @@ impl Prepared<'_, '_> {
     /// decided count. No fallible work or new time observation remains.
     pub(crate) fn apply(self) -> usize {
         let shards = &mut self.store.shards;
+        let mut current = *self.store.accounting.get_mut();
         match self.edit {
             Edit::Set(target, set) => {
                 let shard = shards[target.index].state.get_mut();
                 if let Some(links) = shard.install_set(target.key, set) {
-                    shard.volatile = target.volatile;
-                    shard.splice_out(target.key, links);
+                    shard.unlink(target.key, links, &mut current);
                 }
+                debug_assert_eq!(shard.volatile, target.volatile);
             }
             Edit::Delete(targets) => {
                 // Use current links after each splice. Two neighbors can
                 // alias and later targets may already have new neighbors.
                 for target in targets {
                     let shard = shards[target.index].state.get_mut();
-                    let entry = shard.entries.remove(target.key).expect("prepared resident");
-                    if let Some(links) = entry.expiration {
-                        shard.volatile = target.volatile;
-                        shard.splice_out(target.key, links);
-                    }
+                    shard
+                        .remove_resident(target.key, &mut current, |_| ())
+                        .expect("prepared resident");
+                    debug_assert_eq!(shard.volatile, target.volatile);
                 }
             }
             Edit::Link(target, shared, deadline) => {
                 let shard = shards[target.index].state.get_mut();
                 shard.splice_in(shared, deadline);
                 shard.volatile = target.volatile;
+                shard.touch(target.key);
             }
             Edit::Renew(target, deadline) => {
-                shards[target.index]
-                    .state
-                    .get_mut()
+                let shard = shards[target.index].state.get_mut();
+                shard
                     .entries
                     .get_mut(target.key)
                     .and_then(|entry| entry.expiration.as_mut())
                     .expect("prepared renewal")
                     .deadline = deadline;
+                shard.touch(target.key);
             }
         }
         #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
@@ -138,8 +139,17 @@ impl Exclusive {
         shards: ShardCount,
         clock: impl super::Clock + 'static,
     ) -> Result<Self, StorageError> {
+        Self::with_memory_limit(limits, shards, clock, None)
+    }
+
+    pub(crate) fn with_memory_limit(
+        limits: StorageLimits,
+        shards: ShardCount,
+        clock: impl super::Clock + 'static,
+        max_memory_bytes: Option<usize>,
+    ) -> Result<Self, StorageError> {
         Ok(Self {
-            store: Store::with_clock(limits, shards, clock)?,
+            store: Store::with_clock_and_memory(limits, shards, clock, max_memory_bytes)?,
         })
     }
 
@@ -169,7 +179,8 @@ impl Exclusive {
         let unlink = usize::from(old.is_some_and(|e| e.expiration.is_some()));
         let volatile = subtract(shard.volatile, unlink)?;
         let current = *store.accounting.get_mut();
-        store.admit_set(current, old_len, key.len(), value.len())?;
+        let local = shard.usage();
+        store.admit_set(current, local, old_len, key.len(), value.len())?;
 
         let prepared =
             store.shards[index]
@@ -177,7 +188,7 @@ impl Exclusive {
                 .get_mut()
                 .prepare_set(key, value, old_len.is_none());
         let current = *store.accounting.get_mut();
-        let mut next = store.admit_set(current, old_len, key.len(), value.len())?;
+        let mut next = store.admit_set(current, local, old_len, key.len(), value.len())?;
         next.volatile = subtract(next.volatile, unlink)?;
         let edit = Edit::Set(
             Target {
@@ -351,23 +362,18 @@ impl Exclusive {
 
     pub(crate) fn get(&mut self, key: &[u8]) -> Option<Bytes> {
         let index = self.store.shard_index(key);
-        let entry = self.store.shards[index].state.get_mut().entries.get(key)?;
-        entry
-            .is_live(|| self.store.clock.now_or_floor())
-            .then(|| entry.value.clone())
+        self.store.shards[index]
+            .state
+            .get_mut()
+            .get_live(key, || self.store.clock.now_or_floor())
     }
 
     pub(crate) fn ttl(&mut self, key: &[u8]) -> super::Ttl {
         let index = self.store.shard_index(key);
-        let Some(entry) = self.store.shards[index].state.get_mut().entries.get(key) else {
-            return super::Ttl::Missing;
-        };
-        match &entry.expiration {
-            None => super::Ttl::Permanent,
-            Some(links) => links
-                .remaining(self.store.clock.now_or_floor())
-                .map_or(super::Ttl::Missing, super::Ttl::RemainingMillis),
-        }
+        self.store.shards[index]
+            .state
+            .get_mut()
+            .ttl_live(key, || self.store.clock.now_or_floor())
     }
 
     pub(crate) fn exists(&mut self, keys: &[&[u8]]) -> usize {
@@ -375,10 +381,13 @@ impl Exclusive {
         let mut time = None;
         for &key in keys {
             let index = self.store.shard_index(key);
-            let entry = self.store.shards[index].state.get_mut().entries.get(key);
-            if entry.is_some_and(|e| {
-                e.is_live(|| *time.get_or_insert_with(|| self.store.clock.now_or_floor()))
-            }) {
+            if self.store.shards[index]
+                .state
+                .get_mut()
+                .exists_live(key, || {
+                    *time.get_or_insert_with(|| self.store.clock.now_or_floor())
+                })
+            {
                 count += 1;
             }
         }

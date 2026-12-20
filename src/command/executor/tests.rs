@@ -230,6 +230,10 @@ fn every_storage_error_maps_to_a_static_resp2_line() {
             b"-ERR storage payload limit exceeded\r\n",
         ),
         (
+            StorageError::MemoryLimitExceeded,
+            b"-ERR storage memory limit exceeded\r\n",
+        ),
+        (
             StorageError::ReservationFailed,
             b"-ERR storage reservation failed\r\n",
         ),
