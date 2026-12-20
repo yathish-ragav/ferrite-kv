@@ -555,6 +555,11 @@ static error budget. Use the existing transactional encoder, with
 2 MiB, 1024 elements per array and eight levels as hard defaults.
 No unbounded output based on client input.
 
+M7A separately proposes an additional authorized INFO selector under the
+[reliability contract](RELIABILITY.md#exposure-and-operator-boundary). The
+accepted metadata replies above remain the current implementation contract
+pending independent architecture and implementation review.
+
 ### Execution and lifecycle
 
 Only authorized ordinary commands enter `command::execute` or
