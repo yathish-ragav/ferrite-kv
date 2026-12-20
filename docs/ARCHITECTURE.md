@@ -223,8 +223,9 @@ adds local R/P/V accounting and an optional noeviction ceiling based on
 A = P + 256R to the shared and private storage paths. Recency and dense
 resident index primitives use the existing shard protection and common
 removal path. Sampling metadata is disabled in current serving paths.
-The durable composite effect and pressure-driven selection belong to later
-gates.
+M6C adds structural encoding and validation of the durable composite
+effect in the persistence library. Pressure-driven selection and composite
+storage application belong to later gates.
 
 ### Bounded expiration maintenance
 
@@ -355,6 +356,14 @@ next turn. A prepared mutation spans file I/O without holding a guard.
 Any uncertain outcome closes access to the store. Recovery constructs
 a new owner only after validating the full stream and publishing the
 recovery barrier. Offline repair is a separate, explicit operation.
+
+[M6C](PERSISTENCE.md#m6-format-extension) adds a versioned structural
+codec, including format-2 framing, EVICTSET grammar and partial-tail
+validation. Format identity is explicit throughout the structural scan,
+and record buffers remain bounded by the M4 maximum. Semantic replay and
+the file owner continue through format-1 APIs. The new structural
+validator cannot establish historical victim liveness or authorize repair.
+M6C awaits independent engineering review and CI.
 
 With [persistence enabled](PERSISTENCE.md#m4e-runtime-integration), the
 executable registers signals before starting recovery. It binds only after

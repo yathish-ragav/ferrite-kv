@@ -680,7 +680,7 @@ together in sequence without resampling or consulting access history.
 Independent evictions also require ordered explicit records. Format 1
 rejects unknown forms. No eviction is introduced here.
 
-### Proposed M6 format extension
+### M6 format extension
 
 [ADR-008](adr/008-memory-accounting-and-eviction.md) and the
 [accepted M6 contract](MEMORY.md#durable-transition) address this obligation.
@@ -696,8 +696,27 @@ the legacy default. See [format, replay and repair](MEMORY.md#format-2-and-recov
 and [configuration](MEMORY.md#configuration-and-public-interfaces) for the
 proposed details, including version-aware partial tails, historical admission,
 and unchanged durability boundaries. M4's accepted contract remains in
-force at M6B and ENG-001 remains closed within M4. Format 2 and eviction
-require separate implementation acceptance.
+force and ENG-001 remains closed within M4.
+
+M6C implements the structural portion of format 2. Library callers select
+`Format::V1` or `Format::V2` explicitly for the `*_versioned` codec APIs.
+`Prologue`, `Metadata` and `RecordHeader` retain their existing fields.
+Their version-aware methods select the magic and compute the corresponding CRC.
+`VersionedEffect::Legacy` wraps the three existing effects and
+`VersionedEffect::EvictSet` holds 1–16 victims, the target and the value.
+The record encoder validates the full canonical payload before reserving
+output; the streaming scanner validates the header CRC before allocating
+according to its length. The scanner uses bounded argument references,
+rejects known duplicate keys even with incomplete terminators, and checks
+exact declared wire-size feasibility, including the final value's decimal
+width gaps. It verifies the version, predecessor, time, synchronized
+boundary and every available checksum byte. A structurally possible tail
+is diagnostic only.
+
+M6C is pending independent engineering review and CI. The executable,
+semantic replay, file owner and repair continue using the accepted format-1
+interfaces. Composite storage transitions, historical replay and version
+selection at startup remain later gates.
 
 ## Failure state matrix
 

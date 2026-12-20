@@ -1,7 +1,7 @@
 # FerriteKV memory management contract
 
-**M6A architecture independently accepted; M6B implementation pending
-independent engineering review.** This is the normative contract for
+**M6A and M6B independently accepted. M6C codec implementation pending
+independent engineering review and CI.** This is the normative contract for
 M6B–M6F, including its acceptance matrix. The M6A entry revision retains
 the accepted
 [M2](milestones/M2-ACCEPTANCE.md), [M3](milestones/M3-ACCEPTANCE.md),
@@ -45,14 +45,15 @@ repository verification commands completed successfully on the local
 revision. The first sandboxed test attempt passed the new tests but was
 blocked on existing loopback/socket and filesystem operations; the final
 full suite passed with host access. Independent engineering review and
-M6B CI remain pending.
+GitHub Actions #61 passed at
+`5c884c67159668798ce7785d816d28bc6aa9f617`.
 
 | Source boundary | Consequence for M6 |
 | --- | --- |
 | [`Store`, `ShardState`, `Accounting`](../src/storage/mod.rs) | One randomized routing seed, 1–64 Tokio-mutex shards, global R/P/V under accounting. SET holds one shard across two checks and fallible reservation. GET holds only its shard. Extend common accounting and preparation, preserve lock order and fresh global check. |
 | [Expiration](../src/storage/expiration.rs), [clock](../src/storage/clock.rs), [maintenance](../src/storage/maintenance.rs) | A circular volatile-key ring, D = T live, a nondecreasing clock floor, physical reclamation through `remove_charged`, bounded 8 × 4 maintenance. Maintain the additional index through every removal and keep the expiry cursor independent. |
 | [`Exclusive`, `Prepared`](../src/storage/exclusive.rs) | Private Store and mutable borrow across append; `Edit` currently represents exactly one SET, batch DEL or expiry edit. Extend to one prepared composite edit with owned victim handles; never invoke shared SET after append. |
-| [Effect](../src/persistence/effect.rs), [format](../src/persistence/format.rs), [prefix](../src/persistence/prefix.rs) | Closed format-1 grammar, 2 MiB payload, 1 MiB bulk, CRC chain, and exact-size partial-prefix checking. Version the entire pair and scanner, including partial headers and encoder scratch. |
+| [Effect](../src/persistence/effect.rs), [format](../src/persistence/format.rs), [prefix](../src/persistence/prefix.rs) | M6C versions the closed effect grammar, framing and structural scanner, including partial headers and encoder scratch. Both formats retain the 2 MiB payload, 1 MiB bulk and CRC chain. |
 | [Semantic replay](../src/storage/exclusive/recovery.rs), [replay reader](../src/persistence/replay.rs) | Reuses preparation and compares canonical effects, sweeps at historical T on pressure, reconciles on clean EOF. Explicit eviction needs a dedicated historical transition, independent of live policy and routing. |
 | [Owner](../src/persistence/owner.rs), [file operations](../src/persistence/owner/files.rs), [offline repair](../src/persistence/owner/repair.rs) | `Journal::commit` encodes, publishes floor, appends, applies, then releases per policy. Format identity must reach initialization, metadata updates, validation and authorized repair. A complete candidate payload in a partial tail also receives semantic validation in repair. |
 | [Runtime](../src/persistence/runtime.rs), [config](../src/config.rs), [main](../src/main.rs), [persistent startup](../src/server/persistent.rs), [executor](../src/command/executor.rs) | Security preflight precedes store/queue/owner allocation and file effects; FIFO has 16 total permits. Static storage rejections are mapped in both executors. Add explicit opt-in without exposing new commands, changing metadata replies or admitting unauthorized work. |
@@ -356,6 +357,28 @@ within the [M4 failure matrix](PERSISTENCE.md#failure-state-matrix).
 ## Format 2 and recovery
 
 ### Version selection and framing
+
+M6C implements explicit structural format selection in the library through
+`Format::V1` and `Format::V2`, `VersionedEffect`, `VersionedRecord`,
+version-aware framing methods and `validate_prefix_versioned`. The shared
+scanner checks the selected magic at every boundary. The existing
+format-1 effect variants and public APIs remain available. Composite
+effects use bounded borrowed arguments and the exact-size grammar proof
+below. The executable, semantic replay, file owner and offline repair keep
+their format-1 paths. Composite application and persistent format selection
+in serving paths require subsequent implementation gates.
+
+M6C local verification retains every one of the 355 accepted M6B test
+names and adds 11 deterministic library tests (366 total: 296 library,
+7 executable unit, 36 server-runtime and 27 TCP integration). The M6-08
+cases exercise independent frozen bytes for both formats, all composite
+arities, binary and empty keys, exact size and offset bounds, malformed
+effects with valid CRCs, mixed versions, fragmented I/O, synchronized
+markers and every cut in representative records. Independent discrete
+wire-length and bounded byte-completion oracles check partial payload
+feasibility. All seven repository verification commands passed locally,
+with host access for the full loopback and ext4 persistence suite.
+Independent engineering review and CI are pending.
 
 Format 1 remains byte-for-byte compatible and disallows composite effects.
 Format 2 uses the M4 binary framing, offsets, field sizes, big endian

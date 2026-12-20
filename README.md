@@ -376,7 +376,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | M6A accepted; M6B accounting/index primitives pending review |
+| M6 — Memory management | M6A and M6B accepted. M6C versioned structural codec pending review and CI |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

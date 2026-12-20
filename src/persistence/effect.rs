@@ -1,9 +1,10 @@
 use std::io::{Cursor, Write};
 
-use super::{CodecError, MAX_PAYLOAD_BYTES};
+use super::{CodecError, Format, MAX_PAYLOAD_BYTES};
 
 pub(crate) const MAX_BULK: usize = 1024 * 1024;
 const MAX_KEYS: usize = 63;
+const MAX_VICTIMS: usize = 16;
 
 /// Canonical effects, with keys and values borrowed from the caller or
 /// record buffer. DEL retains first-occurrence order.
@@ -30,11 +31,32 @@ impl std::fmt::Debug for Effect<'_> {
     }
 }
 
+/// Structural effects accepted by an explicitly selected AOF format.
+#[derive(PartialEq, Eq)]
+pub enum VersionedEffect<'a> {
+    Legacy(Effect<'a>),
+    EvictSet {
+        victims: Vec<&'a [u8]>,
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+}
+
+impl std::fmt::Debug for VersionedEffect<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(effect) => effect.fmt(f),
+            Self::EvictSet { .. } => f.write_str("EVICTSET"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Shape {
     Set,
     Del(usize),
     Expire,
+    EvictSet(usize),
 }
 
 impl Shape {
@@ -43,6 +65,7 @@ impl Shape {
             Self::Set => b"SET",
             Self::Del(_) => b"DEL",
             Self::Expire => b"PEXPIREAT",
+            Self::EvictSet(_) => b"EVICTSET",
         }
     }
 
@@ -50,6 +73,7 @@ impl Shape {
         match self {
             Self::Set | Self::Expire => 2,
             Self::Del(count) => count,
+            Self::EvictSet(victims) => victims + 2,
         }
     }
 
@@ -90,8 +114,17 @@ fn validate_deadline(deadline: i64, time: u64) -> Result<(), CodecError> {
     }
 }
 
+enum EncodingEffect<'e, 'a> {
+    Legacy(&'e Effect<'a>),
+    EvictSet {
+        victims: &'e [&'a [u8]],
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+}
+
 pub(super) struct Encoding<'e, 'a> {
-    effect: &'e Effect<'a>,
+    effect: EncodingEffect<'e, 'a>,
     shape: Shape,
     len: usize,
 }
@@ -109,17 +142,17 @@ impl Encoding<'_, '_> {
             bytes.extend_from_slice(value);
             bytes.extend_from_slice(b"\r\n");
         };
-        match self.effect {
-            Effect::Set { key, value } => {
+        match &self.effect {
+            EncodingEffect::Legacy(Effect::Set { key, value }) => {
                 bulk(key);
                 bulk(value);
             }
-            Effect::Del(keys) => {
+            EncodingEffect::Legacy(Effect::Del(keys)) => {
                 for key in keys {
                     bulk(key);
                 }
             }
-            Effect::PexpireAt { key, deadline } => {
+            EncodingEffect::Legacy(Effect::PexpireAt { key, deadline }) => {
                 bulk(key);
                 // Write the decimal directly into bounded stack storage.
                 let mut number = [0; 19];
@@ -127,6 +160,17 @@ impl Encoding<'_, '_> {
                 write!(cursor, "{deadline}").expect("validated deadline");
                 let n = cursor.position() as usize;
                 bulk(&number[..n]);
+            }
+            EncodingEffect::EvictSet {
+                victims,
+                key,
+                value,
+            } => {
+                for victim in *victims {
+                    bulk(victim);
+                }
+                bulk(key);
+                bulk(value);
             }
         }
     }
@@ -192,11 +236,64 @@ pub(super) fn encoding<'e, 'a>(
             add((*deadline as u64).ilog10() as usize + 1)?;
         }
     }
-    Ok(Encoding { effect, shape, len })
+    Ok(Encoding {
+        effect: EncodingEffect::Legacy(effect),
+        shape,
+        len,
+    })
+}
+
+pub(super) fn encoding_versioned<'e, 'a>(
+    format: Format,
+    effect: &'e VersionedEffect<'a>,
+    time: u64,
+) -> Result<Encoding<'e, 'a>, CodecError> {
+    match effect {
+        VersionedEffect::Legacy(effect) => encoding(effect, time),
+        VersionedEffect::EvictSet {
+            victims,
+            key,
+            value,
+        } => {
+            if format != Format::V2 || !(1..=MAX_VICTIMS).contains(&victims.len()) {
+                return Err(CodecError::Effect);
+            }
+            let shape = Shape::EvictSet(victims.len());
+            let mut len = shape.prefix(&mut [0; 32]).len();
+            for (i, victim) in victims.iter().enumerate() {
+                len = with_bulk(len, victim.len())?;
+                if victim == key || victims[..i].contains(victim) {
+                    return Err(CodecError::Effect);
+                }
+            }
+            len = with_bulk(len, key.len())?;
+            len = with_bulk(len, value.len())?;
+            Ok(Encoding {
+                effect: EncodingEffect::EvictSet {
+                    victims,
+                    key,
+                    value,
+                },
+                shape,
+                len,
+            })
+        }
+    }
 }
 
 pub fn encode_effect(effect: &Effect<'_>, time: u64) -> Result<Vec<u8>, CodecError> {
-    let encoded = encoding(effect, time)?;
+    encode_payload(encoding(effect, time)?)
+}
+
+pub fn encode_effect_versioned(
+    format: Format,
+    effect: &VersionedEffect<'_>,
+    time: u64,
+) -> Result<Vec<u8>, CodecError> {
+    encode_payload(encoding_versioned(format, effect, time)?)
+}
+
+fn encode_payload(encoded: Encoding<'_, '_>) -> Result<Vec<u8>, CodecError> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(encoded.len())
@@ -278,11 +375,14 @@ fn suffix_fits(
         n => {
             // Sums of two or more ordinary bulk sizes fill a continuous
             // interval: the first digit band is wider than each one-byte
-            // gap, and adjacent bands overlap after addition. DEL permits
-            // at most one empty key. Even one-byte keys have 256 choices,
-            // more than the maximum number of distinct keys in a batch.
+            // gap, and adjacent bands overlap after addition. DEL and
+            // EVICTSET permit at most one empty key. Even one-byte keys
+            // have 256 choices, more than either shape's key count.
             let min = if matches!(shape, Shape::Del(_)) {
                 n * bulk_size(1) - usize::from(!empty_used)
+            } else if matches!(shape, Shape::EvictSet(_)) {
+                // One unrestricted value and n-1 distinct keys remain.
+                (n - 1) * bulk_size(1) + bulk_size(0) - usize::from(!empty_used)
             } else {
                 n * bulk_size(0)
             };
@@ -358,21 +458,23 @@ fn parse_args<'a>(
     mut input: &'a [u8],
     mut budget: usize,
     time: u64,
-) -> Result<Option<Effect<'a>>, CodecError> {
+) -> Result<Option<VersionedEffect<'a>>, CodecError> {
     let mut args: [&[u8]; MAX_KEYS] = [&[]; MAX_KEYS];
     let mut used_empty = false;
     let count = shape.args();
     for i in 0..count {
         let remaining = count - i - 1;
         let deadline = matches!(shape, Shape::Expire) && remaining == 0;
-        let distinct = matches!(shape, Shape::Del(_));
+        let distinct = matches!(shape, Shape::Del(_))
+            || (matches!(shape, Shape::EvictSet(_)) && remaining > 0);
         let possible = |lo: usize, hi: usize| {
             if deadline {
                 return (lo.max(1)..=hi.min(19))
                     .any(|n| bulk_size(n) == budget && deadline_possible(b"", n, time));
             }
-            // Split zero from nonzero for DEL, so the suffix cannot spend
-            // an empty key twice. Both intervals lie in one decimal band.
+            // Split zero from nonzero for distinct keys so the suffix
+            // cannot spend an empty key twice. Both intervals lie in one
+            // decimal band.
             (lo == 0
                 && !(distinct && used_empty)
                 && length_fits(
@@ -421,7 +523,7 @@ fn parse_args<'a>(
     if budget != 0 || !input.is_empty() {
         return Err(CodecError::Effect);
     }
-    Ok(Some(match shape {
+    let effect = match shape {
         Shape::Set => Effect::Set {
             key: args[0],
             value: args[1],
@@ -433,6 +535,18 @@ fn parse_args<'a>(
             keys.extend_from_slice(&args[..n]);
             Effect::Del(keys)
         }
+        Shape::EvictSet(n) => {
+            let mut victims = Vec::new();
+            victims
+                .try_reserve_exact(n)
+                .map_err(|_| CodecError::Allocation)?;
+            victims.extend_from_slice(&args[..n]);
+            return Ok(Some(VersionedEffect::EvictSet {
+                victims,
+                key: args[n],
+                value: args[n + 1],
+            }));
+        }
         Shape::Expire => {
             let (d, _) = decimal_range(args[1], args[1].len()).ok_or(CodecError::Timestamp)?;
             Effect::PexpireAt {
@@ -440,22 +554,29 @@ fn parse_args<'a>(
                 deadline: i64::try_from(d).map_err(|_| CodecError::Timestamp)?,
             }
         }
-    }))
+    };
+    Ok(Some(VersionedEffect::Legacy(effect)))
 }
 
 /// Validate all available bytes against the canonical grammar and the
 /// exact enclosing payload length. None means a possible proper prefix.
-pub(super) fn inspect_payload(
+pub(super) fn inspect_payload_versioned(
+    format: Format,
     input: &[u8],
     declared: usize,
     time: u64,
-) -> Result<Option<Effect<'_>>, CodecError> {
+) -> Result<Option<VersionedEffect<'_>>, CodecError> {
     if !(1..=MAX_PAYLOAD_BYTES).contains(&declared) || input.len() > declared {
         return Err(CodecError::Length);
     }
     let shapes = [Shape::Set, Shape::Expire]
         .into_iter()
-        .chain((1..=MAX_KEYS).map(Shape::Del));
+        .chain((1..=MAX_KEYS).map(Shape::Del))
+        .chain(
+            (1..=MAX_VICTIMS)
+                .filter(|_| format == Format::V2)
+                .map(Shape::EvictSet),
+        );
     for shape in shapes {
         let mut fixed = [0; 32];
         let prefix = shape.prefix(&mut fixed);
@@ -473,6 +594,26 @@ pub(super) fn inspect_payload(
         }
     }
     Err(CodecError::Effect)
+}
+
+pub(super) fn inspect_payload(
+    input: &[u8],
+    declared: usize,
+    time: u64,
+) -> Result<Option<Effect<'_>>, CodecError> {
+    match inspect_payload_versioned(Format::V1, input, declared, time)? {
+        Some(VersionedEffect::Legacy(effect)) => Ok(Some(effect)),
+        Some(VersionedEffect::EvictSet { .. }) => Err(CodecError::Effect),
+        None => Ok(None),
+    }
+}
+
+pub fn decode_effect_versioned(
+    format: Format,
+    payload: &[u8],
+    time: u64,
+) -> Result<VersionedEffect<'_>, CodecError> {
+    inspect_payload_versioned(format, payload, payload.len(), time)?.ok_or(CodecError::Effect)
 }
 
 pub fn decode_effect(payload: &[u8], time: u64) -> Result<Effect<'_>, CodecError> {

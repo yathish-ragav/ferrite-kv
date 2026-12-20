@@ -805,3 +805,5 @@ fn incomplete_second_header_cannot_reverse_historical_time() {
         CodecError::Timestamp
     );
 }
+
+mod versioned;

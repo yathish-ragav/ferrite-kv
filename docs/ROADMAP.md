@@ -55,7 +55,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
-| M6 — Memory management | M6A accepted; M6B pending engineering review | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
+| M6 — Memory management | M6A and M6B accepted. M6C pending engineering review and CI | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
@@ -163,8 +163,10 @@ and the [memory management contract](MEMORY.md) define the accepted design
 and [deterministic acceptance matrix](MEMORY.md#deterministic-acceptance-matrix).
 M6A was independently accepted at
 `94492c768c55cdb8bba4e57ca8b5eac5a818b78c` with GitHub Actions #60.
-M6B implements the accounting and index gate and awaits independent
-engineering review.
+M6B passed independent engineering review and GitHub Actions #61 at
+`5c884c67159668798ce7785d816d28bc6aa9f617` with 355 default Rust tests.
+M6C implements the versioned structural codec and awaits independent
+engineering review and CI.
 M6B–M6F each require separate authorization after acceptance of the preceding
 increment, scoped diff, repository checks, recorded evidence, independent
 engineering review and green CI for the reviewed revision.
