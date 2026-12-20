@@ -68,6 +68,16 @@ fn broadcast_and_subnet_identifiers_are_excluded() {
 }
 
 #[test]
+fn subnet_identifier_on_another_interface_is_rejected() {
+    let assigned = v4("10.1.2.4:0", "255.255.255.0:0", "10.1.2.255:0");
+    let mut other = v4("10.1.2.5:0", "255.255.255.252:0", "10.1.2.7:0");
+    check("10.1.2.4", vec![assigned.clone()], true);
+    check("10.1.2.4", vec![assigned.clone(), other.clone()], false);
+    other.flags.remove(Flags::IFF_UP);
+    check("10.1.2.4", vec![other, assigned], false);
+}
+
+#[test]
 fn malformed_broadcast_and_mask_evidence_fails_closed() {
     for mask in [None, Some(sock("255.0.255.0:0")), Some(sock("[::]:0"))] {
         let mut entry = host();

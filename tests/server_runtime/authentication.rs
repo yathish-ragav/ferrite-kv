@@ -527,6 +527,41 @@ fn disabled_mode_auth_and_quit_on_every_backend() {
     }
 }
 
+#[test]
+fn ipv6_loopback_preserves_authentication_and_listener_identity_on_every_backend() {
+    let password = PasswordFile::new();
+    for policy in [None, Some("always"), Some("everysec"), Some("never")] {
+        for required in [false, true] {
+            let db = policy.map(|_| Database::new());
+            let mut service = server(
+                required.then_some(&password),
+                db.as_ref().zip(policy),
+                "initialize",
+                |cmd| {
+                    cmd.env("FERRITE_BIND_ADDR", "[::1]:0");
+                },
+            );
+            let address = ready(&mut service);
+            assert_eq!(address.ip(), std::net::Ipv6Addr::LOCALHOST);
+            assert_ne!(address.port(), 0);
+            let mut socket = connect(address);
+            if required {
+                exchange(&mut socket, PING, NOAUTH);
+                exchange(&mut socket, &auth(&SECRET), OK);
+            }
+            exchange(&mut socket, PING, PONG);
+            exchange(&mut socket, &request(&[b"QUIT"]), OK);
+            closed(&mut socket);
+            exchange(
+                &mut connect(address),
+                PING,
+                if required { NOAUTH } else { PONG },
+            );
+            stop(service);
+        }
+    }
+}
+
 fn snapshot(db: &Database) -> Vec<(std::ffi::OsString, u64, u64, Vec<u8>)> {
     let mut files: Vec<_> = fs::read_dir(&db.0)
         .unwrap()
@@ -548,69 +583,67 @@ fn snapshot(db: &Database) -> Vec<(std::ffi::OsString, u64, u64, Vec<u8>)> {
 #[test]
 fn invalid_security_has_no_persistent_startup_effects() {
     let password = PasswordFile::new();
-    let db = Database::new();
-    for mode in ["initialize", "reopen"] {
-        if mode == "reopen" {
-            let mut service = server(Some(&password), Some((&db, "always")), "initialize", |_| {});
-            let mut socket = connect(ready(&mut service));
-            exchange(
-                &mut socket,
-                &[auth(&SECRET), request(&[b"SET", b"k", b"v"])].concat(),
-                &[OK, OK].concat(),
-            );
-            stop(service);
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(db.0.join("data.meta.tmp"))
-                .unwrap()
-                .write_all(b"stale")
-                .unwrap();
-        }
-        let before = snapshot(&db);
-        for value in [
-            OsStr::new(""),
-            OsStr::new("relative"),
-            OsStr::new("/nonexistent/private-path-sentinel"),
-        ] {
-            rejected(server(None, Some((&db, "never")), mode, |cmd| {
-                cmd.env("FERRITE_PASSWORD_FILE", value);
-            }));
-            assert!(snapshot(&db) == before, "invalid path changed database");
-        }
-        for (name, value) in [
-            ("FERRITE_PASSWORD", OsStr::new("")),
-            ("FERRITE_PASSWORD", OsStr::from_bytes(b"\xff")),
-            ("FERRITE_ALLOW_EXTERNAL", OsStr::new("")),
-            ("FERRITE_ALLOW_EXTERNAL", OsStr::new("0")),
-            ("FERRITE_ALLOW_EXTERNAL", OsStr::new("1")),
-            ("FERRITE_ALLOW_EXTERNAL", OsStr::from_bytes(b"\xff")),
-        ] {
-            rejected(server(
-                Some(&password),
-                Some((&db, "everysec")),
-                mode,
-                |cmd| {
+    for policy in ["always", "everysec", "never"] {
+        let db = Database::new();
+        for mode in ["initialize", "reopen"] {
+            if mode == "reopen" {
+                let mut service =
+                    server(Some(&password), Some((&db, policy)), "initialize", |_| {});
+                let mut socket = connect(ready(&mut service));
+                exchange(
+                    &mut socket,
+                    &[auth(&SECRET), request(&[b"SET", b"k", b"v"])].concat(),
+                    &[OK, OK].concat(),
+                );
+                stop(service);
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(db.0.join("data.meta.tmp"))
+                    .unwrap()
+                    .write_all(b"stale")
+                    .unwrap();
+            }
+            let before = snapshot(&db);
+            for value in [
+                OsStr::new(""),
+                OsStr::new("relative"),
+                OsStr::new("/nonexistent/private-path-sentinel"),
+            ] {
+                rejected(server(None, Some((&db, policy)), mode, |cmd| {
+                    cmd.env("FERRITE_PASSWORD_FILE", value);
+                }));
+                assert!(snapshot(&db) == before, "invalid path changed database");
+            }
+            for (name, value) in [
+                ("FERRITE_PASSWORD", OsStr::new("")),
+                ("FERRITE_PASSWORD", OsStr::from_bytes(b"\xff")),
+                ("FERRITE_ALLOW_EXTERNAL", OsStr::new("")),
+                ("FERRITE_ALLOW_EXTERNAL", OsStr::new("0")),
+                ("FERRITE_ALLOW_EXTERNAL", OsStr::new("1")),
+                ("FERRITE_ALLOW_EXTERNAL", OsStr::from_bytes(b"\xff")),
+            ] {
+                rejected(server(Some(&password), Some((&db, policy)), mode, |cmd| {
                     cmd.env(name, value);
-                },
-            ));
-            assert!(
-                snapshot(&db) == before,
-                "forbidden override changed database"
-            );
-        }
-        fs::set_permissions(&password.path, fs::Permissions::from_mode(0o644)).unwrap();
-        rejected(server(Some(&password), Some((&db, "always")), mode, |_| {}));
-        fs::set_permissions(&password.path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(snapshot(&db) == before, "unsafe file changed database");
+                }));
+                assert!(
+                    snapshot(&db) == before,
+                    "forbidden override changed database"
+                );
+            }
+            fs::set_permissions(&password.path, fs::Permissions::from_mode(0o644)).unwrap();
+            rejected(server(Some(&password), Some((&db, policy)), mode, |_| {}));
+            fs::set_permissions(&password.path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(snapshot(&db) == before, "unsafe file changed database");
 
-        // Place the file path under the configured AOF directory; even a
-        // missing entry must fail before recovery or initialization.
-        rejected(server(None, Some((&db, "always")), mode, |cmd| {
-            cmd.env("FERRITE_PASSWORD_FILE", db.0.join("password"));
-        }));
-        assert!(snapshot(&db) == before, "overlap changed database");
+            // Place the file path under the configured AOF directory; even a
+            // missing entry must fail before recovery or initialization.
+            rejected(server(None, Some((&db, policy)), mode, |cmd| {
+                cmd.env("FERRITE_PASSWORD_FILE", db.0.join("password"));
+            }));
+            assert!(snapshot(&db) == before, "overlap changed database");
+        }
     }
 }
 

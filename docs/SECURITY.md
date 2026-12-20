@@ -4,13 +4,14 @@
 M5B loopback authentication accepted at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
 with CI #53 and 321 passing default Rust tests. M5C operational metadata
 accepted at `30dc1522a50430e9865f87e8571fb484c92c586a` with CI #54 and
-326 default Rust tests.** M5D design and dependency proposal approved,
-implementation pending independent engineering review and CI. This document retains the accepted normative M5 contract.
+326 default Rust tests. M5D accepted at `7bf3088380cde76dde99f31872c8a5d8f9155bf9`
+with CI #55 and 342 default Rust tests.** [M5E integrated verification](milestones/M5-ACCEPTANCE.md)
+passed locally with 344 default Rust tests and awaits independent engineering
+review and CI. This document retains the normative M5 contract.
 [ADR-007](adr/007-authentication-and-authorization.md) explains the choices.
 [M5 gates](ROADMAP.md#m5-security-gates) require separate approval for later
-increments. M5B implements AUTH, QUIT and the credential-file policy below.
-The accepted M4 binary provides no protection from a password setting.
-M5D acceptance and M5E integrated verification remain separately gated.
+increments. The accepted M4 binary provides no protection from a password
+setting.
 
 ## Accepted M4 behavior
 
@@ -189,10 +190,9 @@ records as fallible even where ownership is trusted.
 
 ## Proposed M5 contract
 
-The M5A design and M5B startup, framing, authorization, AUTH and QUIT
-implementation are accepted. M5C implements the operational metadata section
-below. Later-gated provisions remain the design contract for their respective
-increments.
+M5A through M5D are accepted, including startup security, framing,
+authorization, AUTH, QUIT, operational metadata and restricted exposure.
+This contract governs the integrated M5E review.
 
 The requirements below apply to the executable and its secure serving
 path. With the password disabled, retain the nine existing commands,
@@ -279,8 +279,8 @@ out of shell history, process arguments, application data and diagnostics.
 ### Binding policy
 
 M5B and M5C kept all server listeners loopback-only and rejected the exposure
-switch. M5D implements the independently approved executable policy below,
-pending engineering acceptance. Continue accepting numeric socket addresses only.
+switch. M5D implements the accepted executable policy below. Continue
+accepting numeric socket addresses only.
 Treat the IP family literally. Loopback means IPv4 127/8 or IPv6 `::1`.
 
 | Requested address | `FERRITE_ALLOW_EXTERNAL` | Password file | Result |
@@ -343,8 +343,9 @@ or noncontiguous candidate masks, conflicting broadcast and point-to-point
 flags and missing same-family point-to-point destinations. A destination
 is never assignment evidence. Check explicit IPv4 broadcasts and calculated
 broadcasts across broadcast-capable interfaces, including down interfaces.
-Reject a matching subnet identifier on broadcast subnets through /30. For
-/31 and /32 exclude explicit broadcasts without inventing a calculated one.
+Reject a matching subnet identifier on any IPv4 broadcast subnet through /30,
+including a subnet on another interface. For /31 and /32 exclude explicit
+broadcasts without inventing a calculated one.
 Missing or malformed broadcast evidence fails closed. Reject enumeration
 failures and nonzero scope on matching IPv6 assignments.
 
@@ -807,16 +808,24 @@ security test run failed because of restricted socket operations and mapped
 filesystem ownership. The authorized run on the real ext4 filesystem and
 loopback sockets passed. Archive and feature verification is recorded in the
 [dependency decision](#m5d-dependency-decision). No external address was bound,
-network settings changed or performance work performed. Independent M5D
-engineering review and CI remain pending.
+network settings changed or performance work performed. M5D passed independent
+engineering review and CI #55 at `7bf3088380cde76dde99f31872c8a5d8f9155bf9`.
+
+### M5E integrated verification
+
+The [M5 acceptance record](milestones/M5-ACCEPTANCE.md) reconciles S1–S14
+with the integrated suite, identifies the tested release and redacted evidence,
+and records the two additional regressions and expanded startup checks.
+Independent acceptance and CI for the M5E working tree remain pending.
 
 ## Deterministic regression matrix
 
 This matrix governs M5 acceptance. M5B implements applicable S1–S11,
 loopback-only S13 and the AUTH/QUIT part of S14. M5C adds metadata coverage
 for S3, S5–S8, S10–S12 and relevant S14 client fixtures. M5D implements
-full S13 and retains applicable S1–S3 and S9–S11 coverage. M5E remains gated. Use fixed synthetic fixtures,
-controlled monotonic and storage clocks, manual polls, paused owners,
+full S13 and retains applicable S1–S3 and S9–S11 coverage. M5E repeats
+the integrated matrix and remains subject to independent acceptance.
+Use fixed synthetic fixtures, controlled monotonic and storage clocks, manual polls, paused owners,
 barriers and bounded waits. Use real ephemeral loopback TCP sockets
 for network integration and private supported ext4 fixtures for AOF.
 No sleeps to infer ordering. Exercise the applicable wire and lifecycle

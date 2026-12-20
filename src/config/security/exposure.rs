@@ -72,9 +72,7 @@ fn validate_snapshot(
             let network = u32::from(address) & u32::from(mask);
             let directed = network | !u32::from(mask);
             if target == explicit
-                || (length <= 30
-                    && (u32::from(target) == directed
-                        || (target == address && u32::from(target) == network)))
+                || (length <= 30 && (u32::from(target) == directed || u32::from(target) == network))
             {
                 return Err(INVALID);
             }

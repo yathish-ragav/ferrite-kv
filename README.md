@@ -14,11 +14,13 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
 accepted. ENG-001 is closed within the accepted persistence contract.
-M5A through M5C are accepted (CI #54, 326 default Rust tests at
-`30dc1522a50430e9865f87e8571fb484c92c586a`). M5D restricted exposure is
-implemented pending independent engineering review and CI. The server defaults
-to loopback with optional per-connection authentication on GNU/Linux. It defaults to in-memory operation and loses all data
-on exit unless explicitly configured for persistence.
+M5A through M5D are accepted (CI #55, 342 default Rust tests at
+`7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
+[M5E integrated verification](docs/milestones/M5-ACCEPTANCE.md) passed locally
+with 344 default Rust tests and awaits independent engineering review and CI.
+The server defaults to loopback with optional per-connection authentication
+on GNU/Linux. It defaults to in-memory operation and loses all data on exit
+unless explicitly configured for persistence.
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
 [Roadmap](docs/ROADMAP.md) · [Security](docs/SECURITY.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
@@ -66,7 +68,7 @@ a response in progress can be truncated.
 | Protocol | Bounded RESP2 arrays of bulk strings; binary-safe commands and values; fragmented and coalesced frames |
 | Networking | Tokio multi-thread runtime, bounded connection admission, ordered pipelining, TCP backpressure and TCP_NODELAY |
 | Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH, QUIT, INFO, COMMAND and CONFIG GET |
-| Security | Loopback-only, opt-in private credential file, bounded login attempts and monotonic deadline (M5B accepted) |
+| Security | Loopback by default, opt-in private credential file, bounded login attempts and monotonic deadline, restricted authenticated external opt-in |
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
 | Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
@@ -190,8 +192,8 @@ For restricted external binding on GNU/Linux, set `FERRITE_ALLOW_EXTERNAL=1`,
 a valid `FERRITE_PASSWORD_FILE`, and an explicit assigned unicast address in
 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7` with a nonzero
 port. Leave the exposure switch absent on loopback. The server rejects
-wildcards, scoped external IPv6, mapped addresses, broadcasts and ambiguous
-assignments. Interface checks take snapshots before owner startup, after bind
+wildcards, scoped external IPv6, mapped addresses, broadcasts, broadcast-subnet
+identifiers and ambiguous assignments. Interface checks take snapshots before owner startup, after bind
 and before accepting. Read the [binding policy](docs/SECURITY.md#binding-policy)
 before enabling the switch. External deployment has not been qualified.
 
@@ -372,7 +374,7 @@ embedding the library or changing network limits.
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
-| M5 — Security | M5A–M5C accepted. M5D implemented pending review. M5E planned |
+| M5 — Security | M5A–M5D accepted. [M5E locally verified, pending independent acceptance](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |

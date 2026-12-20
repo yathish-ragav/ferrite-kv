@@ -4,7 +4,9 @@
 with CI #52. **M5B accepted** at `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab`
 with CI #53 and 321 tests. **M5C accepted** at
 `30dc1522a50430e9865f87e8571fb484c92c586a` with CI #54 and 326 tests.
-M5D design and dependency proposal approved. Implementation awaits independent
+**M5D accepted** at `7bf3088380cde76dde99f31872c8a5d8f9155bf9` with CI #55
+and 342 tests. [M5E integrated verification](../milestones/M5-ACCEPTANCE.md)
+passed locally with 344 default Rust tests and awaits independent engineering
 review and CI. The [security contract](../SECURITY.md) defines the wire behavior,
 limits, operator obligations and tests. The
 [roadmap](../ROADMAP.md#m5-security-gates) separates approval of the design
@@ -79,7 +81,10 @@ stream endpoints. No raw socket or callback injection API is exposed by
 `BoundListener`. Preflight or actual-address failure exits without accepting;
 a started owner is drained and joined, retaining valid recovered files.
 The [approved dependency decision](../SECURITY.md#m5d-dependency-decision)
-uses safe nix interface enumeration on GNU/Linux. Interface snapshots leave
+uses safe nix interface enumeration on GNU/Linux. Across IPv4 broadcast-capable
+interfaces, including down interfaces, it excludes explicit broadcasts and,
+through /30, calculated broadcasts and subnet identifiers. M5E closes a gap when an address assigned on one
+interface is the subnet identifier on another. Interface snapshots leave
 routing, firewall, plaintext transport and distributed guessing risks with the
 operator. No external deployment has been qualified.
 
