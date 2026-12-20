@@ -18,6 +18,8 @@ identify verified implementations, not production releases:
   — `7a0fafbaf546cdca7d5f881565f1068166f464aa`.
 - [M4 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m4-functional-baseline)
   — `4f33febbbb1bde732079d49848c3adeb872bc8f4`.
+- [M5 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m5-functional-baseline)
+  — `4a3c151dfcdab0a197749800f52c2138bb9acdf6`.
 
 The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
 [M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
@@ -36,9 +38,9 @@ tests. M5C passed independent engineering review and CI #54 at
 `30dc1522a50430e9865f87e8571fb484c92c586a` with 326 default Rust tests.
 M5D is accepted at `7bf3088380cde76dde99f31872c8a5d8f9155bf9` with
 [CI #55](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50522708522)
-and 342 default Rust tests. [M5E](milestones/M5-ACCEPTANCE.md) passed local
-integrated verification with 344 default Rust tests and awaits independent
-engineering review and CI. External deployment remains unqualified.
+and 342 default Rust tests. [M5E](milestones/M5-ACCEPTANCE.md) passed independent engineering
+review and [CI #56](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50593481906) at `4a3c151dfcdab0a197749800f52c2138bb9acdf6` with 344 default Rust tests.
+M5 is functionally accepted. External deployment remains unqualified.
 
 ## Milestones and acceptance gates
 
@@ -52,7 +54,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
-| M5 — Security | [M5D accepted, M5E locally verified pending acceptance](#m5-security-gates) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
+| M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
@@ -127,7 +129,7 @@ file growth, disk exhaustion and operational limitations in the design.
 
 The [security contract](SECURITY.md#proposed-m5-contract) and
 [ADR-007](adr/007-authentication-and-authorization.md) were accepted in M5A.
-M5A was design only. M5B through M5D are accepted. M5E local evidence is
+M5A was design only. M5B through M5E are accepted. Integrated evidence is
 recorded in the [acceptance record](milestones/M5-ACCEPTANCE.md).
 **M5B through M5E each require separate authorization**
 after acceptance of the preceding increment. Each gate requires a scoped

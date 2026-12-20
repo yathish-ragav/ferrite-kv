@@ -6,8 +6,8 @@ with CI #53 and 321 passing default Rust tests. M5C operational metadata
 accepted at `30dc1522a50430e9865f87e8571fb484c92c586a` with CI #54 and
 326 default Rust tests. M5D accepted at `7bf3088380cde76dde99f31872c8a5d8f9155bf9`
 with CI #55 and 342 default Rust tests.** [M5E integrated verification](milestones/M5-ACCEPTANCE.md)
-passed locally with 344 default Rust tests and awaits independent engineering
-review and CI. This document retains the normative M5 contract.
+passed independent engineering review and CI #56 with 344 default Rust tests.
+M5 is functionally accepted. This document retains the normative M5 contract.
 [ADR-007](adr/007-authentication-and-authorization.md) explains the choices.
 [M5 gates](ROADMAP.md#m5-security-gates) require separate approval for later
 increments. The accepted M4 binary provides no protection from a password
@@ -192,7 +192,7 @@ records as fallible even where ownership is trusted.
 
 M5A through M5D are accepted, including startup security, framing,
 authorization, AUTH, QUIT, operational metadata and restricted exposure.
-This contract governs the integrated M5E review.
+This contract governs the accepted M5 implementation.
 
 The requirements below apply to the executable and its secure serving
 path. With the password disabled, retain the nine existing commands,
@@ -816,7 +816,8 @@ engineering review and CI #55 at `7bf3088380cde76dde99f31872c8a5d8f9155bf9`.
 The [M5 acceptance record](milestones/M5-ACCEPTANCE.md) reconciles S1–S14
 with the integrated suite, identifies the tested release and redacted evidence,
 and records the two additional regressions and expanded startup checks.
-Independent acceptance and CI for the M5E working tree remain pending.
+M5E passed independent engineering review and [CI #56](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50593481906)
+at `4a3c151dfcdab0a197749800f52c2138bb9acdf6`.
 
 ## Deterministic regression matrix
 
@@ -824,7 +825,7 @@ This matrix governs M5 acceptance. M5B implements applicable S1–S11,
 loopback-only S13 and the AUTH/QUIT part of S14. M5C adds metadata coverage
 for S3, S5–S8, S10–S12 and relevant S14 client fixtures. M5D implements
 full S13 and retains applicable S1–S3 and S9–S11 coverage. M5E repeats
-the integrated matrix and remains subject to independent acceptance.
+the integrated matrix and passed independent engineering acceptance.
 Use fixed synthetic fixtures, controlled monotonic and storage clocks, manual polls, paused owners,
 barriers and bounded waits. Use real ephemeral loopback TCP sockets
 for network integration and private supported ext4 fixtures for AOF.

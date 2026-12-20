@@ -1,8 +1,10 @@
 # M5 security — integrated verification
 
-**M5E local verification passed on 2026-12-20. Independent engineering
-review, green CI for the reviewed revision and functional acceptance remain
-pending.** This record reconciles [S1–S14](../SECURITY.md#deterministic-regression-matrix)
+**M5 is functionally accepted.** M5E passed independent engineering review
+and [CI #56](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50593481906) at revision
+`4a3c151dfcdab0a197749800f52c2138bb9acdf6`, identified by the
+`m5-functional-baseline` tag. This acceptance establishes neither production
+readiness nor external deployment qualification. This record reconciles [S1–S14](../SECURITY.md#deterministic-regression-matrix)
 with the integrated implementation and [ADR-007](../adr/007-authentication-and-authorization.md).
 External deployment remains unqualified. M2–M4 retain their functional
 acceptance, ENG-001 remains closed within M4 scope, and EXP-002 retains its
@@ -26,6 +28,7 @@ SHA returned completed/success, [CI run #55](https://github.com/yathish-ragav/fe
 | M5B, CI #53 | `c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab` |
 | M5C, CI #54 | `30dc1522a50430e9865f87e8571fb484c92c586a` |
 | M5D, CI #55 | `7bf3088380cde76dde99f31872c8a5d8f9155bf9` |
+| M5E, CI #56 | `4a3c151dfcdab0a197749800f52c2138bb9acdf6` |
 
 The M2, M3 and M4 tag objects respectively are
 `c6b87ac3174a25cb0c3472dee6dfd4ee62242211`,
@@ -281,7 +284,6 @@ source-to-binary attestation.
   dependency behavior limitations. M7 reliability and M8 research work remain
   separately gated. No production-readiness evidence is established.
 
-M5E stops at independent engineering review, followed by CI and functional
-acceptance of the reviewed revision. No staging, commit, push, merge or tag
-was performed. M6 implementation and any research qualification, timed
+M5 functional acceptance is complete. Further implementation requires
+separate milestone authorization. M6 implementation and any research qualification, timed
 benchmark or readiness rehearsal remain outside this increment.

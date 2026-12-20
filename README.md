@@ -16,8 +16,8 @@ M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
 accepted. ENG-001 is closed within the accepted persistence contract.
 M5A through M5D are accepted (CI #55, 342 default Rust tests at
 `7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
-[M5E integrated verification](docs/milestones/M5-ACCEPTANCE.md) passed locally
-with 344 default Rust tests and awaits independent engineering review and CI.
+[M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
+M5E passed independent engineering review and CI #56 with 344 default Rust tests.
 The server defaults to loopback with optional per-connection authentication
 on GNU/Linux. It defaults to in-memory operation and loses all data on exit
 unless explicitly configured for persistence.
@@ -374,7 +374,7 @@ embedding the library or changing network limits.
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
-| M5 — Security | M5A–M5D accepted. [M5E locally verified, pending independent acceptance](docs/milestones/M5-ACCEPTANCE.md) |
+| M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
