@@ -182,7 +182,8 @@ performance ranking. Preserve the frozen M2 baseline and historical FAIL
 evidence; do not replace these with measurements from later production
 revisions. See the [research obligation and return gates](ROADMAP.md#exp-002-research-obligation)
 and [methodology](../benches/experiments/exp-002-sharding/METHODOLOGY.md).
-[ENG-001](PERSISTENCE.md#open-question-for-adr-006) remains open for M4.
+[ENG-001](PERSISTENCE.md#open-question-for-adr-006) is closed within the M4
+contract, as recorded in [M4 acceptance](milestones/M4-ACCEPTANCE.md).
 
 ## Planned workloads
 

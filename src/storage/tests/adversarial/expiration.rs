@@ -306,3 +306,59 @@ async fn cancelled_expiration_waiters_release_guards_without_touching_the_ring()
     })
     .await;
 }
+
+#[tokio::test]
+async fn m6_final_memory_check_and_cancellation_keep_index_recency_and_deadline() {
+    within(async {
+        for cancel in [false, true] {
+            let clock = Arc::new(super::super::expiration::ManualClock::default());
+            let db = Store::with_clock_and_memory(
+                StorageLimits::default(),
+                ShardCount::new(3).unwrap(),
+                clock,
+                Some(520),
+            )
+            .unwrap();
+            let a = key_on(&db, 0, 0);
+            let b = key_on(&db, 2, 1);
+            for shard in &db.shards {
+                shard.state.lock().await.rebuild_index().unwrap();
+            }
+            db.set(&a, b"a").await.unwrap();
+            db.expire(&a, 1).await.unwrap();
+            let before = db.shards[0].state.lock().await.entries[&a].stamp;
+            let mut writer = Box::pin(db.set(&a, b"aa"));
+            if cancel {
+                let guard = final_wait(&db, 0, writer.as_mut());
+                drop(writer);
+                drop(guard);
+            } else {
+                // Both initial checks fit. The competing SET queues first
+                // and consumes the spare charge before the final check.
+                let mut other = pin!(db.set(&b, b"b"));
+                let gate = db.accounting.try_lock().unwrap();
+                pending(other.as_mut());
+                pending(writer.as_mut());
+                drop(gate);
+                pending(other.as_mut());
+                pending(writer.as_mut());
+                ready(other).unwrap();
+                assert_eq!(
+                    ready(writer.as_mut()),
+                    Err(StorageError::MemoryLimitExceeded)
+                );
+            }
+            let local = db.shards[0].state.lock().await;
+            assert_eq!(local.entries[&a].stamp, before);
+            assert_eq!(local.entries[&a].value, "a");
+            assert_eq!(
+                local.entries[&a].expiration.as_ref().unwrap().deadline,
+                1000
+            );
+            assert!(local.valid_index());
+            drop(local);
+            reconcile(&db, 0, if cancel { (1, 4, 1) } else { (2, 8, 1) }).await;
+        }
+    })
+    .await;
+}

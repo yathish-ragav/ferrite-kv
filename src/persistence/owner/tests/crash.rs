@@ -27,6 +27,7 @@ pub(super) fn pause() -> ! {
 
 pub(super) fn checkpoint(stage: Stage) {
     let Some(target) = TARGET.get() else { return };
+    let target = target.strip_prefix("v2-").unwrap_or(target);
     // Exclude the recovery barrier and idle maintenance releases.
     if !target.starts_with("floor-")
         && !EVENTS.with_borrow(|events| events.contains(&Stage::Append))
@@ -91,9 +92,15 @@ fn launch(tmp: &Temp, target: &str, policy: &str) -> (Process, impl Iterator<Ite
 }
 
 fn serve(target: String) {
+    let composite = target.starts_with("v2-");
     TARGET.set(target).unwrap();
     tracing_subscriber::fmt().with_ansi(false).init();
     let config = ServerConfig {
+        storage_shards: if composite {
+            ShardCount::new(1).unwrap()
+        } else {
+            ShardCount::default()
+        },
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         storage_limits: StorageLimits {
             max_entries: 2,
@@ -101,13 +108,22 @@ fn serve(target: String) {
         },
         ..Default::default()
     };
-    let settings = PersistenceConfig::from_overrides(
+    let mut settings = PersistenceConfig::from_overrides(
         Some("reopen".as_ref()),
         std::env::var_os("FERRITE_TEST_DATABASE").as_deref(),
         std::env::var_os("FERRITE_TEST_POLICY").as_deref(),
     )
     .unwrap()
     .unwrap();
+    if composite {
+        crate::config::configure_memory(
+            Some("259".as_ref()),
+            Some("sampled-lru".as_ref()),
+            Some("2".as_ref()),
+            Some(&mut settings),
+        )
+        .unwrap();
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -134,15 +150,18 @@ fn interrupt_tcp_request(tmp: &Temp, target: &str, policy: &str) {
     client.set_read_timeout(Some(WAIT)).unwrap();
     client.set_write_timeout(Some(WAIT)).unwrap();
     // A rejected SET cannot consume the next sequence or trip the hook.
-    client
-        .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nbig\r\n")
-        .unwrap();
+    let rejected_set: &[u8] = if target.starts_with("v2-") {
+        b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nlarge\r\n"
+    } else {
+        b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nbig\r\n"
+    };
+    client.write_all(rejected_set).unwrap();
     let rejected = b"-ERR storage payload limit exceeded\r\n";
     let mut response = [0; 64];
     client.read_exact(&mut response[..rejected.len()]).unwrap();
     assert_eq!(&response[..rejected.len()], rejected);
     client.write_all(SET).unwrap();
-    if target == "delivered" {
+    if target.strip_prefix("v2-").unwrap_or(target) == "delivered" {
         client.read_exact(&mut response[..5]).unwrap();
         assert_eq!(&response[..5], b"+OK\r\n");
     } else {
@@ -338,5 +357,97 @@ fn read_only_floor_crash_then_rollback_uses_only_installed_metadata() {
             assert_eq!(tmp.metadata().floor, floor);
         }
         eprintln!("SIGKILL {point} recovered_floor={floor}");
+    }
+}
+
+#[test]
+fn composite_tcp_crash_checkpoints_and_independent_suffix_loss() {
+    use crate::persistence::{VersionedEffect, encode_record_versioned};
+    if let Ok(target) = std::env::var(CHILD) {
+        return serve(target);
+    }
+    let options = super::memory::options(Format::V2, true);
+    for (policy, target) in [
+        ("always", "Append"),
+        ("always", "partial"),
+        ("always", "Apply"),
+        ("always", "PartialApply"),
+        ("always", "Applied"),
+        ("always", "AofSync"),
+        ("always", "Release"),
+        ("always", "delivered"),
+        ("everysec", "Release"),
+        ("everysec", "delivered"),
+        ("never", "Release"),
+        ("never", "delivered"),
+    ] {
+        let tmp = Temp::new();
+        let mut db = FileOwner::open_versioned(&tmp.0, Initialize, Always, options).unwrap();
+        db.set(b"a", b"x").unwrap();
+        let previous = db.status().unwrap().0;
+        db.close().unwrap();
+        let prefix = tmp.log();
+        interrupt_tcp_request(&tmp, &format!("v2-{target}"), policy);
+        let meta =
+            Metadata::decode_versioned(Format::V2, &fs::read(tmp.0.join(files::META)).unwrap())
+                .unwrap();
+        let covered = policy == "always" && matches!(target, "Release" | "delivered");
+        assert_eq!(meta.synchronized_sequence, 1 + u64::from(covered));
+        let candidate = encode_record_versioned(
+            Format::V2,
+            2,
+            meta.floor,
+            previous.checksum,
+            &VersionedEffect::EvictSet {
+                victims: vec![b"a"],
+                key: b"b",
+                value: b"\0\xff",
+            },
+        )
+        .unwrap();
+        let count = match target {
+            "Append" => 0,
+            "partial" => 37,
+            _ => candidate.len(),
+        };
+        let survived = [prefix.as_slice(), &candidate[..count]].concat();
+        assert_eq!(tmp.log(), survived, "{policy} {target}");
+        if target == "delivered" {
+            let copy = Temp::new();
+            for name in ["owner.lock", files::META, files::AOF] {
+                fs::copy(tmp.0.join(name), copy.0.join(name)).unwrap();
+            }
+            fs::write(copy.0.join(files::AOF), &prefix).unwrap();
+            let result = FileOwner::open_versioned(&copy.0, Reopen, Never, options);
+            if covered {
+                assert!(result.is_err());
+            } else {
+                let mut db = result.unwrap();
+                assert_eq!(db.get(b"a").unwrap().as_deref(), Some(&b"x"[..]));
+                assert_eq!(db.get(b"b"), Ok(None));
+                db.close().unwrap();
+            }
+        }
+        if target == "partial" {
+            assert!(FileOwner::open_versioned(&tmp.0, Reopen, Never, options).is_err());
+            assert_eq!(tmp.log(), survived);
+            let backup = Temp::new();
+            let review =
+                RepairReview::inspect_versioned(&tmp.0, &backup.0, options, Some(&candidate))
+                    .unwrap();
+            let approved = review.evidence();
+            review.authorize_truncation(approved).unwrap();
+            assert_eq!(fs::read(backup.0.join("original.aof")).unwrap(), survived);
+            assert_eq!(tmp.log(), prefix);
+        }
+        let complete = count == candidate.len();
+        let mut db = FileOwner::open_versioned(&tmp.0, Reopen, Never, options).unwrap();
+        assert_eq!(db.get(b"a").unwrap().is_some(), !complete);
+        assert_eq!(
+            db.get(b"b").unwrap().as_deref(),
+            complete.then_some(&b"\0\xff"[..])
+        );
+        assert_eq!(db.dbsize(), Ok(1));
+        db.close().unwrap();
     }
 }

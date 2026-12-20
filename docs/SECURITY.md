@@ -148,6 +148,32 @@ before store allocation or network binding. Embedders supplying a store
 to the handler must construct it with the intended topology and limits. See
 [response sizing](PROTOCOL.md#tcp-response-limits-eng-010).
 
+#### M6 resource limits
+
+The [M6 contract](MEMORY.md#accounting-model) defines nominal resident
+accounting and an optional inclusive memory ceiling alongside exact entry
+and payload limits. M6B implements the ceiling in storage constructors
+with minimum 256 bytes, preserving the exact entry and payload checks.
+The internally enabled index reserves capacity before insertion; the first
+shared key-handle clone may still allocate under the locked Bytes version. Its estimate includes occupied sampling metadata but
+excludes retained snapshots, spare capacity, temporary preparation and
+allocator overhead. Sampled LRU bounds foreground candidate probes and
+removals, with the same networking and owner queue limits. All new startup
+settings must pass validation after existing security preflight and before
+allocation, AOF startup or bind. Authorized ordinary SET is the only client
+operation that can initiate eviction. Authentication, metadata responses,
+command descriptors and connection-local authorization precedence retain
+the M5 contract. Format selection and replay preserve M4's fail-closed
+behavior. M6D exposes validated sampled LRU for direct library storage
+use and read-only versioned replay. Its canonical SET and composite sizing
+checks enforce the 1 MiB bulk and 2 MiB record payload limits before any
+victim removal. Expected size and capacity failures use static storage
+errors. M6E validates the explicit memory settings after security preflight and
+before backend construction. The executable defaults to noeviction, no
+approximate ceiling and format 1. The [M6F integrated verification](milestones/M6-ACCEPTANCE.md)
+repeats the M5 client fixture and checks authenticated sampled LRU, startup
+precedence and static errors through the existing deterministic suite.
+
 ### Persistence
 
 [Opt-in persistence](PERSISTENCE.md#m4e-runtime-integration) requires

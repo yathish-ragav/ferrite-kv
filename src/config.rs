@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::storage::{ShardCount, StorageError, StorageLimits};
+use crate::persistence::Format;
+use crate::storage::{MemoryPolicy, ShardCount, StorageError, StorageLimits};
 
 mod security;
 pub use security::SecurityPolicy;
@@ -17,6 +18,10 @@ pub struct PersistenceConfig {
     pub(crate) mode: crate::persistence::owner::OpenMode,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) policy: crate::persistence::owner::Durability,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) format: Format,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) memory: MemoryPolicy,
 }
 
 impl PersistenceConfig {
@@ -62,9 +67,61 @@ impl PersistenceConfig {
                 directory: directory.to_owned(),
                 mode,
                 policy,
+                format: Format::V1,
+                memory: MemoryPolicy::default(),
             }))
         }
     }
+}
+
+/// Validate memory overrides after security preflight. The returned policy
+/// is used by memory storage; persistent settings receive the same policy.
+pub fn configure_memory(
+    ceiling: Option<&OsStr>,
+    eviction: Option<&OsStr>,
+    format: Option<&OsStr>,
+    persistence: Option<&mut PersistenceConfig>,
+) -> Result<MemoryPolicy, ConfigError> {
+    let invalid = ConfigError::InvalidMemory;
+    let ceiling = ceiling
+        .map(|raw| {
+            let digits = raw.to_str().ok_or(ConfigError::InvalidMemory)?;
+            if !matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(ConfigError::InvalidMemory);
+            }
+            digits
+                .parse::<usize>()
+                .map_err(|_| ConfigError::InvalidMemory)
+        })
+        .transpose()?;
+    let memory = match eviction {
+        None => MemoryPolicy::noeviction(ceiling),
+        Some(value) if value == "noeviction" => MemoryPolicy::noeviction(ceiling),
+        Some(value) if value == "sampled-lru" => {
+            MemoryPolicy::sampled_lru(ceiling.ok_or(ConfigError::InvalidMemory)?)
+        }
+        _ => return Err(invalid),
+    }
+    .map_err(|_| ConfigError::InvalidMemory)?;
+    let selected = match format {
+        None => Format::V1,
+        Some(value) if value == "1" => Format::V1,
+        Some(value) if value == "2" => Format::V2,
+        _ => return Err(invalid),
+    };
+    if (persistence.is_none() && format.is_some())
+        || (persistence.is_some() && memory.evicts() && selected != Format::V2)
+    {
+        return Err(invalid);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(settings) = persistence {
+        settings.format = selected;
+        settings.memory = memory;
+    }
+    Ok(memory)
 }
 
 /// Runtime configuration for the FerriteKV server.
@@ -119,6 +176,7 @@ pub enum ConfigError {
     InvalidShardCount,
     InvalidPersistence,
     InvalidSecurity,
+    InvalidMemory,
     ZeroMaxConnections,
     MaxConnectionsExceedsSemaphoreLimit,
     ZeroIdleTimeout,
@@ -135,6 +193,7 @@ impl std::fmt::Display for ConfigError {
             Self::NonLoopbackBindAddress => "non-loopback binding is disabled",
             Self::InvalidPersistence => "invalid or unsupported persistence configuration",
             Self::InvalidSecurity => "invalid security configuration",
+            Self::InvalidMemory => "invalid memory or AOF format configuration",
             Self::InvalidShardCount => {
                 "FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros"
             }
@@ -516,5 +575,124 @@ mod tests {
             shutdown_config.validate(),
             Err(ConfigError::ZeroShutdownGracePeriod)
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn memory_overrides_validate_canonical_values_and_combinations() {
+        let parse = |ceiling: Option<&str>, eviction: Option<&str>, format: Option<&str>| {
+            configure_memory(
+                ceiling.map(OsStr::new),
+                eviction.map(OsStr::new),
+                format.map(OsStr::new),
+                None,
+            )
+        };
+        assert_eq!(parse(None, None, None), Ok(MemoryPolicy::default()));
+        for bytes in [
+            "",
+            "0",
+            "255",
+            "0256",
+            "+256",
+            "-256",
+            " 256",
+            "256 ",
+            "256\n",
+            "256B",
+            "２５６",
+            "999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                parse(Some(bytes), None, None),
+                Err(ConfigError::InvalidMemory)
+            );
+        }
+        for policy in ["", "Sampled-lru", "allkeys-lru", "noeviction "] {
+            assert_eq!(
+                parse(Some("256"), Some(policy), None),
+                Err(ConfigError::InvalidMemory)
+            );
+        }
+        assert_eq!(
+            parse(None, Some("sampled-lru"), None),
+            Err(ConfigError::InvalidMemory)
+        );
+        assert_eq!(
+            parse(Some("256"), Some("sampled-lru"), None),
+            MemoryPolicy::sampled_lru(256).map_err(ConfigError::Storage)
+        );
+        assert_eq!(
+            parse(Some(&usize::MAX.to_string()), Some("noeviction"), None),
+            MemoryPolicy::noeviction(Some(usize::MAX)).map_err(ConfigError::Storage)
+        );
+        for format in ["", "1", "2", "3", "02"] {
+            assert_eq!(
+                parse(None, None, Some(format)),
+                Err(ConfigError::InvalidMemory)
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn persistent_memory_requires_explicit_format_two_for_eviction() {
+        for mode in ["initialize", "reopen"] {
+            for format in [None, Some("1"), Some("2"), Some("3"), Some("02"), Some("")] {
+                for eviction in ["noeviction", "sampled-lru"] {
+                    let mut settings = PersistenceConfig::from_overrides(
+                        Some(OsStr::new(mode)),
+                        Some(OsStr::new("/private")),
+                        Some(OsStr::new("always")),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let result = configure_memory(
+                        Some(OsStr::new("256")),
+                        Some(OsStr::new(eviction)),
+                        format.map(OsStr::new),
+                        Some(&mut settings),
+                    );
+                    let valid = if eviction == "sampled-lru" {
+                        format == Some("2")
+                    } else {
+                        matches!(format, None | Some("1" | "2"))
+                    };
+                    assert_eq!(result.is_ok(), valid);
+                    if let Ok(memory) = result {
+                        assert_eq!(
+                            settings.format,
+                            if format == Some("2") {
+                                Format::V2
+                            } else {
+                                Format::V1
+                            }
+                        );
+                        assert_eq!(settings.memory, memory);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_memory_overrides_are_rejected() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = Some(OsStr::from_bytes(b"\xff"));
+        for (ceiling, policy, format) in [
+            (invalid, None, None),
+            (None, invalid, None),
+            (None, None, invalid),
+        ] {
+            assert_eq!(
+                configure_memory(ceiling, policy, format, None),
+                Err(ConfigError::InvalidMemory)
+            );
+        }
     }
 }

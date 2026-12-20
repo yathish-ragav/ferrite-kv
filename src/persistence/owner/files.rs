@@ -7,6 +7,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Component, Path},
+    process,
 };
 
 use nix::{
@@ -21,7 +22,7 @@ use nix::{
 };
 
 use super::{Error, Result, Stage, point, write_all};
-use crate::persistence::{METADATA_BYTES, Metadata, Prologue};
+use crate::persistence::{Format, METADATA_BYTES, Metadata, Prologue};
 
 pub(super) const AOF: &str = "data.aof";
 pub(super) const META: &str = "data.meta";
@@ -152,30 +153,89 @@ fn regular(dir: &File, name: &str, flags: OFlag, create: bool) -> Result<File> {
     Ok(file)
 }
 
-// Keep the lock descriptor last, including on early return and unwind.
+// flock belongs to the open file description, which can briefly survive
+// close in a child spawned by another thread. Only the acquiring process
+// may explicitly unlock it, and only after all dependent descriptors close.
+struct Ownership {
+    file: Option<File>,
+    pid: u32,
+}
+
+impl Ownership {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Error(e) => Error::from(e),
+        })?;
+        Ok(Self {
+            file: Some(file),
+            pid: process::id(),
+        })
+    }
+
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("ownership descriptor")
+    }
+
+    fn check_process(&self) -> Result<()> {
+        if self.pid != process::id() {
+            return Err(Error::Stopped);
+        }
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<()> {
+        self.check_process()?;
+        let file = self.file.take().expect("ownership descriptor");
+        // On unlock failure, close the descriptor and report the error.
+        // A surviving inherited descriptor may retain the lock.
+        file.unlock()?;
+        close(file)?;
+        Ok(())
+    }
+}
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        if self.pid == process::id()
+            && let Some(file) = &self.file
+        {
+            // Drop cannot report unlock errors. Closing the descriptor still
+            // allows the kernel to release the lock when its last reference
+            // disappears. Never unlock from an inheriting process.
+            let _ = file.unlock();
+        }
+    }
+}
+
+// Keep the ownership guard last, including on early return and unwind.
 pub(super) struct Directory {
     pub(super) progress: Option<super::Progress>,
+    pub(super) format: Format,
     dir: File,
-    lock: File,
+    lock: Ownership,
 }
 
 impl Directory {
+    #[cfg(test)]
+    pub(super) fn clone_lock(&self) -> File {
+        self.lock.file().try_clone().unwrap()
+    }
+
     pub(super) fn progress(&self) -> bool {
         self.progress.as_ref().is_some_and(|report| report())
     }
 
-    pub(super) fn acquire(path: &Path, initialize: bool) -> Result<Self> {
+    pub(super) fn acquire(path: &Path, initialize: bool, format: Format) -> Result<Self> {
         let dir = directory(path)?;
         let lock = match regular(&dir, LOCK, OFlag::O_RDWR, false) {
             Err(Error::UnexpectedFiles) if initialize => regular(&dir, LOCK, OFlag::O_RDWR, true)?,
             result => result?,
         };
-        lock.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Error::Busy,
-            TryLockError::Error(e) => Error::from(e),
-        })?;
+        let lock = Ownership::acquire(lock)?;
         let this = Self {
             progress: None,
+            format,
             dir,
             lock,
         };
@@ -194,15 +254,16 @@ impl Directory {
                     return Err(Error::UnexpectedFiles);
                 }
             }
-            this.lock.sync_all()?;
+            this.lock.file().sync_all()?;
             this.dir.sync_all()?;
         }
         Ok(this)
     }
 
     pub(super) fn check(&self) -> Result<()> {
+        self.lock.check_process()?;
         private_dir(&self.dir)?;
-        verify(&self.dir, LOCK, &self.lock)
+        verify(&self.dir, LOCK, self.lock.file())
     }
 
     pub(super) fn open_aof(&self, create: bool) -> Result<File> {
@@ -226,7 +287,7 @@ impl Directory {
             return Err(Error::Extent);
         }
         close(file)?;
-        Ok(Metadata::decode(&bytes)?)
+        Ok(Metadata::decode_versioned(self.format, &bytes)?)
     }
 
     pub(super) fn check_stale(&self) -> Result<bool> {
@@ -251,7 +312,7 @@ impl Directory {
 
     pub(super) fn publish(&self, prior: Option<Metadata>, next: Metadata) -> Result<()> {
         self.check()?;
-        let encoded = next.encode()?;
+        let encoded = next.encode_versioned(self.format)?;
         let mut temp = regular(&self.dir, TEMP, OFlag::O_WRONLY, true)?;
         point(Stage::MetadataWrite)?;
         write_all(&mut temp, &encoded)?;
@@ -297,9 +358,9 @@ impl Directory {
     }
 
     pub(super) fn close(self) -> Result<()> {
+        drop(self.progress);
         close(self.dir)?;
-        close(self.lock)?;
-        Ok(())
+        self.lock.close()
     }
 }
 
@@ -324,14 +385,106 @@ pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
         database_id: random_id()?,
     };
     point(Stage::PrologueWrite)?;
-    write_all(aof, &prologue.encode())?;
+    write_all(aof, &prologue.encode_versioned(dir.format))?;
     dir.progress();
     point(Stage::PrologueSync)?;
     aof.sync_all()?;
     dir.progress();
     point(Stage::PrologueDirectory)?;
     dir.sync()?;
-    let metadata = Metadata::initial(prologue);
+    let metadata = Metadata::initial_versioned(dir.format, prologue);
     dir.publish(None, metadata)?;
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::owner::tests::Temp;
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    // Exercise the release boundary independently of trusted-path traversal.
+    // The lock is really acquired on ext4, and the clone shares its open file
+    // description just as a temporarily inherited descriptor would.
+    fn acquired() -> (Temp, Directory, File, File) {
+        let tmp = Temp::new();
+        let path = tmp.0.join(LOCK);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let lock = Ownership::acquire(lock).unwrap();
+        let inherited = lock.file().try_clone().unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let dir = Directory {
+            progress: None,
+            format: Format::V1,
+            dir: File::open(&tmp.0).unwrap(),
+            lock,
+        };
+        (tmp, dir, inherited, contender)
+    }
+
+    #[test]
+    fn inherited_lock_descriptor_checked_close() {
+        let (tmp, dir, inherited, contender) = acquired();
+        assert!(matches!(
+            Ownership::acquire(contender.try_clone().unwrap()),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            contender.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        dir.close().unwrap();
+        contender.try_lock().unwrap();
+        drop(inherited);
+        let next = File::open(tmp.0.join(LOCK)).unwrap();
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+        contender.unlock().unwrap();
+    }
+
+    #[test]
+    fn inherited_lock_descriptor_implicit_drop() {
+        let (tmp, dir, inherited, contender) = acquired();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(dir);
+        contender.try_lock().unwrap();
+        drop(inherited);
+        let next = File::open(tmp.0.join(LOCK)).unwrap();
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+        contender.unlock().unwrap();
+    }
+
+    #[test]
+    fn inherited_lock_descriptor_foreign_process_cannot_unlock() {
+        for checked_close in [false, true] {
+            let (_tmp, mut dir, inherited, contender) = acquired();
+            // Model disposal in a different process without using fork in
+            // the multithreaded test harness.
+            dir.lock.pid = process::id() ^ 1;
+            if checked_close {
+                assert_eq!(dir.close(), Err(Error::Stopped));
+            } else {
+                drop(dir);
+            }
+            assert!(matches!(
+                contender.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            drop(inherited);
+            contender.try_lock().unwrap();
+            contender.unlock().unwrap();
+        }
+    }
 }

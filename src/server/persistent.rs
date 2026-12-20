@@ -155,6 +155,8 @@ mod tests {
             directory: directory.0.clone(),
             mode: OpenMode::Initialize,
             policy: Durability::Always,
+            format: crate::persistence::Format::V1,
+            memory: Default::default(),
         };
         let config = ServerConfig {
             bind_addr: "10.0.0.1:6379".parse().unwrap(),
@@ -191,6 +193,8 @@ mod tests {
                         directory: directory.0.clone(),
                         mode,
                         policy,
+                        format: crate::persistence::Format::V1,
+                        memory: Default::default(),
                     };
                     let binding = async {
                         assert!(directory.0.join("data.aof").is_file());

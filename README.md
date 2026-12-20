@@ -18,6 +18,8 @@ M5A through M5D are accepted (CI #55, 342 default Rust tests at
 `7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
 [M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
 M5E passed independent engineering review and CI #56 with 344 default Rust tests.
+[M6 is functionally accepted](docs/milestones/M6-ACCEPTANCE.md) with
+413 default Rust tests and [green CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826).
 The server defaults to loopback with optional per-connection authentication
 on GNU/Linux. It defaults to in-memory operation and loses all data on exit
 unless explicitly configured for persistence.
@@ -70,9 +72,9 @@ a response in progress can be truncated.
 | Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH, QUIT, INFO, COMMAND and CONFIG GET |
 | Security | Loopback by default, opt-in private credential file, bounded login attempts and monotonic deadline, restricted authenticated external opt-in |
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
-| Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
+| Admission | Atomic local/global resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
-| Persistence | Opt-in format-1 append-only file, exclusive ownership, startup replay and an offline repair API on GNU/Linux ext4 |
+| Persistence | Opt-in format-1 or format-2 append-only file, exclusive ownership, startup replay and an offline repair API on GNU/Linux ext4 |
 | Lifecycle | Idle, frame assembly and write deadlines; supervised maintenance and graceful shutdown |
 | Verification | Deterministic clock and concurrency tests, real TCP/process regressions, Redis 6.0.16 differential correctness |
 
@@ -174,6 +176,9 @@ RUST_LOG=info \
 | `FERRITE_AOF_MODE` | Unset | `initialize` or `reopen` |
 | `FERRITE_AOF_DIR` | Unset | Existing private directory with an absolute path |
 | `FERRITE_AOF_POLICY` | Unset | `always`, `everysec` or `never` |
+| `FERRITE_AOF_FORMAT` | `1` with AOF configured | Explicit `1` or `2` for initialize and reopen |
+| `FERRITE_MAX_MEMORY_BYTES` | Unset | Canonical decimal byte ceiling from 256 through usize::MAX |
+| `FERRITE_EVICTION_POLICY` | `noeviction` | `noeviction` or `sampled-lru` with an explicit ceiling |
 | `FERRITE_PASSWORD_FILE` | Unset | Required-auth mode using a validated private file on GNU/Linux |
 | `FERRITE_PASSWORD` | Unset | Any presence is rejected |
 | `FERRITE_ALLOW_EXTERNAL` | Unset | Exactly `1` for an eligible assigned private IPv4 or unscoped IPv6 ULA address with required authentication |
@@ -208,7 +213,13 @@ persistence, set all three on [supported GNU/Linux ext4 storage](docs/PERSISTENC
 Use `initialize` once with an empty, service-owned 0700 directory, then
 `reopen` on subsequent starts. Partial configuration and recovery errors
 prevent bind. Review the [durability policies](docs/PERSISTENCE.md#durability-policies)
-before choosing a mode.
+before choosing a mode. Persistent sampled LRU requires explicit format 2.
+Format 2 must be selected again on reopen, even when eviction is disabled.
+Reopening with a different shard count is supported. Lowered ceilings can
+reject historical transitions even when the final live dataset would fit.
+Recovery applies recorded victims and never evicts to make a database fit.
+Use a new empty directory to initialize format 2, preserving any format-1
+database. Automatic migration is outside v1 scope.
 
 With `always`, mutation success follows application, full AOF synchronization
 and publication of the covered prefix. With `everysec` and `never`, success
@@ -240,15 +251,17 @@ address and effective shard count.
 | Frame assembly / response write timeout | 15 s each |
 | Shutdown grace period | 10 s |
 
-The storage ceilings are logical admission limits, not an RSS ceiling or
-an eviction policy. Map capacity, expiration metadata, retained immutable
-snapshots, concurrent preparation, allocator overhead, TCP buffers and
-runtime overhead consume additional memory.
+The optional memory ceiling charges key and value bytes plus 256 bytes per
+resident. Sampled LRU considers bounded candidates in the destination shard
+and may reject SET when local victims cannot supply sufficient capacity.
+Map capacity, retained immutable snapshots, concurrent preparation, allocator
+overhead, TCP buffers and runtime overhead consume additional memory.
+See the [memory contract](docs/MEMORY.md) for accounting and eviction bounds.
 
 Embedders can configure `ServerConfig::storage_limits` and
 `ServerConfig::storage_shards` with `Store::with_shard_count`;
-`Store::new(limits)` uses 16 shards. The executable does not currently
-expose arbitrary storage-limit or timeout environment overrides.
+`Store::new(limits)` uses 16 shards. The executable supports the optional approximate ceiling. Exact entry,
+payload and network timeout limits retain their defaults.
 
 ## Testing and correctness evidence
 
@@ -357,8 +370,9 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 - The clock floor is process-local in memory mode and synchronized to
   metadata in AOF mode. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
-- The memory limits do not guarantee RSS. Eviction, configurable
-  approximate memory accounting and memory-pressure validation are planned.
+- The approximate resident ceiling (A = P + 256R) and bounded sampled LRU
+  with destination-shard-only victims do not guarantee RSS. Persistent
+  eviction requires format 2 and can reject an oversized composite effect.
 - Controlled shutdown can lose a reply after a mutation has applied.
   No durability, exact reclamation latency or production SLO is guaranteed.
 
@@ -375,7 +389,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
+| M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

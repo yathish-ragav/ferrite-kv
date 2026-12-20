@@ -47,8 +47,10 @@ or apply the prepared change and publish both counters without suspension.
 Neither check reserves future capacity. Cancellation or rejection can leave
 spare buckets. Concurrent preparation can temporarily exceed the committed
 payload limit in physical memory. See [resource limits](../SECURITY.md#library-commands-and-storage).
-The first check cannot authorize a future durable append. ENG-001 remains
-open under the [persistence contract](../PERSISTENCE.md#open-question-for-adr-006).
+The first check cannot authorize a future durable append. At Task #014B,
+ENG-001 remained open. It was subsequently closed within the accepted
+[M4 persistence contract](../PERSISTENCE.md#open-question-for-adr-006); see
+[M4 acceptance](../milestones/M4-ACCEPTANCE.md).
 
 ## Rationale and checks
 

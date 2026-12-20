@@ -1021,3 +1021,96 @@ fn metadata_pending_budgets_and_protocol_limits_preserve_terminal_order() {
         closed(&mut socket);
     });
 }
+
+#[test]
+fn authenticated_memory_and_persistent_sampled_lru_ordered_pipelines() {
+    let password = PasswordFile::new();
+    for policy in [None, Some("always"), Some("everysec"), Some("never")] {
+        let db = Database::new();
+        let backend = policy.map(|policy| (&db, policy));
+        let configure = |cmd: &mut Command| {
+            cmd.env("FERRITE_SHARD_COUNT", "1")
+                .env("FERRITE_MAX_MEMORY_BYTES", "259")
+                .env("FERRITE_EVICTION_POLICY", "sampled-lru");
+            if backend.is_some() {
+                cmd.env("FERRITE_AOF_FORMAT", "2");
+            }
+        };
+        let mut process = server(Some(&password), backend, "initialize", configure);
+        let mut client = connect(ready(&mut process));
+        let a = request(&[b"SET", b"a", b"x"]);
+        let b = request(&[b"SET", b"b", b"\0\xff"]);
+        let get_a = request(&[b"GET", b"a"]);
+        let get_b = request(&[b"GET", b"b"]);
+        expect_response(&mut client, &a, NOAUTH);
+        expect_response(&mut client, &request(&[b"INFO"]), NOAUTH);
+        let mut denied = connect(ready(&mut process));
+        expect_response(&mut denied, &request(&[b"QUIT"]), OK);
+        closed(&mut denied);
+        expect_response(
+            &mut client,
+            &[auth(&SECRET), a, b, get_a.clone(), get_b.clone()].concat(),
+            b"+OK\r\n+OK\r\n+OK\r\n$-1\r\n$2\r\n\0\xff\r\n",
+        );
+        expect_response(
+            &mut client,
+            &request(&[b"SET", b"c", b"oversized"]),
+            b"-ERR storage memory limit exceeded\r\n",
+        );
+        process.send_signal("-TERM");
+        assert_clean_shutdown(&mut process, "SIGTERM");
+        if backend.is_some() {
+            let original_aof = fs::read(db.0.join("data.aof")).unwrap();
+            let original_meta = fs::read(db.0.join("data.meta")).unwrap();
+            let error = rejected_startup(server(Some(&password), backend, "reopen", |cmd| {
+                configure(cmd);
+                cmd.env("FERRITE_EVICTION_POLICY", "noeviction")
+                    .env_remove("FERRITE_AOF_FORMAT");
+            }));
+            assert!(error.contains("persistence error"));
+            assert_eq!(fs::read(db.0.join("data.aof")).unwrap(), original_aof);
+            assert_eq!(fs::read(db.0.join("data.meta")).unwrap(), original_meta);
+            let mut process = server(Some(&password), backend, "reopen", |cmd| {
+                configure(cmd);
+                cmd.env("FERRITE_EVICTION_POLICY", "noeviction");
+            });
+            let mut client = connect(ready(&mut process));
+            expect_response(
+                &mut client,
+                &[auth(&SECRET), get_a, get_b].concat(),
+                b"+OK\r\n$-1\r\n$2\r\n\0\xff\r\n",
+            );
+            process.send_signal("-TERM");
+            assert_clean_shutdown(&mut process, "SIGTERM");
+        }
+    }
+}
+
+#[test]
+fn invalid_memory_startup_has_no_file_effects_and_security_errors_win() {
+    let db = Database::new();
+    for (memory, eviction, format) in [
+        ("255", "noeviction", "1"),
+        ("259", "sampled-lru", "1"),
+        ("259", "invalid", "2"),
+        ("259", "noeviction", "unknown"),
+    ] {
+        for invalid_security in [false, true] {
+            let error =
+                rejected_startup(server(None, Some((&db, "always")), "initialize", |cmd| {
+                    cmd.env("FERRITE_MAX_MEMORY_BYTES", memory)
+                        .env("FERRITE_EVICTION_POLICY", eviction)
+                        .env("FERRITE_AOF_FORMAT", format);
+                    if invalid_security {
+                        cmd.env("FERRITE_PASSWORD", "invalid");
+                    }
+                }));
+            if invalid_security {
+                assert_eq!(error, SECURITY_ERROR);
+            } else {
+                assert!(error.contains("invalid memory or AOF format configuration"));
+            }
+            assert_eq!(fs::read_dir(&db.0).unwrap().count(), 0);
+        }
+    }
+}

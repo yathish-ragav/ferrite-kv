@@ -1,5 +1,5 @@
 use super::{Exclusive, Expiry, PrepareError};
-use crate::persistence::Effect;
+use crate::persistence::{Effect, VersionedEffect};
 use crate::storage::{Accounting, Bytes, Expiration, ShardState, StorageError};
 
 impl Exclusive {
@@ -14,7 +14,9 @@ impl Exclusive {
         let prepared = match effect {
             Effect::Set { key, value } => match self.prepare_set(key, value) {
                 Err(PrepareError::Storage(
-                    StorageError::EntryLimitExceeded | StorageError::PayloadLimitExceeded,
+                    StorageError::EntryLimitExceeded
+                    | StorageError::PayloadLimitExceeded
+                    | StorageError::MemoryLimitExceeded,
                 )) => {
                     self.sweep(time);
                     self.prepare_set(key, value)?
@@ -38,6 +40,47 @@ impl Exclusive {
         Ok(())
     }
 
+    pub(crate) fn replay_versioned_record(
+        &mut self,
+        time: u64,
+        effect: &VersionedEffect<'_>,
+    ) -> Result<(), PrepareError> {
+        let (victims, key, value) = match effect {
+            VersionedEffect::Legacy(Effect::Set { key, value }) => (&[][..], *key, *value),
+            VersionedEffect::Legacy(effect) => return self.replay_record(time, effect),
+            VersionedEffect::EvictSet {
+                victims,
+                key,
+                value,
+            } => {
+                if victims.is_empty() {
+                    return Err(PrepareError::InvalidHistory);
+                }
+                (victims.as_slice(), *key, *value)
+            }
+        };
+        if time < self.floor() {
+            return Err(PrepareError::InvalidHistory);
+        }
+        self.store.clock.advance_floor(time);
+        let mut prepared = match self.prepare_composite(key, value, Some(victims)) {
+            Err(PrepareError::Storage(
+                StorageError::EntryLimitExceeded
+                | StorageError::PayloadLimitExceeded
+                | StorageError::MemoryLimitExceeded,
+            )) => {
+                self.sweep(time);
+                self.prepare_composite(key, value, Some(victims))?
+            }
+            other => other?,
+        };
+        if prepared.time() != time || prepared.effect() != *effect {
+            return Err(PrepareError::InvalidHistory);
+        }
+        prepared.apply();
+        Ok(())
+    }
+
     fn sweep(&mut self, time: u64) {
         for shard in &mut self.store.shards {
             let state = shard.state.get_mut();
@@ -48,6 +91,14 @@ impl Exclusive {
     /// Only after a clean scan. Recompute charges and rebuild the rings
     /// from the surviving map entries with constant auxiliary space.
     pub(crate) fn finish_replay(&mut self, saved: u64) -> Result<(), PrepareError> {
+        self.finish_replay_with_index(saved, self.store.policy.eviction)
+    }
+
+    pub(super) fn finish_replay_with_index(
+        &mut self,
+        saved: u64,
+        build_index: bool,
+    ) -> Result<(), PrepareError> {
         self.store.clock.advance_floor(saved);
         let now = self
             .store
@@ -61,7 +112,7 @@ impl Exclusive {
                 .state
                 .try_lock()
                 .map_err(|_| PrepareError::Invariant)?;
-            shard.rebuild_ring()?;
+            let mut local = Accounting::default();
             let mut count = 0usize;
             for (key, entry) in &shard.entries {
                 if self.store.shard_index(key) != i || !entry.is_live(|| now) {
@@ -69,7 +120,16 @@ impl Exclusive {
                 }
                 total = self
                     .store
-                    .admit_set(total, None, key.len(), entry.value.len())?;
+                    .admit_set(total, local, None, key.len(), entry.value.len())?;
+                local.entries = local
+                    .entries
+                    .checked_add(1)
+                    .ok_or(PrepareError::Invariant)?;
+                local.payload_bytes = local
+                    .payload_bytes
+                    .checked_add(key.len())
+                    .and_then(|p| p.checked_add(entry.value.len()))
+                    .ok_or(PrepareError::Invariant)?;
                 if entry.expiration.is_some() {
                     count = count.checked_add(1).ok_or(PrepareError::Invariant)?;
                 }
@@ -78,7 +138,15 @@ impl Exclusive {
                 .volatile
                 .checked_add(count)
                 .ok_or(PrepareError::Invariant)?;
-            if !shard.valid_ring(count) {
+            local.volatile = count;
+            if shard.usage() != local || !shard.valid_ring(count) || !shard.valid_index() {
+                return Err(PrepareError::Invariant);
+            }
+            shard.rebuild_ring()?;
+            if build_index {
+                shard.rebuild_index()?;
+            }
+            if !shard.valid_ring(count) || !shard.valid_index() {
                 return Err(PrepareError::Invariant);
             }
         }

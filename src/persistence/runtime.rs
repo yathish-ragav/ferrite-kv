@@ -316,12 +316,16 @@ impl Queue {
         let observer = self.clone();
         self.supervise_open(
             || {
-                FileOwner::open_observed(
+                FileOwner::open_observed_versioned(
                     &settings.directory,
                     settings.mode,
                     settings.policy,
-                    config.storage_limits,
-                    config.storage_shards,
+                    super::ReplayOptions {
+                        format: settings.format,
+                        limits: config.storage_limits,
+                        shards: config.storage_shards,
+                        policy: settings.memory,
+                    },
                     SystemClock,
                     Some(Box::new(move || observer.progress())),
                 )

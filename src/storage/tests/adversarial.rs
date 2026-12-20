@@ -87,7 +87,7 @@ async fn cancel_exists_after_first_shard() {
 // Queue a probe behind SET's first accounting request. After the first
 // handoff the probe must still wait. Only SET can release accounting to it.
 // SET retains the shard and runs prepare_set synchronously before requeuing.
-fn final_wait<'a>(
+pub(super) fn final_wait<'a>(
     db: &'a Store,
     index: usize,
     mut writer: Pin<&mut impl Future>,
@@ -205,11 +205,21 @@ async fn cancel_del_with_all_shards_waiting_for_accounting() {
 // FIFO order starting under the test guard:
 // B(initial), A(initial), probe -> probe, B(final), A(final).
 // B's commit must be visible while A is still waiting for its second turn.
-fn commit_between_checks(
+pub(super) fn commit_between_checks(
     db: &Store,
     a: &Bytes,
     value: &[u8],
     b: &Bytes,
+) -> Result<(), StorageError> {
+    commit_between_checks_with(db, a, value, b, || {})
+}
+
+pub(super) fn commit_between_checks_with(
+    db: &Store,
+    a: &Bytes,
+    value: &[u8],
+    b: &Bytes,
+    before_second_prepare: impl FnOnce(),
 ) -> Result<(), StorageError> {
     let guard = db.accounting.try_lock().unwrap();
     let before = (guard.entries, guard.payload_bytes);
@@ -226,6 +236,7 @@ fn commit_between_checks(
 
     pending(first.as_mut());
     pending(probe.as_mut()); // A still precedes the probe.
+    before_second_prepare();
     pending(second.as_mut());
     let unchanged = ready(probe.as_mut());
     assert_eq!((unchanged.entries, unchanged.payload_bytes), before);

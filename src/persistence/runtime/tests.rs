@@ -791,3 +791,234 @@ async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
         NOW.set(None);
     }
 }
+
+#[tokio::test]
+async fn composite_fifo_saturation_cancellation_and_shutdown_across_durability_policies() {
+    use crate::persistence::{
+        Format,
+        owner::tests::{after_apply, before_apply, memory::options},
+    };
+    for policy in [Always, Everysec, Never] {
+        for boundary in [before_append, before_apply, after_apply] {
+            let tmp = Arc::new(Temp::new());
+            let queue = Queue::new().unwrap();
+            let (ready, receive) = oneshot::channel();
+            let (paused, entered) = oneshot::channel();
+            let (release, resume) = mpsc::sync_channel(1);
+            let owner = {
+                let queue = queue.clone();
+                let tmp = tmp.clone();
+                tokio::task::spawn_blocking(move || {
+                    queue.supervise_open(
+                        || {
+                            let mut file = FileOwner::open_versioned(
+                                &tmp.0,
+                                Initialize,
+                                policy,
+                                options(Format::V2, true),
+                            )?;
+                            file.set(b"a", b"x")?;
+                            boundary(move || {
+                                paused.send(()).unwrap();
+                                resume.recv_timeout(WAIT).unwrap();
+                            });
+                            Ok(file)
+                        },
+                        ready,
+                    )
+                })
+            };
+            timeout(WAIT, receive).await.unwrap().unwrap();
+            let first = start(&queue, set("v"));
+            timeout(WAIT, entered).await.unwrap().unwrap();
+            drop(first);
+            let victim = start(&queue, Command::Get("a".into()));
+            let target = start(&queue, Command::Get("k".into()));
+            for _ in 0..13 {
+                drop(start(&queue, Command::DbSize));
+            }
+            assert_eq!(queue.slots.available_permits(), 0);
+            assert_eq!(queue.lock().pending.len(), 15);
+            drop(start(&queue, set("cancelled")));
+            let waiting = start(&queue, set("cutoff"));
+            queue.drain();
+            assert_eq!(timeout(WAIT, waiting).await.unwrap(), None);
+            release.send(()).unwrap();
+            assert_eq!(timeout(WAIT, victim).await.unwrap(), Some(Response::null()));
+            assert_eq!(
+                timeout(WAIT, target).await.unwrap(),
+                Some(Response::bulk("v"))
+            );
+            timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+            assert_eq!(queue.slots.available_permits(), CAPACITY);
+            let mut db =
+                FileOwner::open_versioned(&tmp.0, Reopen, Never, options(Format::V2, false))
+                    .unwrap();
+            assert_eq!(db.status().unwrap().0.sequence, 2);
+            assert_eq!(db.get(b"a"), Ok(None));
+            assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+            db.close().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn composite_acknowledgement_waits_for_always_barrier_and_everysec_drain() {
+    use crate::persistence::{
+        Format, Metadata,
+        owner::tests::{before_sync, memory::options},
+    };
+    for policy in [Always, Everysec] {
+        let tmp = Arc::new(Temp::new());
+        let queue = Queue::new().unwrap();
+        let (ready, receive) = oneshot::channel();
+        let (paused, entered) = oneshot::channel();
+        let (release, resume) = mpsc::sync_channel(1);
+        let owner = {
+            let queue = queue.clone();
+            let tmp = tmp.clone();
+            tokio::task::spawn_blocking(move || {
+                queue.supervise_open(
+                    || {
+                        let mut file = FileOwner::open_versioned(
+                            &tmp.0,
+                            Initialize,
+                            policy,
+                            options(Format::V2, true),
+                        )?;
+                        NOW.set(Some(Instant::now()));
+                        file.set(b"a", b"x")?;
+                        before_sync(move || {
+                            paused.send(()).unwrap();
+                            resume.recv_timeout(WAIT).unwrap();
+                        });
+                        Ok(file)
+                    },
+                    ready,
+                )
+            })
+        };
+        timeout(WAIT, receive).await.unwrap().unwrap();
+        let mut mutation = start(&queue, set("v"));
+        if policy == Everysec {
+            assert_eq!(
+                timeout(WAIT, &mut mutation).await.unwrap(),
+                Some(Response::simple_string("OK"))
+            );
+            queue.drain();
+        }
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let metadata = Metadata::decode_versioned(
+            Format::V2,
+            &std::fs::read(tmp.0.join("data.meta")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            metadata.synchronized_sequence,
+            if policy == Always { 1 } else { 0 }
+        );
+        if policy == Always {
+            assert!(
+                mutation
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            queue.drain();
+        }
+        release.send(()).unwrap();
+        if policy == Always {
+            assert_eq!(
+                timeout(WAIT, mutation).await.unwrap(),
+                Some(Response::simple_string("OK"))
+            );
+        }
+        timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+        assert_eq!(queue.slots.available_permits(), CAPACITY);
+        let metadata = Metadata::decode_versioned(
+            Format::V2,
+            &std::fs::read(tmp.0.join("data.meta")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata.synchronized_sequence, 2);
+    }
+}
+
+#[test]
+fn composite_stalled_barrier_watchdog_terminates_and_recovery_is_atomic() {
+    use crate::persistence::{
+        Format,
+        owner::tests::{before_sync, memory::options},
+    };
+    use std::process::{Command as ProcessCommand, Stdio};
+    const CHILD: &str = "FERRITE_TEST_COMPOSITE_STALL";
+    let settings = options(Format::V2, true);
+    if let Some(path) = std::env::var_os(CHILD) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = Queue::new().unwrap();
+            let (ready, receive) = oneshot::channel();
+            let owner = {
+                let queue = queue.clone();
+                tokio::task::spawn_blocking(move || {
+                    queue.supervise_open(
+                        || {
+                            let file = FileOwner::open_versioned(
+                                std::path::Path::new(&path),
+                                Reopen,
+                                Always,
+                                settings,
+                            )?;
+                            let queue = queue.clone();
+                            before_sync(move || {
+                                queue.drain();
+                                queue.lock().drain_by = Some(Instant::now());
+                                queue.monitor.notify_one();
+                                thread::park_timeout(WAIT);
+                            });
+                            Ok(file)
+                        },
+                        ready,
+                    )
+                })
+            };
+            timeout(WAIT, receive).await.unwrap().unwrap();
+            let reply = queue.execute(set("v")).await;
+            panic!(
+                "stalled composite escaped watchdog: {reply:?}, {:?}",
+                owner.await
+            );
+        });
+        return;
+    }
+    let tmp = Temp::new();
+    let mut db = FileOwner::open_versioned(&tmp.0, Initialize, Always, settings).unwrap();
+    db.set(b"a", b"x").unwrap();
+    db.close().unwrap();
+    let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
+        .args(["--exact", "persistence::runtime::tests::composite_stalled_barrier_watchdog_terminates_and_recovery_is_atomic"])
+        .env(CHILD, &tmp.0)
+        .stdout(Stdio::null())
+        .spawn().unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(1));
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("stalled composite escaped watchdog");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut db = FileOwner::open_versioned(&tmp.0, Reopen, Never, settings).unwrap();
+    assert_eq!(db.status().unwrap().0.sequence, 2);
+    assert_eq!(db.get(b"a"), Ok(None));
+    assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    db.close().unwrap();
+}

@@ -197,7 +197,7 @@ rejection at that instant. A reservation failure is returned only if the
 final check still permits the write.
 
 Mutations publish map changes, expiration links and resident entry, payload
-and volatile counts synchronously under all affected shards and accounting.
+and volatile counts (per shard and globally) synchronously under all affected shards and accounting.
 Time-dependent decisions use one protected observation after lock acquisition.
 A reader of an affected key cannot enter until the shard is released.
 DBSIZE and other admission checks cannot observe intermediate counters.
@@ -216,7 +216,21 @@ Deadlines are absolute Unix milliseconds. Equality is live. Reads leave
 expired residents charged until removal or replacement. With deadlines,
 DBSIZE traverses all volatile entries and may delay unrelated requests.
 M3C exposes `EXPIRE` and `TTL` through the command and TCP paths.
-The planned eviction design uses approximate memory accounting and sampled LRU.
+The [accepted M6 memory contract](MEMORY.md) and [ADR-008](adr/008-memory-accounting-and-eviction.md)
+define nominal resident accounting, elastic shard budgets and bounded local
+sampled LRU through separately authorized implementation gates. M6B
+adds local R/P/V accounting and an optional noeviction ceiling based on
+A = P + 256R to the shared and private storage paths. Recency and dense
+resident index primitives use the existing shard protection and common
+removal path. Sampling metadata is disabled by default in the executable.
+M6C adds structural
+encoding and validation of the durable composite effect. M6D enables
+optional sampled LRU through validated library constructors. Both SET
+checks use a provisional destination-shard-only plan with at most five
+candidates per round and sixteen removal rounds. Global accounting is
+released during target preparation and reacquired for the complete final
+check. Victims, target, deadlines, dense slots, recency, nonce and counters
+publish together while the shard and accounting protections are held.
 
 ### Bounded expiration maintenance
 
@@ -347,6 +361,18 @@ next turn. A prepared mutation spans file I/O without holding a guard.
 Any uncertain outcome closes access to the store. Recovery constructs
 a new owner only after validating the full stream and publishing the
 recovery barrier. Offline repair is a separate, explicit operation.
+
+[M6C](PERSISTENCE.md#m6-format-extension) adds a versioned structural
+codec, including format-2 framing, EVICTSET grammar and partial-tail
+validation. Format identity is explicit throughout the structural scan,
+and record buffers remain bounded by the M4 maximum. M6D adds
+version-aware semantic replay through a read-only library entry point.
+The private prepared composite owns its victim handles and target resources
+and freezes the decision time. Semantic recovery verifies explicit victims
+at historical time across current shard routing, applies their releases and
+SET together, and rebuilds indexes after clean EOF. M6E integrates explicit format selection with the existing file owner and
+offline repair. It retains format 1 as the default and requires format 2
+for persistent sampled LRU.
 
 With [persistence enabled](PERSISTENCE.md#m4e-runtime-integration), the
 executable registers signals before starting recovery. It binds only after

@@ -78,6 +78,11 @@ pub(in crate::persistence) fn after_apply(hook: impl FnOnce() + 'static) {
     HOOK.set(Some(Box::new(hook)));
 }
 
+pub(in crate::persistence) fn before_sync(hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Stage::AofSync);
+    HOOK.set(Some(Box::new(hook)));
+}
+
 pub(in crate::persistence) fn fail_next_sync() {
     FAIL.set(Some(Stage::AofSync));
 }
@@ -626,6 +631,8 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
     assert!(tmp.0.join("data.meta.tmp").exists());
 }
 mod crash;
+pub(in crate::persistence) mod memory;
+mod ownership;
 mod repair;
 
 #[test]

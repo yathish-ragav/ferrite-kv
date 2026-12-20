@@ -1,4 +1,4 @@
-//! Format-1 AOF records, structural validation and private semantic replay.
+//! Versioned AOF records, structural validation and semantic replay.
 //!
 //! A structurally valid effect is not necessarily applicable to a database.
 //! Read-only validation is separate from the Linux file owner and offline repair.
@@ -10,16 +10,25 @@ pub mod owner;
 mod prefix;
 pub(crate) mod replay;
 
-pub(crate) use effect::{MAX_BULK, validate_del_bounds};
-pub use replay::{ReplayError, ReplayFailure, ReplayReport, validate_replay};
-
-pub use effect::{Effect, decode_effect, encode_effect};
-pub use format::{
-    HEADER_BYTES, MAX_FILE_OFFSET, MAX_PAYLOAD_BYTES, MAX_RECORD_BYTES, METADATA_BYTES, Metadata,
-    PROLOGUE_BYTES, Prologue, Record, RecordHeader, TRAILER_BYTES, crc32c, decode_record,
-    encode_record,
+pub(crate) use effect::{MAX_BULK, set_payload_size, validate_del_bounds};
+pub use replay::{
+    ReplayError, ReplayFailure, ReplayOptions, ReplayReport, validate_replay,
+    validate_replay_versioned,
 };
-pub use prefix::{Prefix, PrefixError, PrefixReport, Tail, validate_prefix};
+
+pub use effect::{
+    Effect, VersionedEffect, decode_effect, decode_effect_versioned, encode_effect,
+    encode_effect_versioned,
+};
+pub use format::{
+    Format, HEADER_BYTES, MAX_FILE_OFFSET, MAX_PAYLOAD_BYTES, MAX_RECORD_BYTES, METADATA_BYTES,
+    Metadata, PROLOGUE_BYTES, Prologue, Record, RecordHeader, TRAILER_BYTES, VersionedRecord,
+    crc32c, decode_record, decode_record_versioned, encode_record, encode_record_versioned,
+    write_record_versioned,
+};
+pub use prefix::{
+    Prefix, PrefixError, PrefixReport, Tail, validate_prefix, validate_prefix_versioned,
+};
 
 /// Static diagnostics. Never retain record contents in an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

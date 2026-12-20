@@ -15,11 +15,17 @@ use crate::{
     storage::{Clock, Ttl},
 };
 
+mod composite;
+mod memory;
 mod model;
 mod replay_tests;
 
 thread_local! {
     static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(in crate::storage) fn fail_reservation(stage: &'static str) {
+    FAIL.set(Some(stage));
 }
 
 pub(in crate::storage) fn reservation(stage: &str) -> Result<(), StorageError> {
@@ -70,6 +76,7 @@ type Residents = BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>;
 /// exhaust every ring and check both neighbors against the stored keys.
 fn snapshot(db: &mut Exclusive) -> Residents {
     let mut actual = BTreeMap::new();
+    let mut charge = 0u128;
     for (index, shard) in db.store.shards.iter().enumerate() {
         let state = shard.state.try_lock().unwrap();
         let mut volatile = BTreeSet::new();
@@ -85,6 +92,20 @@ fn snapshot(db: &mut Exclusive) -> Residents {
                     .is_none()
             );
         }
+        assert_eq!(
+            state.usage(),
+            Accounting {
+                entries: state.entries.len(),
+                payload_bytes: state
+                    .entries
+                    .iter()
+                    .map(|(key, entry)| key.len() + entry.value.len())
+                    .sum(),
+                volatile: volatile.len(),
+            }
+        );
+        charge += state.usage().charge();
+        assert!(state.valid_index());
         assert_eq!(state.volatile, volatile.len());
         assert_eq!(state.cursor.is_none(), volatile.is_empty());
         if let Some(head) = &state.cursor {
@@ -111,6 +132,8 @@ fn snapshot(db: &mut Exclusive) -> Residents {
     let bytes = actual.iter().map(|(k, (v, _))| k.len() + v.len()).sum();
     let volatile = actual.values().filter(|(_, d)| d.is_some()).count();
     assert_eq!(db.totals(), (actual.len(), bytes, volatile));
+    assert_eq!(charge, db.store.accounting.get_mut().charge());
+    assert_eq!(charge, bytes as u128 + 256 * actual.len() as u128);
     assert!(
         actual.len() <= db.store.limits.max_entries && bytes <= db.store.limits.max_payload_bytes
     );

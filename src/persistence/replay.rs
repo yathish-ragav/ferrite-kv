@@ -1,8 +1,8 @@
 use std::io::Read;
 
-use super::{CodecError, Metadata, Prefix, PrefixError, Tail, prefix};
+use super::{CodecError, Format, Metadata, Prefix, PrefixError, Tail, prefix};
 use crate::storage::{
-    Clock, ExpireError, ShardCount, StorageError, StorageLimits, SystemClock,
+    Clock, ExpireError, MemoryPolicy, ShardCount, StorageError, StorageLimits, SystemClock,
     exclusive::{Exclusive, PrepareError},
 };
 
@@ -119,7 +119,7 @@ pub(crate) fn replay(
 
 /// Historical state only. The saved floor and recovery clock must not be
 /// applied before checking any candidate tail against its own timestamp.
-pub(super) fn replay_prefix(
+fn replay_prefix(
     reader: impl Read,
     extent: u64,
     metadata: Metadata,
@@ -140,4 +140,120 @@ pub(super) fn replay_prefix(
             })
     })?;
     Ok((owner, scan))
+}
+
+/// Explicit version-aware read-only semantic validation with a validated
+/// memory policy. The private state is discarded even on success.
+pub fn validate_replay_versioned(
+    format: Format,
+    reader: impl Read,
+    extent: u64,
+    metadata: &[u8],
+    limits: StorageLimits,
+    shards: ShardCount,
+    policy: MemoryPolicy,
+) -> Result<ReplayReport, ReplayError> {
+    let (mut owner, prefix) = replay_versioned(
+        reader,
+        extent,
+        metadata,
+        ReplayOptions {
+            format,
+            limits,
+            shards,
+            policy,
+        },
+        SystemClock,
+    )?;
+    let (residents, payload_bytes, volatile) = owner.totals();
+    Ok(ReplayReport {
+        prefix,
+        floor: owner.floor(),
+        residents,
+        payload_bytes,
+        volatile,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayOptions {
+    pub format: Format,
+    pub limits: StorageLimits,
+    pub shards: ShardCount,
+    pub policy: MemoryPolicy,
+}
+
+pub(crate) fn replay_versioned(
+    reader: impl Read,
+    extent: u64,
+    metadata: &[u8],
+    options: ReplayOptions,
+    clock: impl Clock + 'static,
+) -> Result<(Exclusive, Prefix), ReplayError> {
+    let metadata =
+        Metadata::decode_versioned(options.format, metadata).map_err(|kind| PrefixError {
+            last_valid: None,
+            kind,
+        })?;
+    let (mut owner, scan) = replay_prefix_versioned(reader, extent, metadata, options, clock)?;
+    let failure = |kind| ReplayError {
+        last_valid: Some(scan.prefix),
+        kind,
+    };
+    if scan.tail != Tail::Clean {
+        return Err(failure(ReplayFailure::IncompleteTail));
+    }
+    owner
+        .finish_replay(metadata.floor)
+        .map_err(|error| failure(error.into()))?;
+    Ok((owner, scan.prefix))
+}
+
+/// Scan only historical records; repair may validate a candidate tail before
+/// applying the saved floor or restart clock.
+pub(super) fn replay_prefix_versioned(
+    reader: impl Read,
+    extent: u64,
+    metadata: Metadata,
+    options: ReplayOptions,
+    clock: impl Clock + 'static,
+) -> Result<(Exclusive, super::PrefixReport), ReplayError> {
+    let ReplayOptions {
+        format,
+        limits,
+        shards,
+        policy,
+    } = options;
+    let mut owner =
+        Exclusive::with_memory_policy(limits, shards, clock, policy, true).map_err(|error| {
+            ReplayError {
+                last_valid: None,
+                kind: ReplayFailure::Storage(error),
+            }
+        })?;
+    let scan = prefix::scan_versioned(format, reader, extent, metadata, |previous, record| {
+        apply_record(&mut owner, format, record.header.time, &record.effect).map_err(|error| {
+            ReplayError {
+                last_valid: Some(previous),
+                kind: error.into(),
+            }
+        })
+    })?;
+    Ok((owner, scan))
+}
+
+pub(super) fn apply_record(
+    owner: &mut Exclusive,
+    format: Format,
+    time: u64,
+    effect: &super::VersionedEffect<'_>,
+) -> Result<(), PrepareError> {
+    if format == Format::V1 {
+        let super::VersionedEffect::Legacy(effect) = effect else {
+            return Err(PrepareError::InvalidHistory);
+        };
+        owner.replay_record(time, effect)
+    } else {
+        owner.replay_versioned_record(time, effect)
+    }
 }

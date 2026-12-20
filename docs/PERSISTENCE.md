@@ -287,8 +287,12 @@ the effective floor on errors and the plan time on success. Serialization,
 sequence and offset checks must finish before append.
 
 Application installs prepared bytes, splices current neighbors sequentially
-and publishes checked local list lengths and global R/P/V. Insertion spends
-the reserved bucket. With locked `bytes` 1.12.2, the first clone of a
+and publishes checked local and global R/P/V. Insertion spends
+the reserved bucket and, when indexed, the prepared dense slot. M6B adds
+an optional nominal ceiling to private preparation and verifies per-shard
+charges during clean-EOF reconciliation. Private historical replay proceeds
+without an active sampling index; an internal rebuild path reserves and
+verifies the dense index before publication. With locked `bytes` 1.12.2, the first clone of a
 Vec-backed key can allocate shared metadata. Preparation makes that clone
 before the first link. All existing neighbors already share backing.
 Application only retains shared handles or moves existing ones. This
@@ -366,8 +370,16 @@ An I/O error, unexpected extent, invariant failure or application unwind
 leaves the owner stopped. Drop it and recover privately.
 
 Use `close` for checked shutdown. Dropping an owner skips explicit drain
-and close checks. With `Everysec` the first dirty append sets an absolute
-monotonic deadline. Every turn checks it before new work. A blocking idle
+and close checks. On Linux the acquired lock is explicitly unlocked by
+the acquiring process after dependent descriptors are closed, including
+on ordinary drop and unwind. The release-last ordering prevents a
+temporarily inherited open file description from retaining ownership
+after disposal. A forked child must never drive an inherited owner or
+unlock its parent's lock. Checked close reports unlock failure. Drop
+cannot report failure. If unlock fails or the process terminates without
+running cleanup, a surviving inherited descriptor can retain the lock
+until its last reference closes. With `Everysec` the first dirty append
+sets an absolute monotonic deadline. Every turn checks it before new work. A blocking idle
 caller can use `wait_for_sync`, or wake at `sync_deadline` and call
 `sync_if_due`. The caller must drive the owner during idle periods.
 `maintain` performs one bounded cycle. No thread, timer task, network
@@ -675,6 +687,64 @@ for a rejected write. Apply and replay those precise removals and installation
 together in sequence without resampling or consulting access history.
 Independent evictions also require ordered explicit records. Format 1
 rejects unknown forms. No eviction is introduced here.
+
+### M6 format extension
+
+[ADR-008](adr/008-memory-accounting-and-eviction.md) and the
+[accepted M6 contract](MEMORY.md#durable-transition) address this obligation.
+Format 2 uses distinct prologue, metadata and record magic and retains the
+M4 CRC chain, sizes and prefix rules. Its closed EVICTSET effect contains
+1–16 distinct live victims and the dependent SET in one record. An expired
+resident selected for physical reclamation retains the D < T time proof.
+The owner prepares all resources before append and applies the exact effect
+without resampling. Replay uses recorded T and victim keys independent of
+routing, configured live policy or access history. Explicit v2 selection is
+required for persistent sampled LRU, with no implicit migration. V1 remains
+the legacy default. See [format, replay and repair](MEMORY.md#format-2-and-recovery)
+and [configuration](MEMORY.md#configuration-and-public-interfaces) for the
+proposed details, including version-aware partial tails, historical admission,
+and unchanged durability boundaries. M4's accepted contract remains in
+force and ENG-001 remains closed within M4.
+
+M6C implements the structural portion of format 2. Library callers select
+`Format::V1` or `Format::V2` explicitly for the `*_versioned` codec APIs.
+`Prologue`, `Metadata` and `RecordHeader` retain their existing fields.
+Their version-aware methods select the magic and compute the corresponding CRC.
+`VersionedEffect::Legacy` wraps the three existing effects and
+`VersionedEffect::EvictSet` holds 1–16 victims, the target and the value.
+The record encoder validates the full canonical payload before reserving
+output; the streaming scanner validates the header CRC before allocating
+according to its length. The scanner uses bounded argument references,
+rejects known duplicate keys even with incomplete terminators, and checks
+exact declared wire-size feasibility, including the final value's decimal
+width gaps. It verifies the version, predecessor, time, synchronized
+boundary and every available checksum byte. A structurally possible tail
+is diagnostic only.
+
+M6C passed independent engineering review and GitHub Actions #62 at
+`7495add9e1741dd32e35cdc42909d69732147cab`. M6D implements private
+composite preparation and consuming application, plus read-only streaming
+semantic recovery through `validate_replay_versioned`. The historical
+scanner uses the explicit selected format. A composite record validates
+all recorded victims at its timestamp, including equality, and releases
+their exact charges across the current routing. Admission may sweep
+strictly expired residents and retry with recomputed target residency.
+Sampling and recency remain inactive until clean EOF. The saved floor and
+fresh restart time then filter expiration, reconcile charges and rebuild
+required indexes. A malformed record, invalid history, incomplete tail,
+reportable allocation failure or unavailable restart clock discards the
+private state.
+
+M6E integrates both formats through the existing owner. The format is fixed
+for the owner lifetime and repair approval. Initialization, reopen, durable
+append and every metadata publication use the selected magic and CRC.
+Format 2 SET prepares the composite before append, then follows the same
+application and acknowledgement sequence as legacy mutations. The offline
+repair review checks the selected format and candidate semantic history,
+and preserves the original pair. M6E passed independent review and CI #64.
+The [M6F integrated verification](milestones/M6-ACCEPTANCE.md) covers both
+formats and all durability policies. Independent review and CI #65 passed.
+M6 is functionally accepted within the defined memory and persistence contracts.
 
 ## Failure state matrix
 
