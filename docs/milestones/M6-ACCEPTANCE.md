@@ -1,8 +1,7 @@
 # M6 integrated memory management verification
 
-**M6A–M6E are independently accepted. M6F corrective host verification has
-passed; final independent engineering review of the combined patch and CI
-remain pending. Overall M6 functional acceptance remains pending.** This record reconciles the
+**M6A–M6F are independently accepted. M6 is functionally accepted within
+the defined memory management contract.** This record reconciles the
 [M6-01–13 matrix](../MEMORY.md#deterministic-acceptance-matrix) and
 [ADR-008](../adr/008-memory-accounting-and-eviction.md) on 2026-12-20.
 M2–M5 retain their functional baselines. ENG-001 remains closed within M4.
@@ -39,6 +38,13 @@ returned completed/success for the indicated run.
 | M6C codec | `7495add9e1741dd32e35cdc42909d69732147cab` | [#62](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50603340620) | 366 |
 | M6D atomic storage and replay | `29641061e51050d02022a0b3cd324efe4707943a` | [#63](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50606009912) | 389 |
 | M6E file owner and runtime | `aeb769ec59278b8b4e3106344f68f60e3f29075d` | [#64](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50622201164) | 405 |
+| M6F integrated verification and ownership correction | `89883ad1078beccf5d47a49a334bb5b6cb4e186d` | [#65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826) | 413 |
+
+The final combined patch matched the independently reviewed working-tree
+digest, and both supported-host manifests verified before commit. GitHub
+push CI #65 completed successfully for the exact implementation revision.
+The annotated `m6-functional-baseline` tag identifies that verified commit,
+not a subsequent documentation-only revision or a production release.
 
 The original M6F working-tree patch added a test-only scratch allocation
 failure checkpoint and regression. Its before/after release hashes matched.
@@ -458,5 +464,5 @@ synthetic correctness workloads.
 - External deployment, M7 reliability/observability, M8 research and M9
   release obligations remain separately gated. Preserve EXP-002 FAIL,
   outstanding host qualification and disabled primary execution/reporting.
-  Independent M6F engineering review and green CI for the reviewed
-  revision are required before declaring overall M6 functional acceptance.
+  M6F independent engineering review and green CI are complete; M6
+  functional acceptance does not remove these remaining obligations.

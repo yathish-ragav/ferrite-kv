@@ -1,7 +1,7 @@
 # FerriteKV memory management contract
 
-**M6A–M6E independently accepted. M6F integrated verification is pending
-independent engineering review and CI, as is overall M6 functional acceptance.**
+**M6A–M6F independently accepted. M6 is functionally accepted within
+the defined memory management contract.**
 See the [M6 acceptance record](milestones/M6-ACCEPTANCE.md). This is the
 normative contract for M6B–M6F, including its acceptance matrix. The M6A entry revision retains
 the accepted
@@ -192,8 +192,9 @@ and expiration correctness campaigns and ten authentication/client
 configurations pass against the corrected release. Eviction is disabled
 for the differential campaigns in memory and with both AOF formats under
 every durability policy. The acceptance record preserves both intermittent
-failure observations and the unresolved exact schedules. Final combined
-patch review and CI remain pending.
+failure observations and the unresolved exact schedules. M6F passed independent
+engineering review and [CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826) at
+`89883ad1078beccf5d47a49a334bb5b6cb4e186d`.
 
 | Source boundary | Consequence for M6 |
 | --- | --- |

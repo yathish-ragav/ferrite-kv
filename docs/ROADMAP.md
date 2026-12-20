@@ -20,6 +20,8 @@ identify verified implementations, not production releases:
   — `4f33febbbb1bde732079d49848c3adeb872bc8f4`.
 - [M5 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m5-functional-baseline)
   — `4a3c151dfcdab0a197749800f52c2138bb9acdf6`.
+- [M6 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m6-functional-baseline)
+  — `89883ad1078beccf5d47a49a334bb5b6cb4e186d`.
 
 The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
 [M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
@@ -55,7 +57,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
-| M6 — Memory management | M6A–M6E accepted. M6F pending engineering review and CI | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
+| M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
@@ -177,8 +179,10 @@ M6E passed independent engineering review and
 corrected 413-test host suite, seven ownership-lock regressions, 16
 correctness campaigns and ten authentication/client configurations.
 Both intermittent failure observations and unresolved exact schedules
-remain recorded for M7 reliability review. M6F and overall M6 functional
-acceptance await final independent engineering review and green CI.
+remain recorded for M7 reliability review. M6F passed final independent
+engineering review and [CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826) at
+`89883ad1078beccf5d47a49a334bb5b6cb4e186d`. M6 is functionally accepted;
+remaining reliability and research obligations retain their separate gates.
 M6B–M6F each require separate authorization after acceptance of the preceding
 increment, scoped diff, repository checks, recorded evidence, independent
 engineering review and green CI for the reviewed revision.

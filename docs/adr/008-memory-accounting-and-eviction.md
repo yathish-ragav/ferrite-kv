@@ -105,6 +105,8 @@ versioned file ownership and runtime configuration and passed independent
 engineering review and
 [GitHub Actions #64](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50622201164)
 at `aeb769ec59278b8b4e3106344f68f60e3f29075d`.
-The [M6F integrated verification](../milestones/M6-ACCEPTANCE.md) is
-pending independent review and CI. Subsequent implementation gates require
+The [M6F integrated verification](../milestones/M6-ACCEPTANCE.md) passed
+independent review and [CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826) at
+`89883ad1078beccf5d47a49a334bb5b6cb4e186d`. M6 is functionally accepted.
+Subsequent implementation gates require
 separate authorization.

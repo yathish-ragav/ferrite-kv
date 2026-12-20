@@ -18,6 +18,8 @@ M5A through M5D are accepted (CI #55, 342 default Rust tests at
 `7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
 [M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
 M5E passed independent engineering review and CI #56 with 344 default Rust tests.
+[M6 is functionally accepted](docs/milestones/M6-ACCEPTANCE.md) with
+413 default Rust tests and [green CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826).
 The server defaults to loopback with optional per-connection authentication
 on GNU/Linux. It defaults to in-memory operation and loses all data on exit
 unless explicitly configured for persistence.
@@ -387,7 +389,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | M6A–M6E accepted. [M6F integrated verification](docs/milestones/M6-ACCEPTANCE.md) pending independent review and CI |
+| M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

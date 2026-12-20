@@ -743,7 +743,8 @@ application and acknowledgement sequence as legacy mutations. The offline
 repair review checks the selected format and candidate semantic history,
 and preserves the original pair. M6E passed independent review and CI #64.
 The [M6F integrated verification](milestones/M6-ACCEPTANCE.md) covers both
-formats and all durability policies; its independent review and CI are pending.
+formats and all durability policies. Independent review and CI #65 passed.
+M6 is functionally accepted within the defined memory and persistence contracts.
 
 ## Failure state matrix
 
