@@ -357,9 +357,10 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 - The clock floor is process-local in memory mode and synchronized to
   metadata in AOF mode. Clock rollback, clock failure, contention
   or scheduling delays can extend visibility or delay physical reclamation.
-- The memory limits do not guarantee RSS. M6B adds a library-only optional
-  approximate resident ceiling (A = P + 256R). Executable memory settings
-  and eviction are planned.
+- The memory limits do not guarantee RSS. M6D supports a library-only optional
+  approximate resident ceiling (A = P + 256R) and bounded sampled LRU
+  with destination-shard-only victims. Executable memory settings and
+  persistent eviction await M6E integration.
 - Controlled shutdown can lose a reply after a mutation has applied.
   No durability, exact reclamation latency or production SLO is guaranteed.
 
@@ -376,7 +377,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | M6A and M6B accepted. M6C versioned structural codec pending review and CI |
+| M6 — Memory management | M6A–M6C accepted. M6D atomic eviction and semantic replay pending review and CI |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

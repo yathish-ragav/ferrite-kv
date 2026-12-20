@@ -2,7 +2,7 @@
 
 use super::{Accounting, StorageError};
 
-const RESIDENT_ALLOWANCE: u128 = 256;
+pub(super) const RESIDENT_ALLOWANCE: u128 = 256;
 
 impl Accounting {
     pub(super) fn charge(self) -> u128 {
@@ -14,7 +14,7 @@ impl Accounting {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MemoryBudget(u128);
 
 impl MemoryBudget {
@@ -25,9 +25,13 @@ impl MemoryBudget {
         Ok(Self(bytes as u128))
     }
 
+    pub(super) fn allows(self, charge: u128) -> bool {
+        charge <= self.0
+    }
+
     // The live admission check can use the effective budget directly without
     // maintaining nominal-share state. The nominal partition is independently
-    // exercised here for the later pressure planner.
+    // exercised here independently of the global pressure planner.
     #[cfg(test)]
     pub(super) fn nominal(self, shards: usize, index: usize) -> u128 {
         let shards = shards as u128;

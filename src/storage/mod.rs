@@ -8,12 +8,12 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
 
 mod clock;
+mod eviction;
 pub(crate) mod exclusive;
 mod expiration;
 mod maintenance;
 mod memory;
 mod resident_index;
-#[cfg(test)]
 mod sampling;
 #[cfg(test)]
 mod tests;
@@ -79,6 +79,29 @@ impl StorageLimits {
     }
 }
 
+/// Immutable, validated memory settings shared by both storage backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPolicy {
+    budget: Option<MemoryBudget>,
+    eviction: bool,
+}
+
+impl MemoryPolicy {
+    pub fn noeviction(ceiling: Option<usize>) -> Result<Self, StorageError> {
+        Ok(Self {
+            budget: ceiling.map(MemoryBudget::new).transpose()?,
+            eviction: false,
+        })
+    }
+
+    pub fn sampled_lru(ceiling: usize) -> Result<Self, StorageError> {
+        Ok(Self {
+            budget: Some(MemoryBudget::new(ceiling)?),
+            eviction: true,
+        })
+    }
+}
+
 /// Construction and admission failures contain no caller-supplied data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
@@ -86,6 +109,7 @@ pub enum StorageError {
     EntryLimitExceeded,
     PayloadLimitExceeded,
     MemoryLimitExceeded,
+    EvictionRecordLimitExceeded,
     ReservationFailed,
 }
 
@@ -96,6 +120,7 @@ impl std::fmt::Display for StorageError {
             Self::EntryLimitExceeded => "storage entry limit exceeded",
             Self::PayloadLimitExceeded => "storage payload limit exceeded",
             Self::MemoryLimitExceeded => "storage memory limit exceeded",
+            Self::EvictionRecordLimitExceeded => "storage eviction record limit exceeded",
             Self::ReservationFailed => "storage reservation failed",
         })
     }
@@ -256,7 +281,7 @@ impl ShardState {
 pub struct Store {
     clock: StoreClock,
     limits: StorageLimits,
-    memory_budget: Option<MemoryBudget>,
+    policy: MemoryPolicy,
     routing: RandomState,
     shards: Vec<Shard>,
     accounting: Mutex<Accounting>,
@@ -299,19 +324,45 @@ impl Store {
         clock: impl Clock + 'static,
         max_memory_bytes: Option<usize>,
     ) -> Result<Self, StorageError> {
+        Self::with_clock_and_policy(
+            limits,
+            shard_count,
+            clock,
+            MemoryPolicy::noeviction(max_memory_bytes)?,
+            true,
+        )
+    }
+
+    pub fn with_memory_policy(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        policy: MemoryPolicy,
+    ) -> Result<Self, StorageError> {
+        Self::with_clock_and_policy(limits, shard_count, SystemClock, policy, true)
+    }
+
+    fn with_clock_and_policy(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        clock: impl Clock + 'static,
+        policy: MemoryPolicy,
+        enable_index: bool,
+    ) -> Result<Self, StorageError> {
         limits.validate()?;
-        let memory_budget = max_memory_bytes.map(MemoryBudget::new).transpose()?;
         let mut shards = Vec::new();
         shards
             .try_reserve_exact(shard_count.get())
             .map_err(|_| StorageError::ReservationFailed)?;
         shards.resize_with(shard_count.get(), || Shard {
-            state: Mutex::new(ShardState::default()),
+            state: Mutex::new(ShardState {
+                index: (enable_index && policy.eviction).then(ResidentIndex::default),
+                ..ShardState::default()
+            }),
         });
         Ok(Self {
             clock: StoreClock::new(clock),
             limits,
-            memory_budget,
+            policy,
             routing: RandomState::new(),
             shards,
             accounting: Mutex::new(Accounting::default()),
@@ -346,11 +397,12 @@ impl Store {
     /// Copy only the visible bytes of a new key and each accepted value.
     /// Both checks use physical residency. Only success clears the deadline.
     pub async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        self.validate_live_set(key, value)?;
         let mut shard = self.shards[self.shard_index(key)].state.lock().await;
         let old_len = shard.entries.get(key).map(|entry| entry.value.len());
         {
             let current = self.accounting.lock().await;
-            self.admit_set(*current, shard.usage(), old_len, key.len(), value.len())?;
+            self.plan_set(&shard, *current, key, value.len())?;
         }
 
         // Keep the key stable while allowing other shards to commit during
@@ -376,12 +428,13 @@ impl Store {
         value_len: usize,
         prepared: Result<PreparedSet, StorageError>,
     ) -> Result<(), StorageError> {
-        let mut next = self.admit_set(*current, shard.usage(), old_len, key.len(), value_len)?;
-        // A deterministic limit error takes precedence over a reservation failure.
-        if let Some(links) = shard.install_set(key, prepared?) {
-            shard.unlink(key, links, &mut next);
-        }
-        *current = next;
+        debug_assert_eq!(
+            old_len,
+            shard.entries.get(key).map(|entry| entry.value.len())
+        );
+        let plan = self.plan_set(shard, *current, key, value_len)?;
+        // Admission and effect sizing take precedence over reservation failure.
+        plan.apply_local(shard, current, key, prepared?);
         Ok(())
     }
 
@@ -405,7 +458,7 @@ impl Store {
             usage.payload_bytes = self.admit_bytes(usage.payload_bytes, key_len)?;
         }
         usage.payload_bytes = self.admit_bytes(usage.payload_bytes, value_len)?;
-        if let Some(budget) = self.memory_budget {
+        if let Some(budget) = self.policy.budget {
             let other = before
                 .charge()
                 .checked_sub(local.charge())

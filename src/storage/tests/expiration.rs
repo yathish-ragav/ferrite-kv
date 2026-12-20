@@ -24,6 +24,10 @@ impl ManualClock {
         self.set(self.time.load(SeqCst).checked_add(ms).unwrap());
     }
 
+    pub(super) fn fail(&self) {
+        self.failed.store(true, SeqCst);
+    }
+
     pub(super) fn reads(&self) -> usize {
         self.reads.load(SeqCst)
     }

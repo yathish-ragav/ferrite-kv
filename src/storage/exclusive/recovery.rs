@@ -1,5 +1,5 @@
 use super::{Exclusive, Expiry, PrepareError};
-use crate::persistence::Effect;
+use crate::persistence::{Effect, VersionedEffect};
 use crate::storage::{Accounting, Bytes, Expiration, ShardState, StorageError};
 
 impl Exclusive {
@@ -40,6 +40,47 @@ impl Exclusive {
         Ok(())
     }
 
+    pub(crate) fn replay_versioned_record(
+        &mut self,
+        time: u64,
+        effect: &VersionedEffect<'_>,
+    ) -> Result<(), PrepareError> {
+        let (victims, key, value) = match effect {
+            VersionedEffect::Legacy(Effect::Set { key, value }) => (&[][..], *key, *value),
+            VersionedEffect::Legacy(effect) => return self.replay_record(time, effect),
+            VersionedEffect::EvictSet {
+                victims,
+                key,
+                value,
+            } => {
+                if victims.is_empty() {
+                    return Err(PrepareError::InvalidHistory);
+                }
+                (victims.as_slice(), *key, *value)
+            }
+        };
+        if time < self.floor() {
+            return Err(PrepareError::InvalidHistory);
+        }
+        self.store.clock.advance_floor(time);
+        let mut prepared = match self.prepare_composite(key, value, Some(victims)) {
+            Err(PrepareError::Storage(
+                StorageError::EntryLimitExceeded
+                | StorageError::PayloadLimitExceeded
+                | StorageError::MemoryLimitExceeded,
+            )) => {
+                self.sweep(time);
+                self.prepare_composite(key, value, Some(victims))?
+            }
+            other => other?,
+        };
+        if prepared.time() != time || prepared.effect() != *effect {
+            return Err(PrepareError::InvalidHistory);
+        }
+        prepared.apply();
+        Ok(())
+    }
+
     fn sweep(&mut self, time: u64) {
         for shard in &mut self.store.shards {
             let state = shard.state.get_mut();
@@ -50,7 +91,7 @@ impl Exclusive {
     /// Only after a clean scan. Recompute charges and rebuild the rings
     /// from the surviving map entries with constant auxiliary space.
     pub(crate) fn finish_replay(&mut self, saved: u64) -> Result<(), PrepareError> {
-        self.finish_replay_with_index(saved, false)
+        self.finish_replay_with_index(saved, self.store.policy.eviction)
     }
 
     pub(super) fn finish_replay_with_index(

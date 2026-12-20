@@ -15,12 +15,17 @@ use crate::{
     storage::{Clock, Ttl},
 };
 
+mod composite;
 mod memory;
 mod model;
 mod replay_tests;
 
 thread_local! {
     static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(in crate::storage) fn fail_reservation(stage: &'static str) {
+    FAIL.set(Some(stage));
 }
 
 pub(in crate::storage) fn reservation(stage: &str) -> Result<(), StorageError> {

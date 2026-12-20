@@ -1,4 +1,4 @@
-//! Versioned AOF records, structural validation and format-1 semantic replay.
+//! Versioned AOF records, structural validation and semantic replay.
 //!
 //! A structurally valid effect is not necessarily applicable to a database.
 //! Read-only validation is separate from the Linux file owner and offline repair.
@@ -10,8 +10,10 @@ pub mod owner;
 mod prefix;
 pub(crate) mod replay;
 
-pub(crate) use effect::{MAX_BULK, validate_del_bounds};
-pub use replay::{ReplayError, ReplayFailure, ReplayReport, validate_replay};
+pub(crate) use effect::{MAX_BULK, set_payload_size, validate_del_bounds};
+pub use replay::{
+    ReplayError, ReplayFailure, ReplayReport, validate_replay, validate_replay_versioned,
+};
 
 pub use effect::{
     Effect, VersionedEffect, decode_effect, decode_effect_versioned, encode_effect,

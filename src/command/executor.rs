@@ -95,6 +95,7 @@ fn storage_error_response(error: StorageError) -> Response {
         StorageError::EntryLimitExceeded => "ERR storage entry limit exceeded",
         StorageError::PayloadLimitExceeded => "ERR storage payload limit exceeded",
         StorageError::MemoryLimitExceeded => "ERR storage memory limit exceeded",
+        StorageError::EvictionRecordLimitExceeded => "ERR storage eviction record limit exceeded",
         StorageError::ReservationFailed => "ERR storage reservation failed",
     })
 }

@@ -118,6 +118,8 @@ completeness.
 | `InvalidLimits` | `ERR invalid storage limits` |
 | `EntryLimitExceeded` | `ERR storage entry limit exceeded` |
 | `PayloadLimitExceeded` | `ERR storage payload limit exceeded` |
+| `MemoryLimitExceeded` | `ERR storage memory limit exceeded` |
+| `EvictionRecordLimitExceeded` | `ERR storage eviction record limit exceeded` |
 | `ReservationFailed` | `ERR storage reservation failed` |
 
 Error bodies are fixed FerriteKV messages and contain no request bytes.
@@ -125,15 +127,16 @@ Direct library callers supply their own argument size and work limits.
 The decoder and encoder apply their respective framing and response limits
 when used. See the [library resource limits](SECURITY.md#library-commands-and-storage).
 
-### Proposed M6 storage errors
+### M6 storage errors
 
-The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) proposes
+The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) defines
 `ERR storage memory limit exceeded` and
 `ERR storage eviction record limit exceeded` as additional static SET
 rejections. Both fit the existing 46-byte line reply budget, permit pipeline
-continuation and leave the prepared mutation unapplied. The accepted error
-mapping above remains current at M6A. The proposed internal AOF EVICTSET
-effect adds no client command or wire syntax.
+continuation and leave the prepared mutation unapplied. M6D maps both
+errors through the shared and persistent storage rejection paths. The
+executable retains its legacy default policy until M6E. The internal AOF
+EVICTSET effect adds no client command or wire syntax.
 
 ## Connection commands
 

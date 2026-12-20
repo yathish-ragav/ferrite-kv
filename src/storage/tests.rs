@@ -9,6 +9,7 @@ use super::*;
 
 mod adversarial;
 mod concurrency;
+mod eviction;
 mod expiration;
 mod memory;
 mod sharding;

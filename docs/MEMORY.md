@@ -1,8 +1,8 @@
 # FerriteKV memory management contract
 
-**M6A and M6B independently accepted. M6C codec implementation pending
-independent engineering review and CI.** This is the normative contract for
-M6B–M6F, including its acceptance matrix. The M6A entry revision retains
+**M6A–M6C independently accepted. M6D atomic storage and semantic replay
+implemented, pending independent engineering review and CI.** This is the
+normative contract for M6B–M6F, including its acceptance matrix. The M6A entry revision retains
 the accepted
 [M2](milestones/M2-ACCEPTANCE.md), [M3](milestones/M3-ACCEPTANCE.md),
 [M4](milestones/M4-ACCEPTANCE.md) and [M5](milestones/M5-ACCEPTANCE.md)
@@ -26,10 +26,10 @@ library use, with a minimum configured ceiling of 256 bytes. The existing
 constructors select no ceiling. The private owner
 has the corresponding construction path. Recency, dense index preparation,
 removal repair and private rebuild are internally exercised, with the
-sampling overlay and nominal-share arithmetic available in the internal
-test build for deterministic checks. The executable still uses format 1
-and noeviction without an approximate ceiling. Pressure-driven victim
-selection and startup settings belong to later gates.
+sampling overlay and nominal-share arithmetic originally available in the
+internal test build for deterministic checks. M6D integrates these primitives
+into the library storage paths. The executable uses format 1 and noeviction
+without an approximate ceiling.
 
 ### M6B local verification
 
@@ -48,13 +48,87 @@ full suite passed with host access. Independent engineering review and
 GitHub Actions #61 passed at
 `5c884c67159668798ce7785d816d28bc6aa9f617`.
 
+### M6D implementation
+
+M6C was independently accepted at
+`7495add9e1741dd32e35cdc42909d69732147cab` with GitHub Actions #62
+and 366 default Rust tests. M6D adds validated `MemoryPolicy::noeviction`
+and `MemoryPolicy::sampled_lru` construction through
+`Store::with_memory_policy` and the private exclusive backend. Sampled LRU
+requires a ceiling of at least 256 bytes. Legacy constructors retain their
+defaults and existing exact limit checks.
+
+The shared planner uses checked wide provisional projections and the
+fixed-size sparse sampling overlay. It owns at most sixteen normalized
+victim handles per plan. It checks the canonical effect size with the same
+codec arithmetic used by format 2. The first plan is discarded before
+fallible target preparation. The final plan is recomputed while the
+destination shard and accounting are protected. Only its nonce is published
+on success. A rejected or cancelled SET may advance the effective clock
+floor, reserve spare capacity or promote shared backing during preparation.
+Committed residents, deadlines, index positions, recency and sampler
+nonce are preserved. Independent clock observations and maintenance can
+still advance time or reclaim expired residents.
+
+Private composite preparation freezes the final decision time, owns all
+victim handles, reserves the target resources and the exact live-victim
+reference-list capacity before returning. The canonical effect can be
+borrowed once from the prepared object and its reserved reference list.
+Its consuming application uses the common removal, expiration, dense-index
+and target installation primitives without additional fallible work.
+The legacy format-1 prepared interfaces remain available to the owner.
+
+Read-only `validate_replay_versioned` explicitly selects the format and
+memory policy. Historical replay prepares recorded victims across their
+current shards and leaves sampling indexes disabled throughout the scan.
+Capacity failure triggers a sweep at the record time and a fresh admission
+decision. After clean EOF, recovery applies the saved floor and restart
+clock, reconciles counters, filters expired residents and privately rebuilds
+the required indexes with reset recency. No recovery state escapes on
+failure. M6E owns file initialization, reopen, append, repair and runtime
+startup integration.
+
+### M6D local verification
+
+The accepted branch and HEAD, the live upstream and the four M2–M5
+functional tags were verified. The 366 M6C test names are all retained.
+M6D adds 23 deterministic library tests, for 389 passing default Rust
+tests (319 library, 7 executable unit, 36 server-runtime and 27 TCP
+integration). Coverage extends M6-01–07 and M6-09 through:
+
+- Independent dense-array and resident-map comparisons, exact accounting,
+  all 64 shard counts, pressure from each ceiling, local starvation,
+  sparse capacity, target exclusion, recency ties and snapshot lifetime.
+- Scripted draws with nonce wrap, 80 inspections per check and 160 across
+  both checks, sixteen removals, conservative exhaustion and record-size
+  rejection. Controlled clocks verify equality, expired preference,
+  rollback, unavailable time and the lazy sample bound.
+- Injected map, index, key, value and handle preparation failures,
+  canonical-reference reservation failures, private index rebuild failure,
+  and changed final admission and sizing after distinct-shard competition.
+  Controlled polls exercise cancellation, readers, deletion, expiry
+  renewal, maintenance and a queued SET around composite publication.
+- Canonical private effects, frozen time, mixed legacy and composite
+  replay against a sequential resident model, changed shard routing,
+  both live policies, changed ceilings, missing/expired victims, saved
+  floor, restart clock failure and incomplete-tail rejection.
+
+All seven repository verification commands completed successfully locally
+(`cargo fmt --all`, `cargo fmt --all --check`,
+`cargo check --locked --all-targets`, `cargo test --locked`,
+`cargo clippy --locked --all-targets -- -D warnings`,
+`cargo build --locked --release`, and `git diff --check`).
+The full Rust suite used host access for loopback and persistence fixtures.
+Independent engineering review and CI of M6D remain pending. No benchmarks,
+readiness rehearsals or EXP-002 qualification were performed.
+
 | Source boundary | Consequence for M6 |
 | --- | --- |
 | [`Store`, `ShardState`, `Accounting`](../src/storage/mod.rs) | One randomized routing seed, 1–64 Tokio-mutex shards, global R/P/V under accounting. SET holds one shard across two checks and fallible reservation. GET holds only its shard. Extend common accounting and preparation, preserve lock order and fresh global check. |
 | [Expiration](../src/storage/expiration.rs), [clock](../src/storage/clock.rs), [maintenance](../src/storage/maintenance.rs) | A circular volatile-key ring, D = T live, a nondecreasing clock floor, physical reclamation through `remove_charged`, bounded 8 × 4 maintenance. Maintain the additional index through every removal and keep the expiry cursor independent. |
-| [`Exclusive`, `Prepared`](../src/storage/exclusive.rs) | Private Store and mutable borrow across append; `Edit` currently represents exactly one SET, batch DEL or expiry edit. Extend to one prepared composite edit with owned victim handles; never invoke shared SET after append. |
+| [`Exclusive`, `Prepared`](../src/storage/exclusive.rs), [composite](../src/storage/exclusive/composite.rs) | Private Store and mutable borrow across append. M6D adds a consuming prepared composite with owned victim handles and canonical effect preparation. The format-1 owner path continues through `Prepared`. |
 | [Effect](../src/persistence/effect.rs), [format](../src/persistence/format.rs), [prefix](../src/persistence/prefix.rs) | M6C versions the closed effect grammar, framing and structural scanner, including partial headers and encoder scratch. Both formats retain the 2 MiB payload, 1 MiB bulk and CRC chain. |
-| [Semantic replay](../src/storage/exclusive/recovery.rs), [replay reader](../src/persistence/replay.rs) | Reuses preparation and compares canonical effects, sweeps at historical T on pressure, reconciles on clean EOF. Explicit eviction needs a dedicated historical transition, independent of live policy and routing. |
+| [Semantic replay](../src/storage/exclusive/recovery.rs), [replay reader](../src/persistence/replay.rs) | Reuses preparation and compares canonical effects, sweeps at historical T on pressure, reconciles on clean EOF. Recorded eviction uses the dedicated private transition independent of live policy and routing. |
 | [Owner](../src/persistence/owner.rs), [file operations](../src/persistence/owner/files.rs), [offline repair](../src/persistence/owner/repair.rs) | `Journal::commit` encodes, publishes floor, appends, applies, then releases per policy. Format identity must reach initialization, metadata updates, validation and authorized repair. A complete candidate payload in a partial tail also receives semantic validation in repair. |
 | [Runtime](../src/persistence/runtime.rs), [config](../src/config.rs), [main](../src/main.rs), [persistent startup](../src/server/persistent.rs), [executor](../src/command/executor.rs) | Security preflight precedes store/queue/owner allocation and file effects; FIFO has 16 total permits. Static storage rejections are mapped in both executors. Add explicit opt-in without exposing new commands, changing metadata replies or admitting unauthorized work. |
 
@@ -364,9 +438,9 @@ version-aware framing methods and `validate_prefix_versioned`. The shared
 scanner checks the selected magic at every boundary. The existing
 format-1 effect variants and public APIs remain available. Composite
 effects use bounded borrowed arguments and the exact-size grammar proof
-below. The executable, semantic replay, file owner and offline repair keep
-their format-1 paths. Composite application and persistent format selection
-in serving paths require subsequent implementation gates.
+below. The executable, file owner and offline repair keep their format-1 paths.
+M6D adds explicit version-aware semantic replay and private composite
+application. Persistent format selection in serving paths requires M6E.
 
 M6C local verification retains every one of the 355 accepted M6B test
 names and adds 11 deterministic library tests (366 total: 296 library,
@@ -378,7 +452,8 @@ markers and every cut in representative records. Independent discrete
 wire-length and bounded byte-completion oracles check partial payload
 feasibility. All seven repository verification commands passed locally,
 with host access for the full loopback and ext4 persistence suite.
-Independent engineering review and CI are pending.
+Independent engineering review and GitHub Actions #62 passed at
+`7495add9e1741dd32e35cdc42909d69732147cab`.
 
 Format 1 remains byte-for-byte compatible and disallows composite effects.
 Format 2 uses the M4 binary framing, offsets, field sizes, big endian

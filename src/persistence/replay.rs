@@ -1,8 +1,8 @@
 use std::io::Read;
 
-use super::{CodecError, Metadata, Prefix, PrefixError, Tail, prefix};
+use super::{CodecError, Format, Metadata, Prefix, PrefixError, Tail, prefix};
 use crate::storage::{
-    Clock, ExpireError, ShardCount, StorageError, StorageLimits, SystemClock,
+    Clock, ExpireError, MemoryPolicy, ShardCount, StorageError, StorageLimits, SystemClock,
     exclusive::{Exclusive, PrepareError},
 };
 
@@ -140,4 +140,89 @@ pub(super) fn replay_prefix(
             })
     })?;
     Ok((owner, scan))
+}
+
+/// Explicit version-aware read-only semantic validation with a validated
+/// memory policy. The private state is discarded even on success.
+pub fn validate_replay_versioned(
+    format: Format,
+    reader: impl Read,
+    extent: u64,
+    metadata: &[u8],
+    limits: StorageLimits,
+    shards: ShardCount,
+    policy: MemoryPolicy,
+) -> Result<ReplayReport, ReplayError> {
+    let (mut owner, prefix) = replay_versioned(
+        reader,
+        extent,
+        metadata,
+        ReplayOptions {
+            format,
+            limits,
+            shards,
+            policy,
+        },
+        SystemClock,
+    )?;
+    let (residents, payload_bytes, volatile) = owner.totals();
+    Ok(ReplayReport {
+        prefix,
+        floor: owner.floor(),
+        residents,
+        payload_bytes,
+        volatile,
+    })
+}
+
+pub(crate) struct ReplayOptions {
+    pub(crate) format: Format,
+    pub(crate) limits: StorageLimits,
+    pub(crate) shards: ShardCount,
+    pub(crate) policy: MemoryPolicy,
+}
+
+pub(crate) fn replay_versioned(
+    reader: impl Read,
+    extent: u64,
+    metadata: &[u8],
+    options: ReplayOptions,
+    clock: impl Clock + 'static,
+) -> Result<(Exclusive, Prefix), ReplayError> {
+    let ReplayOptions {
+        format,
+        limits,
+        shards,
+        policy,
+    } = options;
+    let metadata = Metadata::decode_versioned(format, metadata).map_err(|kind| PrefixError {
+        last_valid: None,
+        kind,
+    })?;
+    let mut owner =
+        Exclusive::with_memory_policy(limits, shards, clock, policy, true).map_err(|error| {
+            ReplayError {
+                last_valid: None,
+                kind: ReplayFailure::Storage(error),
+            }
+        })?;
+    let scan = prefix::scan_versioned(format, reader, extent, metadata, |previous, record| {
+        owner
+            .replay_versioned_record(record.header.time, &record.effect)
+            .map_err(|error| ReplayError {
+                last_valid: Some(previous),
+                kind: error.into(),
+            })
+    })?;
+    let failure = |kind| ReplayError {
+        last_valid: Some(scan.prefix),
+        kind,
+    };
+    if scan.tail != Tail::Clean {
+        return Err(failure(ReplayFailure::IncompleteTail));
+    }
+    owner
+        .finish_replay(metadata.floor)
+        .map_err(|error| failure(error.into()))?;
+    Ok((owner, scan.prefix))
 }

@@ -713,10 +713,23 @@ width gaps. It verifies the version, predecessor, time, synchronized
 boundary and every available checksum byte. A structurally possible tail
 is diagnostic only.
 
-M6C is pending independent engineering review and CI. The executable,
-semantic replay, file owner and repair continue using the accepted format-1
-interfaces. Composite storage transitions, historical replay and version
-selection at startup remain later gates.
+M6C passed independent engineering review and GitHub Actions #62 at
+`7495add9e1741dd32e35cdc42909d69732147cab`. M6D implements private
+composite preparation and consuming application, plus read-only streaming
+semantic recovery through `validate_replay_versioned`. The historical
+scanner uses the explicit selected format. A composite record validates
+all recorded victims at its timestamp, including equality, and releases
+their exact charges across the current routing. Admission may sweep
+strictly expired residents and retry with recomputed target residency.
+Sampling and recency remain inactive until clean EOF. The saved floor and
+fresh restart time then filter expiration, reconcile charges and rebuild
+required indexes. A malformed record, invalid history, incomplete tail,
+reportable allocation failure or unavailable restart clock discards the
+private state.
+
+The executable, file owner and repair use the accepted format-1 interfaces.
+Version-aware initialization, reopen, durable append, barriers, repair
+authorization and startup settings remain the M6E integration gate.
 
 ## Failure state matrix
 

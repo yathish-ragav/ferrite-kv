@@ -233,7 +233,7 @@ pub(super) fn scan<E: From<PrefixError>>(
     })
 }
 
-fn scan_versioned<E: From<PrefixError>>(
+pub(super) fn scan_versioned<E: From<PrefixError>>(
     format: Format,
     mut reader: impl Read,
     extent: u64,

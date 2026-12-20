@@ -94,6 +94,9 @@ The [acceptance matrix](../MEMORY.md#deterministic-acceptance-matrix) and
 accounting/index primitives first, versioned codec next, then atomic
 storage and semantic replay, file owner/runtime integration and final
 verification. M6B passed independent engineering review and GitHub Actions
-#61 at `5c884c67159668798ce7785d816d28bc6aa9f617`. M6C implements
-the versioned structural codec and awaits independent engineering review
-and CI. Subsequent implementation gates require separate authorization.
+#61 at `5c884c67159668798ce7785d816d28bc6aa9f617`. M6C passed independent
+engineering review and GitHub Actions #62 at
+`7495add9e1741dd32e35cdc42909d69732147cab`. M6D implements bounded local
+pressure planning, private composite transitions and versioned semantic
+replay and awaits independent engineering review and CI. Subsequent
+implementation gates require separate authorization.

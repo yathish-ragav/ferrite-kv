@@ -1,4 +1,4 @@
-//! Optional shard-local metadata. No sampling policy is enabled in M6B.
+//! Optional shard-local recency, dense keys and sampling state.
 
 use bytes::Bytes;
 
@@ -26,6 +26,7 @@ impl Stamp {
 pub(super) struct ResidentIndex {
     pub(super) keys: Vec<Bytes>,
     pub(super) clock: Stamp,
+    pub(super) sampler: super::sampling::Sampler,
 }
 
 impl ShardState {

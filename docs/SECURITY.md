@@ -164,7 +164,12 @@ allocation, AOF startup or bind. Authorized ordinary SET is the only client
 operation that can initiate eviction. Authentication, metadata responses,
 command descriptors and connection-local authorization precedence retain
 the M5 contract. Format selection and replay preserve M4's fail-closed
-behavior. M6B introduces no executable memory settings or enabled eviction.
+behavior. M6D exposes validated sampled LRU for direct library storage
+use and read-only versioned replay. Its canonical SET and composite sizing
+checks enforce the 1 MiB bulk and 2 MiB record payload limits before any
+victim removal. Expected size and capacity failures use static storage
+errors. The executable retains noeviction and format 1 until M6E security
+preflight and runtime integration.
 
 ### Persistence
 

@@ -1,6 +1,7 @@
-//! Bounded sampling primitives exercised internally before pressure planning
-//! is integrated. No resident is examined or removed by these operations.
+//! Fixed-size virtual sampling overlays. These operations inspect slots
+//! without changing the resident vector.
 
+#[cfg(test)]
 use super::Stamp;
 use std::hash::{BuildHasher, RandomState};
 
@@ -9,13 +10,13 @@ const EXCLUSIONS: usize = 17; // destination plus sixteen planned removals
 
 /// A virtual dense array initially containing its own positions. Each
 /// swap-remove needs at most one mapping. No allocation or population scan.
-struct Slots<const N: usize> {
+pub(super) struct Slots<const N: usize> {
     len: usize,
     changes: [Option<(usize, usize)>; N],
 }
 
 impl<const N: usize> Slots<N> {
-    fn new(len: usize) -> Self {
+    pub(super) fn new(len: usize) -> Self {
         Self {
             len,
             changes: [None; N],
@@ -31,7 +32,7 @@ impl<const N: usize> Slots<N> {
             .unwrap_or(position)
     }
 
-    fn exclude(&mut self, position: usize) {
+    pub(super) fn exclude(&mut self, position: usize) {
         let last = self.get(self.len - 1);
         assert!(position < self.len);
         self.len -= 1;
@@ -56,12 +57,12 @@ impl<const N: usize> Slots<N> {
 
 /// Pair the stable pre-round virtual position with its real resident slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Candidate {
-    position: usize,
-    slot: usize,
+pub(super) struct Candidate {
+    pub(super) position: usize,
+    pub(super) slot: usize,
 }
 
-fn draw_round(
+pub(super) fn draw_round(
     available: &Slots<EXCLUSIONS>,
     mut draw: impl FnMut() -> u64,
 ) -> [Option<Candidate>; CANDIDATES] {
@@ -79,19 +80,44 @@ fn draw_round(
     candidates
 }
 
-struct Sampler {
+pub(super) struct Sampler {
     seed: RandomState,
-    nonce: u64,
+    pub(super) nonce: u64,
+    #[cfg(test)]
+    pub(super) script: Option<[u64; CANDIDATES]>,
+    #[cfg(test)]
+    pub(super) draws: std::cell::Cell<usize>,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            seed: RandomState::new(),
+            nonce: 0,
+            #[cfg(test)]
+            script: None,
+            #[cfg(test)]
+            draws: Default::default(),
+        }
+    }
 }
 
 impl Sampler {
-    fn draw(&self, provisional: &mut u64) -> u64 {
+    pub(super) fn draw(&self, provisional: &mut u64) -> u64 {
         let value = self.seed.hash_one(*provisional);
+        #[cfg(test)]
+        let value = {
+            self.draws.set(self.draws.get() + 1);
+            self.script.map_or(value, |script| {
+                script[(*provisional % CANDIDATES as u64) as usize]
+            })
+        };
         *provisional = provisional.wrapping_add(1);
         value
     }
 }
 
+#[cfg(test)]
 fn older(a: (Stamp, &[u8]), b: (Stamp, &[u8])) -> bool {
     a < b
 }
@@ -147,6 +173,7 @@ fn m6_sampling_nonce_wrap_and_discarded_draws_binary_ties() {
     let sampler = Sampler {
         seed: RandomState::new(),
         nonce: u64::MAX,
+        ..Sampler::default()
     };
     let mut provisional = sampler.nonce;
     let first = sampler.draw(&mut provisional);

@@ -243,6 +243,30 @@ pub(super) fn encoding<'e, 'a>(
     })
 }
 
+/// Exact canonical size without allocating an effect or its payload.
+pub(crate) fn set_payload_size(
+    victims: &[&[u8]],
+    key: &[u8],
+    value_len: usize,
+) -> Result<usize, CodecError> {
+    if victims.len() > MAX_VICTIMS {
+        return Err(CodecError::Effect);
+    }
+    let shape = if victims.is_empty() {
+        Shape::Set
+    } else {
+        Shape::EvictSet(victims.len())
+    };
+    let mut len = shape.prefix(&mut [0; 32]).len();
+    for (i, victim) in victims.iter().enumerate() {
+        len = with_bulk(len, victim.len())?;
+        if *victim == key || victims[..i].contains(victim) {
+            return Err(CodecError::Effect);
+        }
+    }
+    with_bulk(with_bulk(len, key.len())?, value_len)
+}
+
 pub(super) fn encoding_versioned<'e, 'a>(
     format: Format,
     effect: &'e VersionedEffect<'a>,
@@ -259,15 +283,7 @@ pub(super) fn encoding_versioned<'e, 'a>(
                 return Err(CodecError::Effect);
             }
             let shape = Shape::EvictSet(victims.len());
-            let mut len = shape.prefix(&mut [0; 32]).len();
-            for (i, victim) in victims.iter().enumerate() {
-                len = with_bulk(len, victim.len())?;
-                if victim == key || victims[..i].contains(victim) {
-                    return Err(CodecError::Effect);
-                }
-            }
-            len = with_bulk(len, key.len())?;
-            len = with_bulk(len, value.len())?;
+            let len = set_payload_size(victims, key, value.len())?;
             Ok(Encoding {
                 effect: EncodingEffect::EvictSet {
                     victims,

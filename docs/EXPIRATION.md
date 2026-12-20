@@ -239,10 +239,10 @@ foreground removal or replacement.
 ### M6 interaction
 
 The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) defines
-an optional future pressure path for SET. M6B retains the accepted M3
-noeviction path, with exact local R/P/V and a library-only optional nominal
-ceiling. The common removal transition repairs dense resident index slots
-when internally enabled. Expired residents remain charged until physical removal,
+an optional pressure path for SET implemented in M6D library storage.
+The accepted M3 noeviction path retains exact local R/P/V with an optional
+nominal ceiling. The common removal transition repairs dense resident
+index slots when sampled LRU is enabled. Expired residents remain charged until physical removal,
 and the deadline equality and monotone-floor rules are unchanged. Sampled
 pressure decisions use a lazy effective time at each admission check and
 stage expired residents ahead of live candidates within the sample. No
@@ -250,7 +250,11 @@ victim is removed on a rejected SET. A prepared composite removal and SET
 publishes counters, expiry links and sampling slots together. Durable live
 victims require an explicit atomic record, while expiry removals retain their
 historical D < T proof. Background maintenance and exact DBSIZE keep their
-existing bounds and semantics. See the [planned durable transition](MEMORY.md#durable-transition).
+existing bounds and semantics. See the [durable transition](MEMORY.md#durable-transition). The private
+composite preparation preserves its final time through application.
+Historical replay may sweep proven dead residents at a record timestamp
+when admission requires relief, including recomputing an expired target
+after that sweep. M6E integrates the prepared effect with the file owner.
 
 ### Exact DBSIZE
 
