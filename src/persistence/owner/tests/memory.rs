@@ -69,6 +69,34 @@ fn composite_is_one_record_and_recovers_under_both_policies() {
 }
 
 #[test]
+fn scratch_reservation_failure_returns_no_owner_and_preserves_pair() {
+    for (format, eviction) in [(Format::V1, false), (Format::V2, false), (Format::V2, true)] {
+        let tmp = Temp::new();
+        let options = options(format, eviction);
+        let mut db = FileOwner::open_versioned(&tmp.0, Initialize, Always, options).unwrap();
+        db.set(b"a", b"x").unwrap();
+        db.close().unwrap();
+        let log = tmp.log();
+        let metadata = fs::read(tmp.0.join(files::META)).unwrap();
+
+        EVENTS.with_borrow_mut(Vec::clear);
+        FAIL.set(Some(Stage::ScratchReserve));
+        assert!(matches!(
+            FileOwner::open_versioned(&tmp.0, Reopen, Always, options),
+            Err(Error::Codec(CodecError::Allocation))
+        ));
+        assert!(!EVENTS.with_borrow(|events| events.contains(&Stage::AofSync)));
+        assert_eq!(tmp.log(), log);
+        assert_eq!(fs::read(tmp.0.join(files::META)).unwrap(), metadata);
+
+        let mut db = FileOwner::open_versioned(&tmp.0, Reopen, Always, options).unwrap();
+        assert_eq!(db.get(b"a").unwrap().as_deref(), Some(&b"x"[..]));
+        assert_eq!(db.status().unwrap().0.sequence, 1);
+        db.close().unwrap();
+    }
+}
+
+#[test]
 fn format_selection_never_modifies_mismatched_pair_or_stale_temp() {
     for (actual, wrong) in [(Format::V1, Format::V2), (Format::V2, Format::V1)] {
         let tmp = Temp::new();

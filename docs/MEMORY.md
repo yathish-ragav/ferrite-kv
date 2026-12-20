@@ -1,7 +1,8 @@
 # FerriteKV memory management contract
 
-**M6A–M6D independently accepted. M6E file owner and runtime integration
-implemented, pending independent engineering review and CI.** This is the
+**M6A–M6E independently accepted. M6F integrated verification is pending
+independent engineering review and CI, as is overall M6 functional acceptance.**
+See the [M6 acceptance record](milestones/M6-ACCEPTANCE.md). This is the
 normative contract for M6B–M6F, including its acceptance matrix. The M6A entry revision retains
 the accepted
 [M2](milestones/M2-ACCEPTANCE.md), [M3](milestones/M3-ACCEPTANCE.md),
@@ -173,9 +174,26 @@ All seven repository commands completed successfully locally
 `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo build --locked --release` and `git diff --check`).
 The final suite used authorized host access for the existing real-loopback
-and ext4 fixtures. CI and independent engineering review of M6E remain
-pending. Device power-loss behavior, external deployment and EXP-002 host
+and ext4 fixtures. M6E passed independent engineering review at
+`aeb769ec59278b8b4e3106344f68f60e3f29075d` and
+[GitHub Actions #64](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50622201164).
+Device power-loss behavior, external deployment and EXP-002 host
 qualification remain unverified.
+
+### M6F integrated verification
+
+The [M6 acceptance record](milestones/M6-ACCEPTANCE.md) reconciles M6-01–13,
+retains the 405 accepted default Rust test names, adds one test-only
+encoder scratch reservation failure regression and seven ownership-lock
+lifecycle regressions. A reviewed corrective ownership guard explicitly
+releases the lock after dependent descriptor closure. The corrected host
+suite passes 413 default Rust tests. All 16 Redis 6.0.16 ordinary-command
+and expiration correctness campaigns and ten authentication/client
+configurations pass against the corrected release. Eviction is disabled
+for the differential campaigns in memory and with both AOF formats under
+every durability policy. The acceptance record preserves both intermittent
+failure observations and the unresolved exact schedules. Final combined
+patch review and CI remain pending.
 
 | Source boundary | Consequence for M6 |
 | --- | --- |

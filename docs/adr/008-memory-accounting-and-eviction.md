@@ -101,6 +101,10 @@ pressure planning, private composite transitions and versioned semantic
 replay and passed independent engineering review and
 [GitHub Actions #63](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50606009912)
 at `29641061e51050d02022a0b3cd324efe4707943a`. M6E implements explicit
-versioned file ownership and runtime configuration, pending independent
-engineering review and CI. Subsequent implementation gates require
+versioned file ownership and runtime configuration and passed independent
+engineering review and
+[GitHub Actions #64](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50622201164)
+at `aeb769ec59278b8b4e3106344f68f60e3f29075d`.
+The [M6F integrated verification](../milestones/M6-ACCEPTANCE.md) is
+pending independent review and CI. Subsequent implementation gates require
 separate authorization.

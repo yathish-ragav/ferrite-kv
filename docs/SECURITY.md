@@ -170,7 +170,9 @@ checks enforce the 1 MiB bulk and 2 MiB record payload limits before any
 victim removal. Expected size and capacity failures use static storage
 errors. M6E validates the explicit memory settings after security preflight and
 before backend construction. The executable defaults to noeviction, no
-approximate ceiling and format 1.
+approximate ceiling and format 1. The [M6F integrated verification](milestones/M6-ACCEPTANCE.md)
+repeats the M5 client fixture and checks authenticated sampled LRU, startup
+precedence and static errors through the existing deterministic suite.
 
 ### Persistence
 

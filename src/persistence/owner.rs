@@ -101,6 +101,8 @@ enum Stage {
     Replace,
     DirectorySync,
     Replay,
+    #[cfg(test)]
+    ScratchReserve,
     AofSync,
     Encode,
     Append,
@@ -489,6 +491,8 @@ impl FileOwner {
         }
         dir.remove_stale()?;
         let mut buffer = Vec::new();
+        #[cfg(test)]
+        point(Stage::ScratchReserve).map_err(|_| CodecError::Allocation)?;
         buffer
             .try_reserve_exact(MAX_RECORD_BYTES)
             .map_err(|_| CodecError::Allocation)?;

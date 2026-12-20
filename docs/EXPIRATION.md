@@ -239,7 +239,8 @@ foreground removal or replacement.
 ### M6 interaction
 
 The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) defines
-an optional pressure path for SET implemented in M6D library storage.
+an optional pressure path for SET implemented in M6D library storage and
+enabled through explicit M6E startup configuration.
 The accepted M3 noeviction path retains exact local R/P/V with an optional
 nominal ceiling. The common removal transition repairs dense resident
 index slots when sampled LRU is enabled. Expired residents remain charged until physical removal,
@@ -256,6 +257,8 @@ Historical replay may sweep proven dead residents at a record timestamp
 when admission requires relief, including recomputing an expired target
 after that sweep. M6E integrates the prepared effect with the file owner, including durable
 clock-floor publication before append and before releasing rejected turns.
+The [M6F integrated evidence](milestones/M6-ACCEPTANCE.md#integrated-source-and-evidence-matrix)
+retains the existing expiration suite and Redis TTL comparison brackets.
 
 ### Exact DBSIZE
 

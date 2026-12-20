@@ -632,6 +632,7 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
 }
 mod crash;
 pub(in crate::persistence) mod memory;
+mod ownership;
 mod repair;
 
 #[test]

@@ -135,7 +135,8 @@ The [M6 memory contract](MEMORY.md#admission-and-bounded-sampling) defines
 rejections. Both fit the existing 46-byte line reply budget, permit pipeline
 continuation and leave the prepared mutation unapplied. M6D maps both
 errors through the shared and persistent storage rejection paths. The
-executable retains its legacy default policy until M6E. The internal AOF
+executable retains its legacy default policy and supports explicit opt-in
+through M6E startup settings. The internal AOF
 EVICTSET effect adds no client command or wire syntax.
 
 ## Connection commands

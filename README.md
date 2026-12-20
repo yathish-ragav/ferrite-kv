@@ -213,6 +213,9 @@ Use `initialize` once with an empty, service-owned 0700 directory, then
 prevent bind. Review the [durability policies](docs/PERSISTENCE.md#durability-policies)
 before choosing a mode. Persistent sampled LRU requires explicit format 2.
 Format 2 must be selected again on reopen, even when eviction is disabled.
+Reopening with a different shard count is supported. Lowered ceilings can
+reject historical transitions even when the final live dataset would fit.
+Recovery applies recorded victims and never evicts to make a database fit.
 Use a new empty directory to initialize format 2, preserving any format-1
 database. Automatic migration is outside v1 scope.
 
@@ -384,7 +387,7 @@ embedding the library or changing network limits.
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
-| M6 — Memory management | M6A–M6D accepted. M6E file owner and runtime integration pending review and CI |
+| M6 — Memory management | M6A–M6E accepted. [M6F integrated verification](docs/milestones/M6-ACCEPTANCE.md) pending independent review and CI |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |

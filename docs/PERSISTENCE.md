@@ -370,8 +370,16 @@ An I/O error, unexpected extent, invariant failure or application unwind
 leaves the owner stopped. Drop it and recover privately.
 
 Use `close` for checked shutdown. Dropping an owner skips explicit drain
-and close checks. With `Everysec` the first dirty append sets an absolute
-monotonic deadline. Every turn checks it before new work. A blocking idle
+and close checks. On Linux the acquired lock is explicitly unlocked by
+the acquiring process after dependent descriptors are closed, including
+on ordinary drop and unwind. The release-last ordering prevents a
+temporarily inherited open file description from retaining ownership
+after disposal. A forked child must never drive an inherited owner or
+unlock its parent's lock. Checked close reports unlock failure. Drop
+cannot report failure. If unlock fails or the process terminates without
+running cleanup, a surviving inherited descriptor can retain the lock
+until its last reference closes. With `Everysec` the first dirty append
+sets an absolute monotonic deadline. Every turn checks it before new work. A blocking idle
 caller can use `wait_for_sync`, or wake at `sync_deadline` and call
 `sync_if_due`. The caller must drive the owner during idle periods.
 `maintain` performs one bounded cycle. No thread, timer task, network
@@ -733,7 +741,9 @@ append and every metadata publication use the selected magic and CRC.
 Format 2 SET prepares the composite before append, then follows the same
 application and acknowledgement sequence as legacy mutations. The offline
 repair review checks the selected format and candidate semantic history,
-and preserves the original pair. M6E awaits independent review and CI.
+and preserves the original pair. M6E passed independent review and CI #64.
+The [M6F integrated verification](milestones/M6-ACCEPTANCE.md) covers both
+formats and all durability policies; its independent review and CI are pending.
 
 ## Failure state matrix
 

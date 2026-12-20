@@ -222,7 +222,8 @@ sampled LRU through separately authorized implementation gates. M6B
 adds local R/P/V accounting and an optional noeviction ceiling based on
 A = P + 256R to the shared and private storage paths. Recency and dense
 resident index primitives use the existing shard protection and common
-removal path. Sampling metadata is disabled in the executable. M6C adds structural
+removal path. Sampling metadata is disabled by default in the executable.
+M6C adds structural
 encoding and validation of the durable composite effect. M6D enables
 optional sampled LRU through validated library constructors. Both SET
 checks use a provisional destination-shard-only plan with at most five

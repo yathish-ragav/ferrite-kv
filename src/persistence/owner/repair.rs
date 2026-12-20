@@ -147,6 +147,11 @@ impl<'a> RepairReview<'a> {
         Ok(review)
     }
 
+    #[cfg(test)]
+    pub(super) fn clone_locks(&self) -> (File, File) {
+        (self.dir.clone_lock(), self.backup.clone_lock())
+    }
+
     pub fn evidence(&self) -> RepairEvidence {
         self.evidence
     }
