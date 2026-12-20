@@ -369,8 +369,9 @@ version-aware semantic replay through a read-only library entry point.
 The private prepared composite owns its victim handles and target resources
 and freezes the decision time. Semantic recovery verifies explicit victims
 at historical time across current shard routing, applies their releases and
-SET together, and rebuilds indexes after clean EOF. File owner and offline
-repair continue through the accepted format-1 APIs until M6E.
+SET together, and rebuilds indexes after clean EOF. M6E integrates explicit format selection with the existing file owner and
+offline repair. It retains format 1 as the default and requires format 2
+for persistent sampled LRU.
 
 With [persistence enabled](PERSISTENCE.md#m4e-runtime-integration), the
 executable registers signals before starting recovery. It binds only after

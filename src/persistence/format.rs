@@ -317,13 +317,24 @@ pub(super) fn encode_into(
     predecessor_crc: u32,
     effect: &Effect<'_>,
 ) -> Result<(RecordHeader, u32), CodecError> {
+    encode_legacy_into(bytes, Format::V1, sequence, time, predecessor_crc, effect)
+}
+
+pub(super) fn encode_into_versioned(
+    bytes: &mut Vec<u8>,
+    format: Format,
+    sequence: u64,
+    time: u64,
+    predecessor_crc: u32,
+    effect: &VersionedEffect<'_>,
+) -> Result<(RecordHeader, u32), CodecError> {
     encode_payload_into(
         bytes,
-        Format::V1,
+        format,
         sequence,
         time,
         predecessor_crc,
-        effect::encoding(effect, time)?,
+        effect::encoding_versioned(format, effect, time)?,
     )
 }
 
@@ -335,14 +346,7 @@ pub fn encode_record_versioned(
     effect: &VersionedEffect<'_>,
 ) -> Result<Vec<u8>, CodecError> {
     let mut bytes = Vec::new();
-    encode_payload_into(
-        &mut bytes,
-        format,
-        sequence,
-        time,
-        predecessor_crc,
-        effect::encoding_versioned(format, effect, time)?,
-    )?;
+    encode_into_versioned(&mut bytes, format, sequence, time, predecessor_crc, effect)?;
     Ok(bytes)
 }
 
@@ -364,6 +368,24 @@ pub fn write_record_versioned(
         },
     )?;
     writer.write_all(&bytes)
+}
+
+pub(super) fn encode_legacy_into(
+    bytes: &mut Vec<u8>,
+    format: Format,
+    sequence: u64,
+    time: u64,
+    predecessor_crc: u32,
+    effect: &Effect<'_>,
+) -> Result<(RecordHeader, u32), CodecError> {
+    encode_payload_into(
+        bytes,
+        format,
+        sequence,
+        time,
+        predecessor_crc,
+        effect::encoding(effect, time)?,
+    )
 }
 
 fn encode_payload_into(

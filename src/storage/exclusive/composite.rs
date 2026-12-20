@@ -56,6 +56,13 @@ impl PreparedComposite<'_, '_> {
                 .remove_resident(&victim.key, current, |_| ())
                 .expect("prepared victim");
         }
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        crate::persistence::owner::composite_victims_removed();
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        assert!(
+            !super::INTERRUPT_APPLICATION.replace(false),
+            "injected application interruption"
+        );
         let target = self.store.shards[self.index].state.get_mut();
         self.plan
             .install_target(target, current, self.key, self.set);

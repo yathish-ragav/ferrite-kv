@@ -1,6 +1,6 @@
 # FerriteKV memory management contract
 
-**M6A–M6C independently accepted. M6D atomic storage and semantic replay
+**M6A–M6D independently accepted. M6E file owner and runtime integration
 implemented, pending independent engineering review and CI.** This is the
 normative contract for M6B–M6F, including its acceptance matrix. The M6A entry revision retains
 the accepted
@@ -28,7 +28,7 @@ has the corresponding construction path. Recency, dense index preparation,
 removal repair and private rebuild are internally exercised, with the
 sampling overlay and nominal-share arithmetic originally available in the
 internal test build for deterministic checks. M6D integrates these primitives
-into the library storage paths. The executable uses format 1 and noeviction
+into the library storage paths. The executable defaults to format 1 and noeviction
 without an approximate ceiling.
 
 ### M6B local verification
@@ -119,8 +119,63 @@ All seven repository verification commands completed successfully locally
 `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo build --locked --release`, and `git diff --check`).
 The full Rust suite used host access for loopback and persistence fixtures.
-Independent engineering review and CI of M6D remain pending. No benchmarks,
+M6D passed independent engineering review at
+`29641061e51050d02022a0b3cd324efe4707943a` with
+[GitHub Actions #63](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50606009912). No benchmarks,
 readiness rehearsals or EXP-002 qualification were performed.
+
+### M6E implementation
+
+Startup validates the memory ceiling, eviction policy and AOF format after
+M5 security preflight. The default constructors remain compatible.
+`FileOwner::open_versioned` and `RepairReview::inspect_versioned` accept
+`ReplayOptions` with explicit format, limits, shards and memory policy.
+Directory metadata operations retain the selected format throughout the
+owner lifetime. Reopen validates the matching pair before stale temporary
+cleanup. Format 2 SET uses the single-use prepared composite; its encoded
+effect and legacy DEL and PEXPIREAT share the existing append, application
+and durability sequence. Repair binds approval to the selected format,
+preserves both original files and validates the candidate at historical
+time before revalidating and truncating. The existing supervised FIFO,
+watchdogs and authentication gate continue to drive the owner.
+
+### M6E local verification
+
+The starting revision, branch, clean index and worktree, live upstream,
+M2–M5 annotated tag objects and peeled commits, their ancestry, and the
+successful M6D CI run were verified before editing. All 389 accepted test
+names are retained. Sixteen tests extend the suite to 405 passing default
+Rust tests (333 library, 7 executable unit, 38 server-runtime and 27 TCP
+integration). They exercise:
+
+- M6-10: exact composite record bytes and effects, reopen under both live
+  policies, real files and short/zero/uncertain writes, ENOSPC and EIO,
+  metadata and barrier fault injection, SIGKILL before append, during
+  partial append, before and during application, after application and
+  across synchronization and reply boundaries. Offline suffix-loss copies
+  separate simulated unsynchronized loss from process termination.
+  Version-bound repair verifies exact preservation, candidate witnesses,
+  missing-CRC inference and rejection of invalid history and wrong format.
+- M6-11: canonical and non-Unicode override validation, configuration
+  consistency, security precedence, absent/default compatibility,
+  mismatched format before bind or temporary-file cleanup, authenticated
+  loopback pipelines on both backends, static memory rejection and
+  recovery with noeviction after persistent sampled LRU.
+- M6-12: all sixteen FIFO slots under a paused composite, cancellation on
+  both sides of handoff, ordered reads of victims and target, shutdown
+  drain, held synchronization barriers, acknowledgement timing,
+  everysec first-dirty deadline, never clock-floor publication and failure,
+  and forced watchdog termination during a composite barrier.
+
+All seven repository commands completed successfully locally
+(`cargo fmt --all`, `cargo fmt --all --check`,
+`cargo check --locked --all-targets`, `cargo test --locked`,
+`cargo clippy --locked --all-targets -- -D warnings`,
+`cargo build --locked --release` and `git diff --check`).
+The final suite used authorized host access for the existing real-loopback
+and ext4 fixtures. CI and independent engineering review of M6E remain
+pending. Device power-loss behavior, external deployment and EXP-002 host
+qualification remain unverified.
 
 | Source boundary | Consequence for M6 |
 | --- | --- |
@@ -438,9 +493,9 @@ version-aware framing methods and `validate_prefix_versioned`. The shared
 scanner checks the selected magic at every boundary. The existing
 format-1 effect variants and public APIs remain available. Composite
 effects use bounded borrowed arguments and the exact-size grammar proof
-below. The executable, file owner and offline repair keep their format-1 paths.
-M6D adds explicit version-aware semantic replay and private composite
-application. Persistent format selection in serving paths requires M6E.
+below. M6D adds explicit version-aware semantic replay and private composite
+application. M6E integrates explicit version selection in initialization,
+reopen, append, metadata publication, synchronization and repair.
 
 M6C local verification retains every one of the 355 accepted M6B test
 names and adds 11 deterministic library tests (366 total: 296 library,
@@ -587,7 +642,7 @@ record or silently convert a pair. No AOF compaction or rotation.
 
 ## Configuration and public interfaces
 
-Proposed immutable startup settings (read once, no runtime CONFIG writes).
+Immutable startup settings (read once, no runtime CONFIG writes).
 
 | Setting | Absent/default | Valid explicit values |
 | --- | --- | --- |

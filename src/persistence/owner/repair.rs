@@ -3,10 +3,10 @@
 use super::{Directory, Durability, Error, FileOwner, Result, Stage, point, write_all};
 use crate::{
     persistence::{
-        HEADER_BYTES, MAX_RECORD_BYTES, Metadata, Prefix, RecordHeader, TRAILER_BYTES, Tail,
-        crc32c, decode_record, prefix, replay,
+        Format, HEADER_BYTES, MAX_RECORD_BYTES, Metadata, Prefix, RecordHeader, ReplayOptions,
+        TRAILER_BYTES, Tail, crc32c, decode_record_versioned, prefix, replay,
     },
-    storage::{Clock, ShardCount, StorageLimits, SystemClock},
+    storage::{Clock, MemoryPolicy, ShardCount, StorageLimits, SystemClock},
 };
 use nix::unistd::close;
 use std::{
@@ -23,6 +23,7 @@ const ORIGINAL_META: &str = "original.meta";
 pub struct RepairEvidence {
     /// Binds approval to this locked review, even for an identical later copy.
     pub review_id: [u8; 16],
+    pub format: Format,
     pub database_id: [u8; 16],
     pub prefix: Prefix,
     pub tail_bytes: u64,
@@ -49,8 +50,7 @@ pub struct RepairReview<'a> {
     backup: Directory,
     dir: Directory,
     metadata: Metadata,
-    limits: StorageLimits,
-    shards: ShardCount,
+    options: ReplayOptions,
     witness: Option<&'a [u8]>,
     evidence: RepairEvidence,
     original: Stamp,
@@ -68,8 +68,34 @@ impl<'a> RepairReview<'a> {
         shards: ShardCount,
         witness: Option<&'a [u8]>,
     ) -> Result<Self> {
-        limits.validate().map_err(|_| Error::RepairRefused)?;
-        let dir = Directory::acquire(path, false)?;
+        Self::inspect_versioned(
+            path,
+            preservation,
+            ReplayOptions {
+                format: Format::V1,
+                limits,
+                shards,
+                policy: MemoryPolicy::default(),
+            },
+            witness,
+        )
+    }
+
+    /// Explicit selected format, historical limits and live policy.
+    pub fn inspect_versioned(
+        path: &Path,
+        preservation: &Path,
+        options: ReplayOptions,
+        witness: Option<&'a [u8]>,
+    ) -> Result<Self> {
+        options
+            .limits
+            .validate()
+            .map_err(|_| Error::RepairRefused)?;
+        if options.format == Format::V1 && options.policy.evicts() {
+            return Err(Error::RepairRefused);
+        }
+        let dir = Directory::acquire(path, false, options.format)?;
         let mut aof = dir.open_aof(false)?;
         let original = stamp(&aof)?;
         let metadata = dir.read_meta()?;
@@ -77,13 +103,12 @@ impl<'a> RepairReview<'a> {
         let evidence = validate(
             &mut aof,
             metadata,
-            limits,
-            shards,
+            options,
             witness,
             super::files::random_id()?,
         )?;
         dir.check_aof(&aof, original.size)?;
-        let backup = Directory::acquire(preservation, true)?;
+        let backup = Directory::acquire(preservation, true, options.format)?;
         point(Stage::Preserve)?;
         let mut data = backup.backup_file(ORIGINAL_AOF, true)?;
         aof.rewind()?;
@@ -100,7 +125,7 @@ impl<'a> RepairReview<'a> {
         let copy = stamp(&data)?;
         close(data)?;
         let mut meta = backup.backup_file(ORIGINAL_META, true)?;
-        write_all(&mut meta, &metadata.encode()?)?;
+        write_all(&mut meta, &metadata.encode_versioned(options.format)?)?;
         point(Stage::BackupMetadataSync)?;
         meta.sync_all()?;
         close(meta)?;
@@ -112,8 +137,7 @@ impl<'a> RepairReview<'a> {
             aof,
             backup,
             metadata,
-            limits,
-            shards,
+            options,
             witness,
             evidence,
             original,
@@ -149,10 +173,10 @@ impl<'a> RepairReview<'a> {
         }
         close(data)?;
         let mut meta = self.backup.backup_file(ORIGINAL_META, false)?;
-        let mut buf = self.metadata.encode()?;
+        let mut buf = self.metadata.encode_versioned(self.options.format)?;
         meta.read_exact(&mut buf)?;
         if meta.read(&mut [0])? != 0
-            || buf != self.metadata.encode()?
+            || buf != self.metadata.encode_versioned(self.options.format)?
             || self.dir.read_meta()? != self.metadata
         {
             return Err(Error::Changed);
@@ -174,8 +198,7 @@ impl<'a> RepairReview<'a> {
         let repeated = validate(
             &mut self.aof,
             self.metadata,
-            self.limits,
-            self.shards,
+            self.options,
             self.witness,
             self.evidence.review_id,
         )?;
@@ -194,8 +217,7 @@ impl<'a> RepairReview<'a> {
             self.aof,
             self.metadata,
             Durability::Always,
-            self.limits,
-            self.shards,
+            self.options,
             SystemClock,
         )?;
         owner.close()
@@ -205,15 +227,14 @@ impl<'a> RepairReview<'a> {
 fn validate(
     aof: &mut File,
     metadata: Metadata,
-    limits: StorageLimits,
-    shards: ShardCount,
+    options: ReplayOptions,
     witness: Option<&[u8]>,
     review_id: [u8; 16],
 ) -> Result<RepairEvidence> {
     aof.rewind()?;
     let extent = aof.metadata()?.len();
     let (mut store, scan) =
-        replay::replay_prefix(&mut *aof, extent, metadata, limits, shards, SystemClock)?;
+        replay::replay_prefix_versioned(&mut *aof, extent, metadata, options, SystemClock)?;
     let Tail::PossibleIncomplete { bytes } = scan.tail else {
         return Err(Error::RepairRefused);
     };
@@ -236,7 +257,8 @@ fn validate(
     } else {
         // Only a missing checksum suffix can be inferred unambiguously.
         let raw = tail.get(..HEADER_BYTES).ok_or(Error::RepairRefused)?;
-        let end = RecordHeader::decode(raw)?.record_len()? - TRAILER_BYTES;
+        let end =
+            RecordHeader::decode_versioned(options.format, raw)?.record_len()? - TRAILER_BYTES;
         let body = tail.get(..end).ok_or(Error::RepairRefused)?;
         let checksum = crc32c(body).to_be_bytes();
         if !checksum.starts_with(&tail[end..]) {
@@ -245,13 +267,18 @@ fn validate(
         tail.extend_from_slice(&checksum[n - end..]);
         &tail
     };
-    let record = decode_record(candidate)?;
+    let record = decode_record_versioned(options.format, candidate)?;
     prefix::validate_header(record.header, scan.prefix, metadata.floor)?;
-    store
-        .replay_record(record.header.time, &record.effect)
-        .map_err(|_| Error::RepairRefused)?;
+    replay::apply_record(
+        &mut store,
+        options.format,
+        record.header.time,
+        &record.effect,
+    )
+    .map_err(|_| Error::RepairRefused)?;
     Ok(RepairEvidence {
         review_id,
+        format: options.format,
         database_id: metadata.database_id,
         prefix: scan.prefix,
         tail_bytes: bytes,

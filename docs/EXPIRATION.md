@@ -254,7 +254,8 @@ existing bounds and semantics. See the [durable transition](MEMORY.md#durable-tr
 composite preparation preserves its final time through application.
 Historical replay may sweep proven dead residents at a record timestamp
 when admission requires relief, including recomputing an expired target
-after that sweep. M6E integrates the prepared effect with the file owner.
+after that sweep. M6E integrates the prepared effect with the file owner, including durable
+clock-floor publication before append and before releasing rejected turns.
 
 ### Exact DBSIZE
 

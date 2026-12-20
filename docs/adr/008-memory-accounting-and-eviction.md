@@ -98,5 +98,9 @@ verification. M6B passed independent engineering review and GitHub Actions
 engineering review and GitHub Actions #62 at
 `7495add9e1741dd32e35cdc42909d69732147cab`. M6D implements bounded local
 pressure planning, private composite transitions and versioned semantic
-replay and awaits independent engineering review and CI. Subsequent
-implementation gates require separate authorization.
+replay and passed independent engineering review and
+[GitHub Actions #63](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50606009912)
+at `29641061e51050d02022a0b3cd324efe4707943a`. M6E implements explicit
+versioned file ownership and runtime configuration, pending independent
+engineering review and CI. Subsequent implementation gates require
+separate authorization.

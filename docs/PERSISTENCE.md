@@ -727,9 +727,13 @@ required indexes. A malformed record, invalid history, incomplete tail,
 reportable allocation failure or unavailable restart clock discards the
 private state.
 
-The executable, file owner and repair use the accepted format-1 interfaces.
-Version-aware initialization, reopen, durable append, barriers, repair
-authorization and startup settings remain the M6E integration gate.
+M6E integrates both formats through the existing owner. The format is fixed
+for the owner lifetime and repair approval. Initialization, reopen, durable
+append and every metadata publication use the selected magic and CRC.
+Format 2 SET prepares the composite before append, then follows the same
+application and acknowledgement sequence as legacy mutations. The offline
+repair review checks the selected format and candidate semantic history,
+and preserves the original pair. M6E awaits independent review and CI.
 
 ## Failure state matrix
 

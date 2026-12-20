@@ -80,13 +80,17 @@ impl StorageLimits {
 }
 
 /// Immutable, validated memory settings shared by both storage backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPolicy {
     budget: Option<MemoryBudget>,
     eviction: bool,
 }
 
 impl MemoryPolicy {
+    pub(crate) fn evicts(self) -> bool {
+        self.eviction
+    }
+
     pub fn noeviction(ceiling: Option<usize>) -> Result<Self, StorageError> {
         Ok(Self {
             budget: ceiling.map(MemoryBudget::new).transpose()?,

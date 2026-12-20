@@ -1,11 +1,12 @@
 //! Blocking Linux file owner. Drive from one thread. Call `close` for a
 //! checked shutdown. Dropping the owner models loss of the process.
 use super::{
-    CodecError, MAX_BULK, MAX_RECORD_BYTES, Metadata, Prefix, ReplayError, format, replay,
+    CodecError, Format, MAX_BULK, MAX_RECORD_BYTES, Metadata, Prefix, RecordHeader, ReplayError,
+    ReplayOptions, format, replay,
 };
 use crate::storage::{
-    Clock, ExpireError, ShardCount, StorageError, StorageLimits, SystemClock, Ttl,
-    exclusive::{Exclusive, PrepareError, Prepared},
+    Clock, ExpireError, MemoryPolicy, ShardCount, StorageError, StorageLimits, SystemClock, Ttl,
+    exclusive::{Exclusive, PrepareError, Prepared, composite::PreparedComposite},
 };
 use bytes::Bytes;
 use files::Directory;
@@ -105,6 +106,8 @@ enum Stage {
     Append,
     Apply,
     Applied,
+    #[cfg(test)]
+    PartialApply,
     Release,
     Close,
     Preserve,
@@ -124,6 +127,11 @@ fn point(stage: Stage) -> Result<()> {
     #[cfg(not(test))]
     let _ = stage;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn composite_victims_removed() {
+    point(Stage::PartialApply).expect("injected composite application interruption");
 }
 
 pub(super) fn monotonic() -> Instant {
@@ -246,19 +254,49 @@ impl Journal {
             self.publish_floor(time)?;
             return Ok(plan.apply());
         };
-        let sequence = self
-            .accepted
-            .sequence
-            .checked_add(1)
-            .ok_or(Error::Exhausted)?;
+        let sequence = self.next_sequence()?;
         point(Stage::Encode)?;
-        let (header, checksum) = format::encode_into(
+        let (header, checksum) = format::encode_legacy_into(
             &mut self.buffer,
+            self.dir.format,
             sequence,
             time,
             self.accepted.checksum,
             effect,
         )?;
+        self.append_apply(header, checksum, || plan.apply())
+    }
+
+    fn commit_composite(&mut self, mut plan: PreparedComposite<'_, '_>) -> Result<()> {
+        let time = plan.time();
+        let sequence = self.next_sequence()?;
+        point(Stage::Encode)?;
+        let (header, checksum) = format::encode_into_versioned(
+            &mut self.buffer,
+            self.dir.format,
+            sequence,
+            time,
+            self.accepted.checksum,
+            &plan.effect(),
+        )?;
+        self.append_apply(header, checksum, || plan.apply())
+    }
+
+    fn next_sequence(&self) -> Result<u64> {
+        self.accepted
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::Exhausted)
+    }
+
+    fn append_apply<T>(
+        &mut self,
+        header: RecordHeader,
+        checksum: u32,
+        apply: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let time = header.time;
+        let sequence = header.sequence;
         let end_offset = header.end_offset(self.accepted.end_offset)?;
         self.publish_floor(time)?;
         self.dir.check_aof(&self.aof, self.accepted.end_offset)?;
@@ -278,7 +316,7 @@ impl Journal {
         };
         let completed = monotonic();
         point(Stage::Apply)?;
-        let result = plan.apply();
+        let result = apply();
         point(Stage::Applied)?;
         self.dir.progress();
         self.dir.check_aof(&self.aof, end_offset)?;
@@ -325,9 +363,32 @@ impl FileOwner {
         shards: ShardCount,
         clock: impl Clock + 'static,
     ) -> Result<Self> {
-        Self::open_observed(path, mode, policy, limits, shards, clock, None)
+        Self::open_observed_versioned(
+            path,
+            mode,
+            policy,
+            ReplayOptions {
+                format: Format::V1,
+                limits,
+                shards,
+                policy: MemoryPolicy::default(),
+            },
+            clock,
+            None,
+        )
     }
 
+    /// Explicit format and memory policy for initialization and reopen.
+    pub fn open_versioned(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        options: ReplayOptions,
+    ) -> Result<Self> {
+        Self::open_observed_versioned(path, mode, policy, options, SystemClock, None)
+    }
+
+    #[cfg(test)]
     pub(super) fn open_observed(
         path: &Path,
         mode: OpenMode,
@@ -337,11 +398,38 @@ impl FileOwner {
         clock: impl Clock + 'static,
         progress: Option<Progress>,
     ) -> Result<Self> {
-        limits
+        Self::open_observed_versioned(
+            path,
+            mode,
+            policy,
+            ReplayOptions {
+                format: Format::V1,
+                limits,
+                shards,
+                policy: MemoryPolicy::default(),
+            },
+            clock,
+            progress,
+        )
+    }
+
+    pub(super) fn open_observed_versioned(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        options: ReplayOptions,
+        clock: impl Clock + 'static,
+        progress: Option<Progress>,
+    ) -> Result<Self> {
+        if options.format == Format::V1 && options.policy.evicts() {
+            return Err(Error::Rejected(Rejection::Arguments));
+        }
+        options
+            .limits
             .validate()
             .map_err(|e| Error::Rejected(Rejection::Storage(e)))?;
         let create = mode == OpenMode::Initialize;
-        let mut dir = Directory::acquire(path, create)?;
+        let mut dir = Directory::acquire(path, create, options.format)?;
         dir.progress = progress;
         if dir.progress() {
             dir.close()?;
@@ -353,7 +441,7 @@ impl FileOwner {
         } else {
             dir.read_meta()?
         };
-        Self::recover(dir, aof, meta, policy, limits, shards, clock)
+        Self::recover(dir, aof, meta, policy, options, clock)
     }
 
     fn recover(
@@ -361,8 +449,7 @@ impl FileOwner {
         mut aof: File,
         installed: Metadata,
         policy: Durability,
-        limits: StorageLimits,
-        shards: ShardCount,
+        options: ReplayOptions,
         clock: impl Clock + 'static,
     ) -> Result<Self> {
         let extent = aof.metadata()?.len();
@@ -378,12 +465,11 @@ impl FileOwner {
             file: &mut aof,
             cancelled: false,
         };
-        let result = replay::replay(
+        let result = replay::replay_versioned(
             &mut reader,
             extent,
-            &installed.encode()?,
-            limits,
-            shards,
+            &installed.encode_versioned(options.format)?,
+            options,
             clock,
         );
         if reader.cancelled {
@@ -398,6 +484,9 @@ impl FileOwner {
             return Err(Error::Stopped);
         }
         dir.check_aof(&aof, extent)?;
+        if dir.read_meta()? != installed {
+            return Err(Error::Changed);
+        }
         dir.remove_stale()?;
         let mut buffer = Vec::new();
         buffer
@@ -487,19 +576,22 @@ impl FileOwner {
             &'s mut Exclusive,
         ) -> std::result::Result<Prepared<'s, 'a>, PrepareError>,
     ) -> Result<usize> {
-        let plan = prepare(&mut self.store).map_err(|e| match e {
-            PrepareError::Storage(e) => Error::Rejected(Rejection::Storage(e)),
-            PrepareError::Expire(e) => Error::Rejected(Rejection::Expire(e)),
-            PrepareError::Format(CodecError::Length | CodecError::Effect) => {
-                Error::Rejected(Rejection::Arguments)
-            }
-            _ => Error::Invariant,
-        })?;
+        let plan = prepare(&mut self.store).map_err(reject_preparation)?;
         self.journal.commit(plan)
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.turn(|s| s.mutate(|db| db.prepare_set(key, value)).map(|_| ()))
+        self.turn(|s| {
+            if s.journal.dir.format == Format::V2 {
+                let plan = s
+                    .store
+                    .prepare_composite(key, value, None)
+                    .map_err(reject_preparation)?;
+                s.journal.commit_composite(plan)
+            } else {
+                s.mutate(|db| db.prepare_set(key, value)).map(|_| ())
+            }
+        })
     }
     pub fn del(&mut self, keys: &[&[u8]]) -> Result<usize> {
         self.turn(|s| s.mutate(|db| db.prepare_del(keys, None)))
@@ -559,6 +651,17 @@ impl FileOwner {
         point(Stage::Close)?;
         nix::unistd::close(self.journal.aof)?;
         self.journal.dir.close()
+    }
+}
+
+fn reject_preparation(e: PrepareError) -> Error {
+    match e {
+        PrepareError::Storage(e) => Error::Rejected(Rejection::Storage(e)),
+        PrepareError::Expire(e) => Error::Rejected(Rejection::Expire(e)),
+        PrepareError::Format(CodecError::Length | CodecError::Effect) => {
+            Error::Rejected(Rejection::Arguments)
+        }
+        _ => Error::Invariant,
     }
 }
 

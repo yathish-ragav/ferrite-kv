@@ -12,7 +12,8 @@ pub(crate) mod replay;
 
 pub(crate) use effect::{MAX_BULK, set_payload_size, validate_del_bounds};
 pub use replay::{
-    ReplayError, ReplayFailure, ReplayReport, validate_replay, validate_replay_versioned,
+    ReplayError, ReplayFailure, ReplayOptions, ReplayReport, validate_replay,
+    validate_replay_versioned,
 };
 
 pub use effect::{

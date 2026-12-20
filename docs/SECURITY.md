@@ -168,8 +168,9 @@ behavior. M6D exposes validated sampled LRU for direct library storage
 use and read-only versioned replay. Its canonical SET and composite sizing
 checks enforce the 1 MiB bulk and 2 MiB record payload limits before any
 victim removal. Expected size and capacity failures use static storage
-errors. The executable retains noeviction and format 1 until M6E security
-preflight and runtime integration.
+errors. M6E validates the explicit memory settings after security preflight and
+before backend construction. The executable defaults to noeviction, no
+approximate ceiling and format 1.
 
 ### Persistence
 

@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrite_kv::config::{ConfigError, PersistenceConfig, SecurityPolicy, ServerConfig};
+use ferrite_kv::config::{
+    ConfigError, PersistenceConfig, SecurityPolicy, ServerConfig, configure_memory,
+};
 use ferrite_kv::error::FerriteError;
 use ferrite_kv::server::listener::BoundListener;
 use ferrite_kv::storage::Store;
@@ -41,7 +43,7 @@ async fn run_server() -> Result<(), FerriteError> {
         std::env::var_os("FERRITE_SHARD_COUNT").as_deref(),
         allow_external.as_deref(),
     )?;
-    let persistence = PersistenceConfig::from_overrides(
+    let mut persistence = PersistenceConfig::from_overrides(
         std::env::var_os("FERRITE_AOF_MODE").as_deref(),
         std::env::var_os("FERRITE_AOF_DIR").as_deref(),
         std::env::var_os("FERRITE_AOF_POLICY").as_deref(),
@@ -57,6 +59,9 @@ async fn run_server() -> Result<(), FerriteError> {
     let literal_password = std::env::var_os("FERRITE_PASSWORD");
     tokio::pin!(signal);
     let requires_file_io = password_file.is_some() && literal_password.is_none();
+    let max_memory = std::env::var_os("FERRITE_MAX_MEMORY_BYTES");
+    let eviction = std::env::var_os("FERRITE_EVICTION_POLICY");
+    let format = std::env::var_os("FERRITE_AOF_FORMAT");
     let load = move || {
         let policy = SecurityPolicy::from_overrides(
             password_file.as_deref(),
@@ -65,7 +70,13 @@ async fn run_server() -> Result<(), FerriteError> {
             persistence.as_ref(),
         )?;
         config.validate_with_policy(&policy)?;
-        Ok::<_, ConfigError>((config, persistence, policy))
+        let memory = configure_memory(
+            max_memory.as_deref(),
+            eviction.as_deref(),
+            format.as_deref(),
+            persistence.as_mut(),
+        )?;
+        Ok::<_, ConfigError>((config, persistence, policy, memory))
     };
     let load = async move {
         if requires_file_io {
@@ -76,7 +87,7 @@ async fn run_server() -> Result<(), FerriteError> {
             load()
         }
     };
-    let (config, persistence, policy) = tokio::select! {
+    let (config, persistence, policy, memory) = tokio::select! {
         biased;
         signal = &mut signal => {
             info!(signal, "FerriteKV shutdown initiated");
@@ -95,7 +106,7 @@ async fn run_server() -> Result<(), FerriteError> {
     }
 
     let store = Arc::new(
-        Store::with_shard_count(config.storage_limits, config.storage_shards)
+        Store::with_memory_policy(config.storage_limits, config.storage_shards, memory)
             .map_err(ConfigError::Storage)?,
     );
     let socket = tokio::select! {

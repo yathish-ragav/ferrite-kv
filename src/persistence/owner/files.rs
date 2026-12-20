@@ -21,7 +21,7 @@ use nix::{
 };
 
 use super::{Error, Result, Stage, point, write_all};
-use crate::persistence::{METADATA_BYTES, Metadata, Prologue};
+use crate::persistence::{Format, METADATA_BYTES, Metadata, Prologue};
 
 pub(super) const AOF: &str = "data.aof";
 pub(super) const META: &str = "data.meta";
@@ -155,6 +155,7 @@ fn regular(dir: &File, name: &str, flags: OFlag, create: bool) -> Result<File> {
 // Keep the lock descriptor last, including on early return and unwind.
 pub(super) struct Directory {
     pub(super) progress: Option<super::Progress>,
+    pub(super) format: Format,
     dir: File,
     lock: File,
 }
@@ -164,7 +165,7 @@ impl Directory {
         self.progress.as_ref().is_some_and(|report| report())
     }
 
-    pub(super) fn acquire(path: &Path, initialize: bool) -> Result<Self> {
+    pub(super) fn acquire(path: &Path, initialize: bool, format: Format) -> Result<Self> {
         let dir = directory(path)?;
         let lock = match regular(&dir, LOCK, OFlag::O_RDWR, false) {
             Err(Error::UnexpectedFiles) if initialize => regular(&dir, LOCK, OFlag::O_RDWR, true)?,
@@ -176,6 +177,7 @@ impl Directory {
         })?;
         let this = Self {
             progress: None,
+            format,
             dir,
             lock,
         };
@@ -226,7 +228,7 @@ impl Directory {
             return Err(Error::Extent);
         }
         close(file)?;
-        Ok(Metadata::decode(&bytes)?)
+        Ok(Metadata::decode_versioned(self.format, &bytes)?)
     }
 
     pub(super) fn check_stale(&self) -> Result<bool> {
@@ -251,7 +253,7 @@ impl Directory {
 
     pub(super) fn publish(&self, prior: Option<Metadata>, next: Metadata) -> Result<()> {
         self.check()?;
-        let encoded = next.encode()?;
+        let encoded = next.encode_versioned(self.format)?;
         let mut temp = regular(&self.dir, TEMP, OFlag::O_WRONLY, true)?;
         point(Stage::MetadataWrite)?;
         write_all(&mut temp, &encoded)?;
@@ -324,14 +326,14 @@ pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
         database_id: random_id()?,
     };
     point(Stage::PrologueWrite)?;
-    write_all(aof, &prologue.encode())?;
+    write_all(aof, &prologue.encode_versioned(dir.format))?;
     dir.progress();
     point(Stage::PrologueSync)?;
     aof.sync_all()?;
     dir.progress();
     point(Stage::PrologueDirectory)?;
     dir.sync()?;
-    let metadata = Metadata::initial(prologue);
+    let metadata = Metadata::initial_versioned(dir.format, prologue);
     dir.publish(None, metadata)?;
     Ok(metadata)
 }
