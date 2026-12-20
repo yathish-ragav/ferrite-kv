@@ -6,11 +6,13 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, error, info, warn};
 
-use crate::config::{ConfigError, ServerConfig};
+use super::connection::{self, Database};
+use crate::config::{ConfigError, SecurityPolicy, ServerConfig};
 use crate::error::FerriteError;
+use crate::storage::Store;
 
 /// Bind a TCP listener after validating the server configuration.
 pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
@@ -18,9 +20,150 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 
     let listener = TcpListener::bind(config.bind_addr).await?;
 
-    info!(address = %listener.local_addr()?, "TCP listener bound");
+    let address = listener.local_addr()?;
+    validate_actual(config.bind_addr, address)?;
+    info!(%address, "TCP listener bound");
 
     Ok(listener)
+}
+
+/// A listener bound with its immutable startup policy. Only fixed FerriteKV
+/// handlers can consume it; neither its socket nor its policy can be replaced.
+pub struct BoundListener {
+    listener: TcpListener,
+    config: ServerConfig,
+    policy: SecurityPolicy,
+    endpoint: SocketAddr,
+}
+
+impl BoundListener {
+    /// Bind for policy-aware serving after the caller's startup preflight.
+    pub async fn bind(config: ServerConfig, policy: SecurityPolicy) -> Result<Self, FerriteError> {
+        config.validate_with_policy(&policy)?;
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        Self::from_bound(listener, config, policy)
+    }
+
+    fn from_bound(
+        listener: TcpListener,
+        config: ServerConfig,
+        policy: SecurityPolicy,
+    ) -> Result<Self, FerriteError> {
+        let endpoint =
+            validate_policy_endpoint(config.bind_addr, listener.local_addr(), |actual| {
+                policy.validate_endpoint(actual)
+            })?;
+        Ok(Self {
+            listener,
+            config,
+            policy,
+            endpoint,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn mismatched_loopback(
+        mut config: ServerConfig,
+        policy: SecurityPolicy,
+        at_entry: bool,
+    ) -> Result<Self, FerriteError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let actual = listener.local_addr()?;
+        let other = SocketAddr::from(([127, 0, 0, 2], actual.port()));
+        if at_entry {
+            config.bind_addr = actual;
+            let mut bound = Self::from_bound(listener, config, policy)?;
+            bound.endpoint = other;
+            Ok(bound)
+        } else {
+            config.bind_addr = other;
+            Self::from_bound(listener, config, policy)
+        }
+    }
+
+    /// Serve the shared store using the bound policy and normal connection gate.
+    pub async fn run_memory(
+        self,
+        store: Arc<Store>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), FerriteError> {
+        self.run_database(Backend::Memory(store), shutdown).await
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(super) async fn run_persistent(
+        self,
+        queue: Arc<crate::persistence::runtime::Queue>,
+    ) -> Result<(), FerriteError> {
+        let shutdown = queue.shutdown();
+        self.run_database(Backend::Persistent(queue), shutdown)
+            .await
+    }
+
+    async fn run_database(
+        self,
+        backend: Backend,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), FerriteError> {
+        let Self {
+            listener,
+            config,
+            policy,
+            endpoint,
+        } = self;
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(());
+        }
+        let actual = validate_policy_endpoint(config.bind_addr, listener.local_addr(), |actual| {
+            policy.validate_endpoint(actual)
+        })?;
+        if actual != endpoint {
+            return Err(ConfigError::InvalidSecurity.into());
+        }
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(());
+        }
+        info!(address = %endpoint, "TCP listener bound");
+        let handler_config = config.clone();
+        let handler_shutdown = shutdown.clone();
+        accept_loop(
+            listener,
+            config,
+            shutdown,
+            endpoint,
+            move |stream, _, accepted_at| {
+                let backend = backend.clone();
+                let config = handler_config.clone();
+                let policy = policy.clone();
+                let shutdown = handler_shutdown.clone();
+                async move {
+                    let database = match &backend {
+                        Backend::Memory(store) => Database::Memory(store),
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        Backend::Persistent(queue) => Database::Persistent(queue),
+                    };
+                    connection::handle_bound(
+                        stream,
+                        &config,
+                        database,
+                        shutdown,
+                        &policy,
+                        accepted_at,
+                        endpoint,
+                    )
+                    .await;
+                }
+            },
+        )
+        .await
+    }
+}
+
+#[derive(Clone)]
+enum Backend {
+    Memory(Arc<Store>),
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    Persistent(Arc<crate::persistence::runtime::Queue>),
 }
 
 /// Run the TCP accept loop.
@@ -37,22 +180,76 @@ pub async fn bind(config: &ServerConfig) -> Result<TcpListener, FerriteError> {
 pub async fn run<F, Fut>(
     listener: TcpListener,
     config: ServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     handler: F,
 ) -> Result<(), FerriteError>
 where
     F: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    config.validate().map_err(FerriteError::Configuration)?;
+    run_with_accept_time(listener, config, shutdown, move |stream, peer, _| {
+        handler(stream, peer)
+    })
+    .await
+}
 
-    let local_addr = listener.local_addr()?;
-    if !local_addr.ip().is_loopback() {
-        return Err(FerriteError::Configuration(
-            ConfigError::NonLoopbackBindAddress,
-        ));
+fn validate_actual(requested: SocketAddr, actual: SocketAddr) -> Result<(), ConfigError> {
+    if !actual.ip().is_loopback() {
+        return Err(ConfigError::NonLoopbackBindAddress);
     }
+    validate_match(requested, actual)
+}
 
+fn validate_match(requested: SocketAddr, actual: SocketAddr) -> Result<(), ConfigError> {
+    let mut expected = requested;
+    if expected.ip().is_loopback() && expected.port() == 0 {
+        expected.set_port(actual.port());
+    }
+    if expected != actual || actual.port() == 0 {
+        return Err(ConfigError::InvalidSecurity);
+    }
+    Ok(())
+}
+
+fn validate_policy_endpoint(
+    requested: SocketAddr,
+    actual: std::io::Result<SocketAddr>,
+    verify: impl FnOnce(SocketAddr) -> Result<(), ConfigError>,
+) -> Result<SocketAddr, ConfigError> {
+    let actual = actual.map_err(|_| ConfigError::InvalidSecurity)?;
+    validate_match(requested, actual)?;
+    verify(actual)?;
+    Ok(actual)
+}
+
+/// Loopback accept loop with the accept timestamp captured before task scheduling.
+pub async fn run_with_accept_time<F, Fut>(
+    listener: TcpListener,
+    config: ServerConfig,
+    shutdown: watch::Receiver<bool>,
+    handler: F,
+) -> Result<(), FerriteError>
+where
+    F: Fn(TcpStream, SocketAddr, Instant) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    config.validate()?;
+    let local_addr = listener.local_addr()?;
+    validate_actual(config.bind_addr, local_addr)?;
+    accept_loop(listener, config, shutdown, local_addr, handler).await
+}
+
+async fn accept_loop<F, Fut>(
+    listener: TcpListener,
+    config: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    local_addr: SocketAddr,
+    handler: F,
+) -> Result<(), FerriteError>
+where
+    F: Fn(TcpStream, SocketAddr, Instant) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let handler = Arc::new(handler);
     let mut connections = JoinSet::new();
@@ -83,7 +280,7 @@ where
 
             completed = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(join_error)) = completed {
-                    warn!(%join_error, "connection task failed");
+                    warn!(panicked = join_error.is_panic(), "connection task failed");
                 }
 
                 continue;
@@ -119,6 +316,14 @@ where
 
         match accepted {
             Ok((stream, peer_addr)) => {
+                let accepted_at = Instant::now();
+                if !stream
+                    .local_addr()
+                    .is_ok_and(|address| address == local_addr)
+                {
+                    warn!("accepted socket endpoint mismatch; closing connection");
+                    continue;
+                }
                 if let Err(error) = stream.set_nodelay(true) {
                     warn!(%peer_addr, %error, "failed to enable TCP_NODELAY; closing connection");
                     continue;
@@ -131,7 +336,7 @@ where
                     // The permit remains alive for the entire handler lifetime.
                     let _permit = permit;
 
-                    handler(stream, peer_addr).await;
+                    handler(stream, peer_addr, accepted_at).await;
 
                     debug!(%peer_addr, "connection handler finished");
                 });
@@ -163,7 +368,10 @@ where
     let graceful_result = timeout(config.shutdown_grace_period, async {
         while let Some(result) = connections.join_next().await {
             if let Err(join_error) = result {
-                warn!(%join_error, "connection task failed during shutdown");
+                warn!(
+                    panicked = join_error.is_panic(),
+                    "connection task failed during shutdown"
+                );
             }
         }
     })
@@ -184,7 +392,7 @@ where
                 && !join_error.is_cancelled()
             {
                 warn!(
-                    %join_error,
+                    panicked = join_error.is_panic(),
                     "connection task failed during forced shutdown"
                 );
             }
@@ -267,29 +475,21 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn rejects_prebound_non_loopback_listener_with_loopback_config() {
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let result = timeout(
-            Duration::from_secs(1),
-            run(
-                listener,
-                test_config(),
-                shutdown_rx,
-                |_stream, _peer| async {},
-            ),
-        )
-        .await
-        .expect("non-loopback listener entered the accept loop");
-
-        assert!(matches!(
-            result,
-            Err(FerriteError::Configuration(
-                ConfigError::NonLoopbackBindAddress
-            ))
-        ));
+    #[test]
+    fn rejects_prebound_non_loopback_listener_with_loopback_config() {
+        // Exercise the same validation called before the generic accept loop,
+        // without creating a wildcard socket that exposes host interfaces.
+        for actual in [
+            "0.0.0.0:1234",
+            "[::]:1234",
+            "10.0.0.1:1234",
+            "[fc00::1]:1234",
+        ] {
+            assert_eq!(
+                validate_actual(test_config().bind_addr, actual.parse().unwrap()),
+                Err(ConfigError::NonLoopbackBindAddress)
+            );
+        }
     }
 
     #[tokio::test]
@@ -625,5 +825,139 @@ mod tests {
             handler_dropped.load(Ordering::SeqCst),
             "active connection handler was not cancelled"
         );
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn external_actual_endpoint_requires_fixed_port_and_literal_family_ip_scope() {
+        for (requested, actual, allowed) in [
+            ("10.1.2.3:6379", "10.1.2.3:6379", true),
+            ("10.1.2.3:6379", "10.1.2.4:6379", false),
+            ("10.1.2.3:6379", "10.1.2.3:6380", false),
+            ("10.1.2.3:0", "10.1.2.3:6379", false),
+            ("[fc00::1]:6379", "[fc00::1]:6379", true),
+            ("[fc00::1]:6379", "[fc00::1%1]:6379", false),
+            ("[fc00::1]:6379", "10.1.2.3:6379", false),
+            ("10.1.2.3:6379", "[::ffff:10.1.2.3]:6379", false),
+        ] {
+            let requested = requested.parse().unwrap();
+            let actual = actual.parse().unwrap();
+            assert_eq!(
+                validate_policy_endpoint(requested, Ok(actual), |_| Ok(())).is_ok(),
+                allowed
+            );
+            assert!(
+                validate_policy_endpoint(requested, Ok(actual), |actual| {
+                    SecurityPolicy::synthetic().validate_endpoint(actual)
+                })
+                .is_err()
+            );
+        }
+        let requested = "10.1.2.3:6379".parse().unwrap();
+        assert_eq!(
+            validate_policy_endpoint(
+                requested,
+                Err(std::io::Error::other("fixture")),
+                |_| panic!("lookup failed")
+            ),
+            Err(ConfigError::InvalidSecurity)
+        );
+        assert_eq!(
+            validate_policy_endpoint(requested, Ok(requested), |_| Err(
+                ConfigError::InvalidSecurity
+            )),
+            Err(ConfigError::InvalidSecurity)
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_rejects_post_bind_and_accept_entry_mismatch() {
+        let config = ServerConfig::default();
+        let store = Arc::new(Store::new(config.storage_limits).unwrap());
+        let (_stop, shutdown) = watch::channel(false);
+        for at_entry in [false, true] {
+            let result = async {
+                BoundListener::mismatched_loopback(
+                    config.clone(),
+                    SecurityPolicy::synthetic(),
+                    at_entry,
+                )
+                .await?
+                .run_memory(store.clone(), shutdown.clone())
+                .await
+            };
+            assert!(matches!(
+                timeout(Duration::from_secs(1), result).await.unwrap(),
+                Err(FerriteError::Configuration(ConfigError::InvalidSecurity))
+            ));
+        }
+    }
+
+    #[test]
+    fn actual_endpoint_matches_only_requested_loopback_family_ip_scope_and_port() {
+        for (requested, actual, allowed) in [
+            ("127.0.0.1:0", "127.0.0.1:1234", true),
+            ("127.2.3.4:42", "127.2.3.4:42", true),
+            ("127.0.0.1:42", "127.0.0.1:43", false),
+            ("127.0.0.1:0", "127.0.0.2:42", false),
+            ("127.0.0.1:0", "[::1]:42", false),
+            ("[::1]:0", "[::1]:42", true),
+            ("[::1%1]:42", "[::1]:42", false),
+            ("[::1]:0", "[::ffff:127.0.0.1]:42", false),
+            ("127.0.0.1:0", "0.0.0.0:42", false),
+            ("127.0.0.1:0", "127.0.0.1:0", false),
+        ] {
+            assert_eq!(
+                validate_actual(requested.parse().unwrap(), actual.parse().unwrap()).is_ok(),
+                allowed
+            );
+        }
+        for address in [
+            "0.0.0.0:0",
+            "10.0.0.1:1",
+            "8.8.8.8:1",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "[::]:0",
+            "[::ffff:127.0.0.1]:1",
+            "[fc00::1]:1",
+            "[fe80::1%1]:1",
+            "[ff02::1]:1",
+        ] {
+            assert_eq!(
+                ServerConfig::from_bind_override(Some(std::ffi::OsStr::new(address))).unwrap_err(),
+                ConfigError::NonLoopbackBindAddress
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supplied_loopback_listener_with_wrong_port_is_rejected_before_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual = listener.local_addr().unwrap();
+        let config = ServerConfig {
+            bind_addr: SocketAddr::from((
+                [127, 0, 0, 1],
+                if actual.port() == 42 { 43 } else { 42 },
+            )),
+            ..ServerConfig::default()
+        };
+        let (_stop, receiver) = watch::channel(false);
+        let result = timeout(
+            Duration::from_secs(1),
+            run(listener, config, receiver, |_, _| async {
+                panic!("mismatched listener dispatched")
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(FerriteError::Configuration(ConfigError::InvalidSecurity))
+        ));
     }
 }

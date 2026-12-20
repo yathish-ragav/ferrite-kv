@@ -14,12 +14,16 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
 accepted. ENG-001 is closed within the accepted persistence contract.
-The server is loopback-only and
-unauthenticated. It defaults to in-memory operation and loses all data
-on exit unless explicitly configured for persistence.
+M5A through M5D are accepted (CI #55, 342 default Rust tests at
+`7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
+[M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
+M5E passed independent engineering review and CI #56 with 344 default Rust tests.
+The server defaults to loopback with optional per-connection authentication
+on GNU/Linux. It defaults to in-memory operation and loses all data on exit
+unless explicitly configured for persistence.
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
-[Roadmap](docs/ROADMAP.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
+[Roadmap](docs/ROADMAP.md) · [Security](docs/SECURITY.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
 
 ## Quick start
 
@@ -63,7 +67,8 @@ a response in progress can be truncated.
 | --- | --- |
 | Protocol | Bounded RESP2 arrays of bulk strings; binary-safe commands and values; fragmented and coalesced frames |
 | Networking | Tokio multi-thread runtime, bounded connection admission, ordered pipelining, TCP backpressure and TCP_NODELAY |
-| Commands | Nine typed commands with checked argument parsing and static error responses |
+| Commands | Nine typed commands with checked argument parsing and static error responses, plus connection-local AUTH, QUIT, INFO, COMMAND and CONFIG GET |
+| Security | Loopback by default, opt-in private credential file, bounded login attempts and monotonic deadline, restricted authenticated external opt-in |
 | Storage | Fixed 1–64 shards, immutable value snapshots and canonical multi-shard lock ordering |
 | Admission | Atomic resident entry and logical key/value byte accounting; rejected writes preserve prior state |
 | Expiration | Absolute millisecond deadlines, logical expiry, renewal, exact live DBSIZE and bounded rotating reclamation |
@@ -84,6 +89,11 @@ a response in progress can be truncated.
 | `DBSIZE` | Exact live entry count |
 | `EXPIRE key seconds` | Assign or renew a deadline; nonpositive duration deletes a live key |
 | `TTL key` | Rounded remaining seconds, -1 for permanent, -2 for missing or expired |
+| `AUTH password` | Authenticate this connection with the configured credential; required mode only |
+| `QUIT` | Reply OK and close this connection |
+| `INFO [server\|persistence]` | Fixed server and AOF configuration sections |
+| `CONFIG GET save\|appendonly` | Fixed configuration value as a two-bulk array |
+| `COMMAND` | Array of the 14 supported command descriptors |
 
 Command names ignore ASCII case; keys are case-sensitive. Empty keys and values
 are valid. TTL rounds to the nearest second with ties up; equality with an
@@ -92,9 +102,11 @@ and rejected mutations return controlled errors. Invalid RESP framing closes
 the connection.
 
 `SET` options, conditional `EXPIRE`, `PEXPIRE`, `PTTL` and `PERSIST` are
-unsupported. Clients that require `COMMAND`, `CONFIG GET`, `AUTH`, `INFO`
-or `QUIT` are not fully supported yet. See the [protocol contract](docs/PROTOCOL.md)
-for exact syntax, error semantics and compatibility boundaries.
+unsupported. Metadata commands require authorization and accept only the
+listed forms. AUTH accepts password-only RESP2, and failed repeat AUTH closes the
+connection. See the [security contract](docs/SECURITY.md#auth-and-quit) and
+[protocol contract](docs/PROTOCOL.md) for exact syntax, error semantics and
+compatibility boundaries.
 
 ## Architecture
 
@@ -103,7 +115,9 @@ flowchart TD
     C[RESP2 clients] --> L[Tokio TCP listener]
     L --> H[Bounded connection handlers]
     H --> D[RESP2 decoder]
-    D --> X[Typed command parser and executor]
+    D --> G[Connection authorization gate]
+    G -->|Authorized ordinary command| X[Typed command parser and executor]
+    G -->|Connection and metadata reply| E[RESP2 response encoder]
     X --> S[Shared Store]
     S --> S1[Shard 0]
     S --> S2[Shard 1]
@@ -112,7 +126,7 @@ flowchart TD
     S2 --> A
     SN --> A
     M[Supervised expiration maintenance] --> S
-    X --> E[RESP2 response encoder]
+    X --> E
     E --> H
     H --> C
 ```
@@ -155,12 +169,39 @@ RUST_LOG=info \
 
 | Environment variable | Default | Supported use |
 | --- | --- | --- |
-| `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | IPv4 or IPv6 loopback socket address; port 0 requests an available port |
+| `FERRITE_BIND_ADDR` | `127.0.0.1:6379` | Numeric IPv4 or IPv6 socket address; loopback permits port 0, external addresses require a fixed port and the exposure policy |
 | `FERRITE_SHARD_COUNT` | `16` | Canonical decimal integer from 1 to 64; fixed at startup |
 | `FERRITE_AOF_MODE` | Unset | `initialize` or `reopen` |
 | `FERRITE_AOF_DIR` | Unset | Existing private directory with an absolute path |
 | `FERRITE_AOF_POLICY` | Unset | `always`, `everysec` or `never` |
+| `FERRITE_PASSWORD_FILE` | Unset | Required-auth mode using a validated private file on GNU/Linux |
+| `FERRITE_PASSWORD` | Unset | Any presence is rejected |
+| `FERRITE_ALLOW_EXTERNAL` | Unset | Exactly `1` for an eligible assigned private IPv4 or unscoped IPv6 ULA address with required authentication |
 | `RUST_LOG` | `info` (fallback) | Controls tracing log filtering |
+
+With `FERRITE_PASSWORD_FILE` absent, loopback clients have unrestricted
+access. Set it to an absolute path in a service-owned private 0700 directory,
+separate from persistence and repair files. The file must be a service-owned
+single-link regular 0600 file containing exactly 64 lowercase hex characters
+generated from 32 random bytes, without a newline. Invalid security settings
+exit before persistent initialization, recovery or binding. A new connection
+must AUTH within 15 seconds, with at most three failed AUTH attempts or eight
+denied frames. Restart to rotate credentials. Follow the
+[credential provisioning requirements](docs/SECURITY.md#startup-and-credential-ownership).
+For restricted external binding on GNU/Linux, set `FERRITE_ALLOW_EXTERNAL=1`,
+a valid `FERRITE_PASSWORD_FILE`, and an explicit assigned unicast address in
+`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7` with a nonzero
+port. Leave the exposure switch absent on loopback. The server rejects
+wildcards, scoped external IPv6, mapped addresses, broadcasts, broadcast-subnet
+identifiers and ambiguous assignments. Interface checks take snapshots before owner startup, after bind
+and before accepting. Read the [binding policy](docs/SECURITY.md#binding-policy)
+before enabling the switch. External deployment has not been qualified.
+
+TCP carries reusable credentials and data in plaintext. Configure trusted
+routing, source-restricted firewalls and rate limits before startup, prevent
+untrusted forwarding and isolate both ends of trusted encrypted tunnels.
+Private numbering and per-socket login limits cannot establish isolation or
+prevent reconnect and distributed guessing.
 
 Leave all three AOF variables unset for in-memory operation. To enable
 persistence, set all three on [supported GNU/Linux ext4 storage](docs/PERSISTENCE.md#supported-environment).
@@ -306,9 +347,10 @@ and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligat
 
 ## Security and limitations
 
-- Local processes can access all keys without credentials. Non-loopback
-  binding is rejected until authentication is implemented. Do not expose the
-  server directly to the internet; TLS is outside v1 scope.
+- Local processes can access all keys without credentials in disabled mode.
+  Restricted external binding requires authentication and explicit opt-in.
+  Interface snapshots cannot guarantee ongoing assignment or network isolation.
+  Keep the server off the public internet. TLS is outside v1 scope.
 - AOF files contain plaintext data and grow without a fixed bound.
   Acknowledged changes can be lost under `everysec` and `never`.
   Even `always` depends on reliable device flushes.
@@ -332,7 +374,7 @@ embedding the library or changing network limits.
 | M2 — Commands and concurrent storage | [Functionally accepted](docs/milestones/M2-ACCEPTANCE.md); EXP-002 research deferred |
 | M3 — Concurrency and expiration | [Functionally accepted](docs/milestones/M3-ACCEPTANCE.md) |
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
-| M5 — Security | Planned: AUTH, external binding policy, threat model and client-tool compatibility |
+| M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | Planned: approximate accounting and sampled LRU eviction |
 | M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |

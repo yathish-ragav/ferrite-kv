@@ -23,15 +23,18 @@ data integrity, recoverability, security and measurable performance.
 
 The executable starts a Tokio multi-thread runtime, initializes tracing
 with `RUST_LOG`, and validates the server configuration. The optional
-`FERRITE_BIND_ADDR` environment variable accepts an IPv4 or IPv6 loopback
-socket address and defaults to `127.0.0.1:6379`. Port zero requests a port
-from the OS. Startup validates the bind override first, then the optional
+`FERRITE_BIND_ADDR` accepts a numeric IPv4 or IPv6 socket address and
+defaults to `127.0.0.1:6379`. Loopback port zero requests a port from the OS.
+External addresses require a fixed port, a validated credential, exactly
+`FERRITE_ALLOW_EXTERNAL=1` and an eligible assigned private unicast address
+on GNU/Linux. Startup validates the bind override first, then the optional
 `FERRITE_SHARD_COUNT`. The shard override accepts ASCII decimal strings
 matching `[1-9][0-9]*` with numeric values from 1 through 64, including
 non-powers of two. It defaults to 16 when absent. Invalid configuration
 exits with status 1 and a static diagnostic on stderr before allocating the
-store, registering shutdown signals or binding. Signal registration and
-bind failures also report an error on stderr and exit with status 1.
+store or binding. Security validation uses a blocking read-only loader
+after registering shutdown signals and before constructing a store or owner.
+Signal registration and bind failures also report an error on stderr and exit with status 1.
 
 With all [AOF overrides](PERSISTENCE.md#m4e-runtime-integration) absent,
 the executable constructs one `Arc<Store>` from
@@ -46,8 +49,13 @@ servers have separate maps. Dropping the last handle releases the store.
 
 Startup registers SIGINT and SIGTERM handlers on Unix and a Ctrl+C
 handler on Windows before binding. The executable binds through the
-server listener, which logs the actual address and starts the bounded
-accept loop with the RESP2 connection handler. The `TCP accept loop started`
+policy-bound listener, which owns the socket, validated configuration and
+immutable security policy. It independently checks interface eligibility and
+the actual endpoint immediately after bind and at accept-loop entry, and
+logs the actual address only after those checks. The shared loop checks each
+accepted stream's local endpoint before dispatch to the fixed RESP2 handler.
+The legacy generic listener and public connected-stream handlers remain
+loopback-only. The `TCP accept loop started`
 event records the address, `max_connections` and the configured
 `storage_shards` used to construct the store.
 
@@ -98,7 +106,17 @@ releases its admission permit and logs a warning while the listener
 continues accepting connections.
 
 The TCP connection handler owns the stream, decoder, encoder and buffers.
-Each complete frame passes through the [typed command path](PROTOCOL.md#supported-commands).
+Each complete frame enters the shared [authorization gate](SECURITY.md#authorization-and-reply-precedence).
+The gate handles AUTH and QUIT locally. After authorization, INFO, COMMAND
+and CONFIG GET are parsed by the connection-local metadata module before
+ordinary requests enter the [typed command path](PROTOCOL.md#supported-commands).
+Metadata derives only the immutable AOF-enabled bit from the selected backend
+and cannot acquire storage locks or FIFO permits.
+The listener captures the monotonic accept time before spawning the handler.
+Pending sessions use 4096-byte frames, 1024-byte bulks and a 15-second
+absolute deadline through the full login reply. At the successful write
+boundary, the decoder switches to ordinary limits while preserving the suffix
+and its first-byte time. The same shutdown watch covers both paths.
 Bulk arguments and replies are binary-safe. The handler drains complete
 buffered requests before reading again. EOF discards an incomplete tail.
 
@@ -335,8 +353,9 @@ executable registers signals before starting recovery. It binds only after
 the owner reports readiness. Handlers use the same decoder, parser and
 encoder. All seven store commands transfer to the owner through one FIFO
 with 16 total queued and executing turns. The owner schedules expiration
-and synchronization between turns. Only PING, ECHO and parsing remain
-local. A dropped handler can cancel admission until insertion. The owner
+and synchronization between turns. PING, ECHO and parsing remain local as before. AUTH, QUIT, authorized metadata and pending
+denials are handled before either executor or FIFO admission. The private
+credential policy stays with serving tasks, outside owner configuration. A dropped handler can cancel admission until insertion. The owner
 then retains responsibility through completion or service failure.
 
 A signal or listener exit cuts off admission, wakes waiters and starts
@@ -348,9 +367,12 @@ listener and connections, abandons queued work and exits unsuccessfully.
 
 FerriteKV v1 is single-node.
 
-The current executable serves nine commands over loopback TCP, including
-`EXPIRE` and `TTL`, with periodic bounded expiration cleanup. Authentication
-and eviction are planned.
+The current executable serves nine ordinary commands and five connection
+commands AUTH, QUIT, INFO, COMMAND and CONFIG over TCP, with periodic
+bounded expiration cleanup. M5B authentication and M5C metadata are accepted.
+M5D implements restricted external exposure pending review. Interface
+snapshots do not attest to trusted routing or firewall isolation. TCP is
+plaintext and external deployment remains unqualified. Eviction is planned.
 
 Replication, clustering, distributed consensus, transactions,
 Lua scripting, Redis Streams, AOF compaction and full Redis

@@ -17,6 +17,11 @@ use crate::{
     storage::SystemClock,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QUEUE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const CAPACITY: usize = 16;
 const MAINTENANCE: Duration = Duration::from_millis(10);
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -107,6 +112,8 @@ impl Queue {
     }
 
     pub(crate) async fn execute(&self, command: Command) -> Option<Response> {
+        #[cfg(test)]
+        QUEUE_CALLS.with(|calls| calls.set(calls.get() + 1));
         if self.lock().phase != Phase::Serving {
             return None;
         }

@@ -18,11 +18,29 @@ identify verified implementations, not production releases:
   — `7a0fafbaf546cdca7d5f881565f1068166f464aa`.
 - [M4 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m4-functional-baseline)
   — `4f33febbbb1bde732079d49848c3adeb872bc8f4`.
+- [M5 functional baseline](https://github.com/yathish-ragav/ferrite-kv/tree/m5-functional-baseline)
+  — `4a3c151dfcdab0a197749800f52c2138bb9acdf6`.
 
 The [M2 acceptance](milestones/M2-ACCEPTANCE.md) and
 [M3 acceptance](milestones/M3-ACCEPTANCE.md) records retain their original
 scope and evidence. M4A architecture was independently accepted at
 `7295d7ca253d19cf8d71193af7cabdbb22eee612` with green CI.
+[M4 acceptance](milestones/M4-ACCEPTANCE.md) records 291 default Rust
+tests. M5A starts on `m5/security` at the M4 merge into `main`,
+`0c8a6c17224c859d29ae87d77af77c9b50869baa`
+([green CI run #51](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50485638865)).
+The merge and M4 functional tag identify different revisions. M5A passed
+independent architectural review and CI #52 at
+`c104f65abbc794d611070b32611910af2db6b0f3`. M5B dependency review passed
+independently. M5B passed independent engineering review and CI #53 at
+`c0ad8f3b44fd5efab9a397a8971d92ebfd0ffeab` with 321 passing default Rust
+tests. M5C passed independent engineering review and CI #54 at
+`30dc1522a50430e9865f87e8571fb484c92c586a` with 326 default Rust tests.
+M5D is accepted at `7bf3088380cde76dde99f31872c8a5d8f9155bf9` with
+[CI #55](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50522708522)
+and 342 default Rust tests. [M5E](milestones/M5-ACCEPTANCE.md) passed independent engineering
+review and [CI #56](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50593481906) at `4a3c151dfcdab0a197749800f52c2138bb9acdf6` with 344 default Rust tests.
+M5 is functionally accepted. External deployment remains unqualified.
 
 ## Milestones and acceptance gates
 
@@ -36,15 +54,12 @@ are defined and reviewed before implementation, not preapproved here.
 | M2 — Command engine/storage | Functionally accepted | Typed commands, fixed shards, atomic mutations, bounded resident admission and concurrency verification |
 | M3 — Concurrency/TTL | Functionally accepted | Clock policy, exact expiration visibility/accounting, bounded maintenance, integrated and differential verification |
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
-| M5 — Security | Planned | AUTH, connection-specific authentication, external binding policy, credential safety, threat model, resource and dependency review |
+| M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | Planned | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
-Core command scope still includes `AUTH`, limited `INFO`, `QUIT`, safe
-`COMMAND` and `CONFIG GET` handling. Plan those together with M5 and
-tooling compatibility, without expanding to full Redis command parity.
 Basic logging already exists; metrics and observability needed for
 diagnosis and verification remain to be designed. Security-sensitive design
 and fault tests must begin when their affected subsystem is introduced,
@@ -109,6 +124,34 @@ subject to measured evaluation.
 
 AOF compaction and rotation remain outside v1 scope. Account for unbounded
 file growth, disk exhaustion and operational limitations in the design.
+
+### M5 security gates
+
+The [security contract](SECURITY.md#proposed-m5-contract) and
+[ADR-007](adr/007-authentication-and-authorization.md) were accepted in M5A.
+M5A was design only. M5B through M5E are accepted. Integrated evidence is
+recorded in the [acceptance record](milestones/M5-ACCEPTANCE.md).
+**M5B through M5E each require separate authorization**
+after acceptance of the preceding increment. Each gate requires a scoped
+diff, recorded verification, independent review and green GitHub Actions
+for the reviewed revision. Run the [repository checks](../AGENTS.md)
+and retain the accepted suites. For implementation increments, add
+regressions and update the affected contracts and user documentation.
+The identifiers below refer to the
+[deterministic regression matrix](SECURITY.md#deterministic-regression-matrix).
+
+| Increment | Proposed scope | Acceptance evidence |
+| --- | --- | --- |
+| M5A · Architecture | Threat model, credential handling, one connection gate, exposure rules, Redis 6.0.16 compatibility and test plan | Check baseline identities, source paths, client evidence, contract consistency, links, anchors and whitespace. Review deliberate differences and unresolved choices. Only the security document, roadmap and ADR change. No runtime, dependency or exposure change. |
+| M5B · Loopback authentication | Approved dependency proposal recorded in SECURITY.md. Implement bounded secret loading, redaction, per-socket AUTH and QUIT, pending budgets and the common gate together for both backends. | S1–S11 for available commands, loopback-only S13 and AUTH/QUIT portion of S14. Require zero unauthorized executor or FIFO access, no file effects on invalid security settings and no credential leakage. Never ship an accepted password setting without enforcement. |
+| M5C · Operational commands | Implement only the specified INFO, COMMAND and CONFIG GET subset. Keep every listener loopback-only. | S3, S5–S8 and S10–S12 including all metadata, updated response budgets and S14 client fixtures. Preserve disabled-mode behavior and reject runtime configuration writes. |
+| M5D · Exposure policy | Independently review deployment assumptions before enabling the explicit opt-in for eligible addresses. Couple actual-address checks to the authenticated serving path. | Full S13 plus S1–S3, S9–S11 across both startup paths. Prove fail-closed defaults, legacy listener restrictions and safe post-recovery failures. Require isolation guidance and a separate decision on any unverified external path. If unresolved, keep loopback-only and the gate open. |
+| M5E · Integrated verification | Reconcile the threat model, dependency and unsafe-code review, operators' guidance and implemented behavior. | Repeat S1–S14 on the integrated revision with memory and every AOF policy where applicable. Record inventories, exact versions, redacted evidence, intentional Redis differences, failures and residual risks. Confirm M2–M4 invariants and require independent functional acceptance. |
+
+No gate changes [ADR-006](adr/006-persistence-ordering.md), reopens ENG-001
+or authorizes performance work. Client compatibility checks use bounded
+correctness fixtures. EXP-002 historical FAIL, frozen evidence and disabled
+primary execution and reporting remain unchanged.
 
 ### EXP-002 research obligation
 

@@ -5,12 +5,9 @@ use std::{future::Future, io, sync::Arc};
 use tokio::sync::oneshot;
 use tracing::info;
 
-use super::{
-    connection::{self, Database},
-    listener,
-};
+use super::listener::BoundListener;
 use crate::{
-    config::{PersistenceConfig, ServerConfig},
+    config::{PersistenceConfig, SecurityPolicy, ServerConfig},
     error::FerriteError,
     persistence::{owner::Error, runtime::Queue},
 };
@@ -38,14 +35,34 @@ pub async fn run(
     settings: PersistenceConfig,
     signal: impl Future<Output = &'static str>,
 ) -> Result<(), FerriteError> {
-    config.validate()?;
+    run_with_policy(config, settings, signal, SecurityPolicy::default()).await
+}
+
+/// Serve using the startup policy. The owner receives only storage settings.
+pub async fn run_with_policy(
+    config: ServerConfig,
+    settings: PersistenceConfig,
+    signal: impl Future<Output = &'static str>,
+    policy: SecurityPolicy,
+) -> Result<(), FerriteError> {
+    config.validate_with_policy(&policy)?;
+    let bind = BoundListener::bind(config.clone(), policy);
+    run_after_preflight(config, settings, signal, bind).await
+}
+
+async fn run_after_preflight(
+    config: ServerConfig,
+    settings: PersistenceConfig,
+    signal: impl Future<Output = &'static str>,
+    bind: impl Future<Output = Result<BoundListener, FerriteError>>,
+) -> Result<(), FerriteError> {
     let queue = Queue::new().map_err(failure)?;
     let parent = Parent(queue.clone());
     let (ready, recover) = oneshot::channel();
     let owner_config = config.clone();
     let owner = tokio::task::spawn_blocking(move || queue.supervise(owner_config, settings, ready));
 
-    let result = serve(config, &parent.0, recover, signal).await;
+    let result = serve(&parent.0, recover, signal, bind).await;
     drop(parent);
     owner
         .await
@@ -57,16 +74,16 @@ pub async fn run(
 }
 
 async fn serve(
-    config: ServerConfig,
     queue: &Arc<Queue>,
     ready: oneshot::Receiver<()>,
     signal: impl Future<Output = &'static str>,
+    binding: impl Future<Output = Result<BoundListener, FerriteError>>,
 ) -> Result<(), FerriteError> {
     tokio::pin!(signal);
     let mut shutdown = queue.shutdown();
     let bind = async {
         ready.await.map_err(|_| failure(Error::Stopped))?;
-        listener::bind(&config).await
+        binding.await
     };
     let socket = tokio::select! {
         biased;
@@ -79,21 +96,7 @@ async fn serve(
         result = bind => result?,
     };
 
-    let handler_config = config.clone();
-    let handler_queue = queue.clone();
-    let server = listener::run(socket, config, shutdown, move |stream, _| {
-        let config = handler_config.clone();
-        let queue = handler_queue.clone();
-        async move {
-            connection::handle(
-                stream,
-                &config,
-                Database::Persistent(&queue),
-                queue.shutdown(),
-            )
-            .await
-        }
-    });
+    let server = socket.run_persistent(queue.clone());
     tokio::pin!(server);
     tokio::select! {
         biased;
@@ -109,7 +112,130 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::{Context, Waker};
+    use crate::{
+        config::ConfigError,
+        persistence::owner::{Durability, FileOwner, OpenMode},
+    };
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        path::PathBuf,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    struct PrivateDirectory(PathBuf);
+
+    impl PrivateDirectory {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let root = std::env::var_os("FERRITE_TEST_EXT4_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = root.join(format!(
+                "ferrite-exposure-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for PrivateDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_runner_rejects_external_config_before_owner_startup() {
+        let directory = PrivateDirectory::new();
+        let settings = PersistenceConfig {
+            directory: directory.0.clone(),
+            mode: OpenMode::Initialize,
+            policy: Durability::Always,
+        };
+        let config = ServerConfig {
+            bind_addr: "10.0.0.1:6379".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run(config, settings, std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(FerriteError::Configuration(
+                ConfigError::NonLoopbackBindAddress
+            ))
+        ));
+        assert!(fs::read_dir(&directory.0).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn actual_endpoint_failure_after_recovery_joins_owner_and_preserves_pair() {
+        for policy in [Durability::Always, Durability::Everysec, Durability::Never] {
+            for at_entry in [false, true] {
+                let directory = PrivateDirectory::new();
+                let config = ServerConfig {
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    ..ServerConfig::default()
+                };
+                let security = SecurityPolicy::synthetic();
+                config.validate_with_policy(&security).unwrap();
+                for mode in [OpenMode::Initialize, OpenMode::Reopen] {
+                    let settings = PersistenceConfig {
+                        directory: directory.0.clone(),
+                        mode,
+                        policy,
+                    };
+                    let binding = async {
+                        assert!(directory.0.join("data.aof").is_file());
+                        assert!(directory.0.join("data.meta").is_file());
+                        BoundListener::mismatched_loopback(
+                            config.clone(),
+                            security.clone(),
+                            at_entry,
+                        )
+                        .await
+                    };
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        run_after_preflight(
+                            config.clone(),
+                            settings,
+                            std::future::pending(),
+                            binding,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(matches!(
+                        result,
+                        Err(FerriteError::Configuration(ConfigError::InvalidSecurity))
+                    ));
+                    // Reopening proves the owner released its lock and left a valid pair.
+                    let mut owner = FileOwner::open(
+                        &directory.0,
+                        OpenMode::Reopen,
+                        policy,
+                        config.storage_limits,
+                        config.storage_shards,
+                    )
+                    .unwrap();
+                    if mode == OpenMode::Initialize {
+                        owner.set(b"k", b"v").unwrap();
+                    } else {
+                        assert_eq!(owner.get(b"k").unwrap().unwrap().as_ref(), b"v");
+                    }
+                    owner.close().unwrap();
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn signal_during_recovery_wins_over_simultaneous_readiness() {
@@ -121,9 +247,12 @@ mod tests {
         let queue = Queue::new().unwrap();
         let (ready, recovery) = oneshot::channel();
         let (signal, stopping) = oneshot::channel();
-        let mut service = Box::pin(serve(config, &queue, recovery, async {
-            stopping.await.unwrap()
-        }));
+        let mut service = Box::pin(serve(
+            &queue,
+            recovery,
+            async { stopping.await.unwrap() },
+            BoundListener::bind(config, SecurityPolicy::default()),
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(service.as_mut().poll(&mut cx).is_pending());
         signal.send("test").unwrap();

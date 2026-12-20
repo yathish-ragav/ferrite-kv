@@ -9,6 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "server_runtime/authentication.rs"]
+mod authentication;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "server_runtime/persistent.rs"]
 mod persistent;
 
@@ -120,6 +123,12 @@ impl TestServer {
             .env_remove("FERRITE_AOF_MODE")
             .env_remove("FERRITE_AOF_DIR")
             .env_remove("FERRITE_AOF_POLICY")
+            .env_remove("FERRITE_PASSWORD_FILE")
+            .env_remove("FERRITE_PASSWORD")
+            .env_remove("FERRITE_ALLOW_EXTERNAL")
+            // Each test drives a separate child. Bound its runtime workers
+            // so concurrent process fixtures do not overload the host.
+            .env("TOKIO_WORKER_THREADS", "2")
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -396,10 +405,7 @@ fn rejects_invalid_bind_override_before_invalid_shard_override() {
             "invalid-address",
             "FERRITE_BIND_ADDR must be a valid socket address",
         ),
-        (
-            "0.0.0.0:0",
-            "non-loopback binding is disabled until authentication is implemented",
-        ),
+        ("0.0.0.0:0", "non-loopback binding is disabled"),
     ] {
         let server = TestServer::spawn_with_shards(bind, Some(OsStr::new("invalid")));
         assert_eq!(
