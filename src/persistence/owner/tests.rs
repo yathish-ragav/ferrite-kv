@@ -184,9 +184,9 @@ impl Drop for Fixture {
 }
 
 #[derive(Default)]
-struct Manual(AtomicU64);
+pub(in crate::persistence) struct Manual(AtomicU64);
 impl Manual {
-    fn set(&self, time: u64) {
+    pub(in crate::persistence) fn set(&self, time: u64) {
         self.0.store(time, SeqCst);
     }
 }
@@ -662,7 +662,7 @@ pub(crate) fn crash_pause_response() -> ! {
 pub(crate) fn crash_listener_ready(address: std::net::SocketAddr) {
     crash::listener_ready(address);
 }
-mod m7d;
+pub(in crate::persistence) mod m7d;
 pub(in crate::persistence) mod memory;
 mod ownership;
 mod repair;
@@ -780,3 +780,34 @@ fn persistent_maintenance_rotates_with_bounded_work_and_no_delete_records() {
 }
 
 mod reliability;
+
+// R17 uses the existing independent exclusive-state oracle after checked reopen.
+pub(in crate::persistence) fn integrated_snapshot(
+    owner: &mut FileOwner,
+) -> crate::storage::exclusive::tests::Residents {
+    crate::storage::exclusive::tests::snapshot(&mut owner.store)
+}
+
+type CloseState = (
+    crate::storage::exclusive::tests::Residents,
+    Option<(u64, usize)>,
+);
+thread_local! {
+    static INTEGRATED_CLOSE: RefCell<Option<tokio::sync::oneshot::Sender<CloseState>>> = const { RefCell::new(None) };
+}
+
+pub(in crate::persistence) fn integrated_script(
+    owner: &mut FileOwner,
+    closed: tokio::sync::oneshot::Sender<CloseState>,
+) {
+    crate::storage::exclusive::tests::integrated_script(&mut owner.store);
+    assert!(INTEGRATED_CLOSE.replace(Some(closed)).is_none());
+}
+
+pub(super) fn integrated_close(owner: &mut FileOwner) {
+    if let Some(closed) = INTEGRATED_CLOSE.take() {
+        let residents = integrated_snapshot(owner);
+        let sampler = crate::storage::exclusive::tests::integrated_sampler(&mut owner.store);
+        closed.send((residents, sampler)).unwrap();
+    }
+}

@@ -394,3 +394,21 @@ fn preparation_reserves_actual_bucket_copies_payload_and_promotes_link_key() {
     );
     assert_eq!(db.totals(), (1, 4, 0));
 }
+
+// The common scenario has only two pressure candidates, both sampled in each round.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn integrated_script(db: &mut Exclusive) {
+    if let Some(index) = &mut db.store.shards[0].state.get_mut().index {
+        index.sampler.script = Some([0, u64::MAX, 3, 3, 1]);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn integrated_sampler(db: &mut Exclusive) -> Option<(u64, usize)> {
+    db.store.shards[0]
+        .state
+        .get_mut()
+        .index
+        .as_ref()
+        .map(|index| (index.sampler.nonce, index.sampler.draws.get()))
+}

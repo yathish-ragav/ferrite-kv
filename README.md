@@ -391,7 +391,7 @@ embedding the library or changing network limits.
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
-| M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
+| M7 — Reliability | M7A–M7F functional increments accepted. [M7G integrated verification](docs/milestones/M7G-REVIEW.md) received independent deterministic acceptance; coverage-guided M7C verification and historical observation dispositions remain outstanding. |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
 

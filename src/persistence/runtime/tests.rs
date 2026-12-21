@@ -1982,3 +1982,5 @@ async fn m7f_supervised_owner_barrier_failure_discards_unstarted_turns() {
     );
     reopened.close().unwrap();
 }
+
+mod integrated;

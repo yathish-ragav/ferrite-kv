@@ -1229,3 +1229,127 @@ fn parser_terminal_suffix_isolates_backends_and_preserves_committed_prefix() {
         }
     }
 }
+
+#[test]
+fn m7g_invalid_sampled_lru_preflight_has_no_side_effects() {
+    let password = PasswordFile::new();
+    for backend in [
+        None,
+        Some(("1", "always")),
+        Some(("1", "everysec")),
+        Some(("1", "never")),
+        Some(("2", "always")),
+        Some(("2", "everysec")),
+        Some(("2", "never")),
+    ] {
+        for required in [false, true] {
+            let db = Database::new();
+            let binding = backend.map(|(_, policy)| (&db, policy));
+            let ceilings: &[Option<&str>] = if backend.is_some_and(|(format, _)| format == "1") {
+                &[None, Some("520")]
+            } else {
+                &[None]
+            };
+            for ceiling in ceilings {
+                let error = rejected_startup(server(
+                    required.then_some(&password),
+                    binding,
+                    "initialize",
+                    |cmd| {
+                        cmd.current_dir(&db.0)
+                            .env("FERRITE_EVICTION_POLICY", "sampled-lru");
+                        if let Some((format, _)) = backend {
+                            cmd.env("FERRITE_AOF_FORMAT", format);
+                        }
+                        if let Some(ceiling) = ceiling {
+                            cmd.env("FERRITE_MAX_MEMORY_BYTES", ceiling);
+                        }
+                    },
+                ));
+                assert_eq!(
+                    error,
+                    "FerriteKV: configuration error: invalid memory or AOF format configuration\n"
+                );
+                if !snapshot(&db).is_empty() {
+                    db.preserve();
+                    panic!("invalid startup created files");
+                }
+                eprintln!(
+                    "R17 invalid sampled-lru {backend:?} ceiling={ceiling:?} required={required} PASS"
+                );
+            }
+            let path = db.0.clone();
+            drop(db);
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn m7g_reopen_configuration_rejections_preserve_pair_before_readiness() {
+    let password = PasswordFile::new();
+    for (actual, wrong) in [("1", "2"), ("2", "1")] {
+        for policy in ["always", "everysec", "never"] {
+            for required in [false, true] {
+                let db = Database::new();
+                let backend = Some((&db, policy));
+                let credential = required.then_some(&password);
+                let correct = |cmd: &mut Command| {
+                    cmd.env("FERRITE_AOF_FORMAT", actual);
+                };
+                let mut service = server(credential, backend, "initialize", correct);
+                let mut socket = connect(ready(&mut service));
+                if required {
+                    exchange(&mut socket, &auth(&SECRET), OK);
+                }
+                exchange(&mut socket, &request(&[b"SET", b"k\0", b"\xff"]), OK);
+                drop(socket);
+                stop(service);
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(db.0.join("data.meta.tmp"))
+                    .unwrap()
+                    .write_all(b"stale")
+                    .unwrap();
+                let before = snapshot(&db);
+                for (format, eviction) in [(actual, true), (wrong, false)] {
+                    let error = rejected_startup(server(credential, backend, "reopen", |cmd| {
+                        cmd.env("FERRITE_AOF_FORMAT", format);
+                        if eviction {
+                            cmd.env("FERRITE_EVICTION_POLICY", "sampled-lru");
+                        }
+                    }));
+                    if eviction {
+                        assert_eq!(
+                            error,
+                            "FerriteKV: configuration error: invalid memory or AOF format configuration\n"
+                        );
+                    } else {
+                        assert!(error.contains("persistence error"), "{error}");
+                    }
+                    if snapshot(&db) != before {
+                        db.preserve();
+                        panic!("invalid reopen changed file identity or contents");
+                    }
+                }
+                let mut service = server(credential, backend, "reopen", correct);
+                let mut socket = connect(ready(&mut service));
+                if required {
+                    exchange(&mut socket, &auth(&SECRET), OK);
+                }
+                exchange(&mut socket, &request(&[b"GET", b"k\0"]), b"$1\r\n\xff\r\n");
+                drop(socket);
+                stop(service);
+                assert!(!db.0.join("data.meta.tmp").exists());
+                let path = db.0.clone();
+                drop(db);
+                assert!(!path.exists());
+                eprintln!(
+                    "R17 invalid reopen actual={actual} wrong={wrong} policy={policy} required={required} PASS"
+                );
+            }
+        }
+    }
+}

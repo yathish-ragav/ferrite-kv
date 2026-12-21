@@ -507,3 +507,51 @@ async fn tcp_shutdown_cancels_waiting_set_but_preserves_applied_set() {
     })
     .await;
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn integrated_store(
+    limits: StorageLimits,
+    policy: MemoryPolicy,
+    clock: impl Clock + 'static,
+) -> Store {
+    let mut store =
+        Store::with_clock_and_policy(limits, ShardCount::new(1).unwrap(), clock, policy, true)
+            .unwrap();
+    if let Some(index) = &mut store.shards[0].state.get_mut().index {
+        index.sampler.script = Some([0, u64::MAX, 3, 3, 1]);
+    }
+    store
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) async fn integrated_snapshot(
+    store: &Store,
+    now: u64,
+    expected: &exclusive::tests::Residents,
+) {
+    let payload = expected.iter().map(|(k, (v, _))| k.len() + v.len()).sum();
+    let volatile = expected
+        .values()
+        .filter(|(_, deadline)| deadline.is_some())
+        .count();
+    expiration::reconcile(store, now, (expected.len(), payload, volatile)).await;
+    let state = store.shards[0].state.lock().await;
+    let actual: exclusive::tests::Residents = state
+        .entries
+        .iter()
+        .map(|(k, entry)| {
+            (
+                k.to_vec(),
+                (
+                    entry.value.to_vec(),
+                    entry.expiration.as_ref().map(|e| e.deadline),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(&actual, expected);
+    if let Some(index) = &state.index {
+        assert_eq!(index.sampler.nonce, 4); // two committed two-candidate rounds
+        assert_eq!(index.sampler.draws.get(), 8); // two admission passes each
+    }
+}

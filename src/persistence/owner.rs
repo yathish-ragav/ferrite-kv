@@ -788,6 +788,8 @@ impl FileOwner {
             _ => {}
         }
         point(Stage::Close)?;
+        #[cfg(test)]
+        tests::integrated_close(&mut self);
         nix::unistd::close(self.journal.aof)?;
         self.journal.dir.close()
     }

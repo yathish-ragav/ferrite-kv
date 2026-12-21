@@ -24,7 +24,7 @@ pub(super) fn installed(tmp: &Temp, format: Format) -> Metadata {
 }
 
 // Independent bitwise CRC and literal canonical payload, with fixed wire offsets.
-pub(super) fn crc(bytes: &[u8]) -> u32 {
+pub(in crate::persistence) fn crc(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |mut crc, byte| {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
@@ -34,7 +34,7 @@ pub(super) fn crc(bytes: &[u8]) -> u32 {
     })
 }
 
-pub(super) fn raw_record(
+pub(in crate::persistence) fn raw_record(
     format: Format,
     seq: u64,
     time: u64,

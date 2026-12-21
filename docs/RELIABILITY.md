@@ -729,6 +729,24 @@ Independent engineering review is complete.
 [CI #75](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50896072576) passed all 473 default tests,
 Clippy and release compilation. Integrated M7 acceptance remains pending.
 
+## M7G execution status
+
+The [M7G engineering review](milestones/M7G-REVIEW.md),
+[36-configuration ledger](milestones/m7g/configuration-coverage.tsv) and
+[R2–R17 evidence reconciliation](milestones/m7g/evidence-matrix.md) record
+locally passing deterministic R17 common scenarios and preflight/reopen
+rejections. All 473 accepted default test names and assertions are retained;
+the candidate inventory contains 478 tests. Focused new regressions ran on
+the supported host with real IPv4 loopback and private ext4 fixtures. The
+retained fault, process-crash, routing, parser, security, lifecycle, metric
+and Redis correctness/client fixtures provide the accepted supplementary
+evidence. Full ordinary-parallel candidate tests and release compilation are
+deferred to independent GitHub Actions verification under the resource-aware
+local verification authorization. M7G deterministic verification is
+independently accepted after [CI #77](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50908700254) passed all 478 default Rust
+tests, Clippy and release compilation. Coverage-guided M7C acceptance and explicit
+disposition of the retained observations remain outstanding.
+
 ## Integrated matrix and regression ownership
 
 Use the [M7 matrix](ROADMAP.md#deterministic-m7-acceptance-matrix) as the minimum

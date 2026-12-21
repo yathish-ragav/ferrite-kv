@@ -18,7 +18,7 @@ mod memory;
 mod resident_index;
 mod sampling;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use clock::StoreClock;
 pub(crate) use clock::{Clock, SystemClock};
