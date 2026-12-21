@@ -11,7 +11,7 @@ use crate::persistence::{CodecError, Effect, MAX_BULK, validate_del_bounds};
 pub(crate) mod composite;
 mod recovery;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 pub(crate) struct Exclusive {
     store: Store,

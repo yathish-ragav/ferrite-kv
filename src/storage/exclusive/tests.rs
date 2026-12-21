@@ -24,7 +24,7 @@ thread_local! {
     static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-pub(in crate::storage) fn fail_reservation(stage: &'static str) {
+pub(crate) fn fail_reservation(stage: &'static str) {
     FAIL.set(Some(stage));
 }
 
@@ -70,11 +70,11 @@ fn owner(shards: usize, entries: usize, bytes: usize) -> (Exclusive, Arc<Manual>
     (db, clock)
 }
 
-type Residents = BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>;
+pub(crate) type Residents = BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>;
 
 /// Reconstruct the resident map without following links. Then independently
 /// exhaust every ring and check both neighbors against the stored keys.
-fn snapshot(db: &mut Exclusive) -> Residents {
+pub(crate) fn snapshot(db: &mut Exclusive) -> Residents {
     let mut actual = BTreeMap::new();
     let mut charge = 0u128;
     for (index, shard) in db.store.shards.iter().enumerate() {

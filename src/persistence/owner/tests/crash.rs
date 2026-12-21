@@ -6,12 +6,66 @@ use crate::config::{PersistenceConfig, ServerConfig};
 use std::{
     net::{SocketAddr, TcpStream},
     os::unix::process::ExitStatusExt,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const CHILD: &str = "FERRITE_TEST_CRASH_POINT";
 const SET: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$2\r\n\0\xff\r\n";
 static TARGET: OnceLock<String> = OnceLock::new();
+static REPLY_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn m7d_phase(target: &str) -> Option<&str> {
+    ["m7d-v1-", "m7d-v2-", "m7d-composite-"]
+        .into_iter()
+        .find_map(|prefix| target.strip_prefix(prefix))
+}
+
+// Only the selected crash child can interrupt the candidate's response.
+// Login and the initial rejected command use the ordinary socket path.
+pub(super) fn response_checkpoint() -> Option<bool> {
+    let phase = m7d_phase(TARGET.get()?)?;
+    if !matches!(phase, "before-write" | "partial-reply")
+        || !REPLY_ARMED.swap(false, Ordering::SeqCst)
+    {
+        return None;
+    }
+    Some(phase == "partial-reply")
+}
+
+fn m7d_checkpoint(phase: &str, stage: Stage) {
+    if let Some(recovery) = phase.strip_prefix("recovery-") {
+        if recovery == format!("{stage:?}") {
+            pause();
+        }
+        return;
+    }
+    if !EVENTS.with_borrow(|events| events.contains(&Stage::Append)) {
+        return;
+    }
+    if stage == Stage::Append {
+        NOW.set(Some(Instant::now()));
+        if phase == "partial" {
+            WRITES.with_borrow_mut(|w| w.extend([Action::Short(37), Action::Pause]));
+        }
+    }
+    if stage == Stage::Applied {
+        REPLY_ARMED.store(true, Ordering::SeqCst);
+    }
+    if stage == Stage::Release && phase.starts_with("due-") {
+        NOW.set(NOW.get().map(|t| t + Duration::from_secs(2)));
+    }
+    if phase
+        .strip_prefix("due-")
+        .or_else(|| phase.strip_prefix("drain-"))
+        .unwrap_or(phase)
+        == format!("{stage:?}")
+    {
+        pause();
+    }
+}
 
 pub(super) fn pause() -> ! {
     let fail_safe = Instant::now() + WAIT + WAIT;
@@ -27,6 +81,10 @@ pub(super) fn checkpoint(stage: Stage) {
         "crash child pid={} target={target} owner_stage={stage:?}",
         std::process::id()
     );
+    if let Some(phase) = m7d_phase(target) {
+        m7d_checkpoint(phase, stage);
+        return;
+    }
     let target = target.strip_prefix("v2-").unwrap_or(target);
     // Exclude the recovery barrier and idle maintenance releases.
     if !target.starts_with("floor-")
@@ -73,7 +131,9 @@ fn launch_with(
 }
 
 fn serve(target: String) {
-    let composite = target.starts_with("v2-");
+    let composite = target.starts_with("v2-") || target.starts_with("m7d-composite-");
+    let ordinary_v2 = target.starts_with("m7d-v2-");
+    let required = std::env::var_os("FERRITE_TEST_CRASH_AUTH").is_some();
     process::connect_child();
     TARGET.set(target).unwrap();
     tracing_subscriber::fmt().with_ansi(false).init();
@@ -106,15 +166,33 @@ fn serve(target: String) {
         )
         .unwrap();
     }
+    if ordinary_v2 {
+        crate::config::configure_memory(None, None, Some("2".as_ref()), Some(&mut settings))
+            .unwrap();
+    }
+    let policy = if required {
+        crate::config::SecurityPolicy::synthetic()
+    } else {
+        crate::config::SecurityPolicy::default()
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(crate::server::persistent::run(
-            config,
-            settings,
-            std::future::pending(),
-        ))
+        .block_on(async {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            crate::server::persistent::run_with_policy(
+                config,
+                settings,
+                async move {
+                    term.recv().await;
+                    "SIGTERM"
+                },
+                policy,
+            )
+            .await
+        })
         .unwrap();
     panic!("server exited before SIGKILL");
 }
@@ -522,5 +600,272 @@ fn inherited_lock_overlap_with_crash_child() {
         assert_eq!(recovered.get(b"a").unwrap().as_deref(), Some(&b"x"[..]));
         assert_eq!(recovered.get(b"b"), Ok(None));
         recovered.close().unwrap();
+    }
+}
+
+#[test]
+fn m7d_tcp_crash_matrix() {
+    use super::m7d::{CASES, candidate, copy_pair, installed, options};
+    if let Ok(target) = std::env::var(CHILD) {
+        return serve(target);
+    }
+    for (format, composite) in CASES {
+        let settings = options(format, composite);
+        for policy in ["always", "everysec", "never"] {
+            for required in [false, true] {
+                let mut phases = vec![
+                    "Append",
+                    "partial",
+                    "Apply",
+                    "Applied",
+                    "Release",
+                    "before-write",
+                    "partial-reply",
+                    "delivered",
+                    "drain-Close",
+                    "recovery-Replay",
+                    "recovery-AofSync",
+                    "recovery-MetadataWrite",
+                    "recovery-DirectorySync",
+                ];
+                if composite {
+                    phases.push("PartialApply");
+                }
+                if policy == "always" {
+                    phases.extend([
+                        "AofSync",
+                        "MetadataWrite",
+                        "MetadataSync",
+                        "Replace",
+                        "DirectorySync",
+                    ]);
+                }
+                if policy == "everysec" {
+                    phases.extend([
+                        "due-AofSync",
+                        "drain-AofSync",
+                        "due-DirectorySync",
+                        "drain-DirectorySync",
+                    ]);
+                }
+                for phase in phases {
+                    let tmp = Temp::new();
+                    let mut db =
+                        FileOwner::open_versioned(&tmp.0, Initialize, Always, settings).unwrap();
+                    db.set(b"a", b"x").unwrap();
+                    let (previous, _) = db.status().unwrap();
+                    db.close().unwrap();
+                    let prefix = tmp.log();
+                    let start_meta = installed(&tmp, format);
+                    let mode = match (format, composite) {
+                        (Format::V1, false) => "v1",
+                        (Format::V2, false) => "v2",
+                        (Format::V2, true) => "composite",
+                        _ => unreachable!(),
+                    };
+                    let target = format!("m7d-{mode}-{phase}");
+                    let mut child = launch_with(&tmp, &target, policy, |command| {
+                        if required {
+                            command.env("FERRITE_TEST_CRASH_AUTH", "1");
+                        }
+                    });
+                    eprintln!("R9 {mode} {policy} auth={required} phase={phase}");
+                    let recovery = phase.starts_with("recovery-");
+                    let mut response = Vec::new();
+                    if recovery {
+                        assert_eq!(
+                            child
+                                .expect_terminal(&format!("checkpoint-{target}"))
+                                .unwrap(),
+                            "reached"
+                        );
+                        assert_eq!(
+                            child.finish(true).unwrap().signal(),
+                            Some(nix::libc::SIGKILL)
+                        );
+                    } else {
+                        let address: SocketAddr = child.expect("ready").unwrap().parse().unwrap();
+                        assert!(address.ip().is_loopback());
+                        assert_ne!(address.port(), 0);
+                        let mut client = TcpStream::connect_timeout(&address, WAIT).unwrap();
+                        if required {
+                            write_request(&mut client, SET);
+                            let expected = b"-NOAUTH Authentication required.\r\n";
+                            let mut reply = vec![0; expected.len()];
+                            read_reply(&mut client, &mut reply);
+                            assert_eq!(&reply, expected);
+                            let auth = [
+                                b"*2\r\n$4\r\nAUTH\r\n$64\r\n".as_slice(),
+                                &[b'a'; 64],
+                                b"\r\n",
+                            ]
+                            .concat();
+                            write_request(&mut client, &auth);
+                            let mut reply = [0; 5];
+                            read_reply(&mut client, &mut reply);
+                            assert_eq!(&reply, b"+OK\r\n");
+                        }
+                        // The invalid mutation must not consume the selected checkpoint.
+                        write_request(
+                            &mut client,
+                            b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nlarge\r\n",
+                        );
+                        let expected = b"-ERR storage payload limit exceeded\r\n";
+                        let mut reply = vec![0; expected.len()];
+                        read_reply(&mut client, &mut reply);
+                        assert_eq!(&reply, expected);
+                        write_request(&mut client, SET);
+                        if phase == "delivered" || phase.starts_with("drain-") {
+                            let mut reply = [0; 5];
+                            read_reply(&mut client, &mut reply);
+                            assert_eq!(&reply, b"+OK\r\n");
+                            response.extend(reply);
+                        }
+                        if phase.starts_with("drain-") {
+                            assert!(
+                                std::process::Command::new("kill")
+                                    .args(["-TERM", &child.pid().to_string()])
+                                    .status()
+                                    .unwrap()
+                                    .success()
+                            );
+                        }
+                        if phase != "delivered" {
+                            assert_eq!(
+                                child
+                                    .expect_terminal(&format!("checkpoint-{target}"))
+                                    .unwrap(),
+                                "reached"
+                            );
+                        }
+                        assert_eq!(
+                            child.finish(true).unwrap().signal(),
+                            Some(nix::libc::SIGKILL)
+                        );
+                        client.set_read_timeout(Some(WAIT)).unwrap();
+                        client.take(6).read_to_end(&mut response).unwrap();
+                        match phase {
+                            "partial-reply" => assert_eq!(response, b"+O"),
+                            "delivered" => assert_eq!(response, b"+OK\r\n"),
+                            _ if phase.starts_with("drain-") => assert_eq!(response, b"+OK\r\n"),
+                            _ if phase.starts_with("due-") => {
+                                assert!(b"+OK\r\n".starts_with(&response))
+                            }
+                            _ => assert!(response.is_empty()),
+                        }
+                    }
+                    let meta = installed(&tmp, format);
+                    let record = candidate(format, composite, previous, meta.floor);
+                    let count = if recovery || phase == "Append" {
+                        0
+                    } else if phase == "partial" {
+                        37
+                    } else {
+                        record.len()
+                    };
+                    let survived = [prefix.as_slice(), &record[..count]].concat();
+                    assert_eq!(tmp.log(), survived, "{target} {policy} auth={required}");
+                    let covered = !recovery
+                        && ((policy == "always"
+                            && matches!(
+                                phase,
+                                "DirectorySync"
+                                    | "Release"
+                                    | "before-write"
+                                    | "partial-reply"
+                                    | "delivered"
+                                    | "drain-Close"
+                            ))
+                            || (policy == "everysec"
+                                && matches!(
+                                    phase,
+                                    "due-DirectorySync" | "drain-DirectorySync" | "drain-Close"
+                                )));
+                    let expected = if covered {
+                        crate::persistence::Metadata {
+                            floor: meta.floor,
+                            synchronized_sequence: previous.sequence + 1,
+                            synchronized_end: survived.len() as u64,
+                            synchronized_crc: u32::from_be_bytes(
+                                record[record.len() - 4..].try_into().unwrap(),
+                            ),
+                            ..start_meta
+                        }
+                    } else {
+                        crate::persistence::Metadata {
+                            floor: meta.floor,
+                            ..start_meta
+                        }
+                    };
+                    assert_eq!(meta, expected);
+                    let meta_bytes = fs::read(tmp.0.join(files::META)).unwrap();
+                    let copy = copy_pair(&tmp, &survived);
+                    if phase == "partial" {
+                        assert!(matches!(
+                            FileOwner::open_versioned(&copy.0, Reopen, Never, settings),
+                            Err(Error::Replay(ReplayError {
+                                kind: ReplayFailure::IncompleteTail,
+                                ..
+                            }))
+                        ));
+                        let backup = Temp::new();
+                        let review = RepairReview::inspect_versioned(
+                            &copy.0,
+                            &backup.0,
+                            settings,
+                            Some(&record),
+                        )
+                        .unwrap();
+                        let approval = review.evidence();
+                        assert_eq!(approval.tail_bytes, 37);
+                        assert_eq!(approval.prefix, previous);
+                        review.authorize_truncation(approval).unwrap();
+                        assert_eq!(fs::read(backup.0.join("original.aof")).unwrap(), survived);
+                        assert_eq!(
+                            fs::read(backup.0.join("original.meta")).unwrap(),
+                            meta_bytes
+                        );
+                    }
+                    let complete = count == record.len();
+                    for _ in 0..2 {
+                        let mut db =
+                            FileOwner::open_versioned(&copy.0, Reopen, Never, settings).unwrap();
+                        assert_eq!(
+                            db.get(b"a").unwrap().as_deref(),
+                            (!(composite && complete)).then_some(b"x".as_slice())
+                        );
+                        assert_eq!(
+                            db.get(b"b").unwrap().as_deref(),
+                            complete.then_some(b"\0\xff".as_slice())
+                        );
+                        assert_eq!(
+                            db.store.totals(),
+                            (
+                                usize::from(!composite || !complete) + usize::from(complete),
+                                2 * usize::from(!composite || !complete)
+                                    + 3 * usize::from(complete),
+                                0
+                            )
+                        );
+                        assert_eq!(
+                            db.status().unwrap().0.sequence,
+                            previous.sequence + u64::from(complete)
+                        );
+                        db.close().unwrap();
+                    }
+                    assert_eq!(tmp.log(), survived);
+                    assert_eq!(fs::read(tmp.0.join(files::META)).unwrap(), meta_bytes);
+                    eprintln!(
+                        "R9 {target} {policy} auth={required} reply={response:?} bytes={count} marker={} floor={} aof_size={} aof_crc32c={:08x} meta_size={} meta_crc32c={:08x}",
+                        meta.synchronized_sequence,
+                        meta.floor,
+                        survived.len(),
+                        super::m7d::crc(&survived),
+                        meta_bytes.len(),
+                        super::m7d::crc(&meta_bytes)
+                    );
+                }
+            }
+        }
     }
 }

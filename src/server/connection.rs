@@ -248,6 +248,17 @@ async fn serve(
         if write_limit.is_zero() || stopping(shutdown) {
             return;
         }
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        if let Some(partial) = crate::persistence::owner::tests::crash_response_checkpoint() {
+            assert_eq!(output.as_ref(), b"+OK\r\n");
+            if partial {
+                tokio::time::timeout(write_limit, stream.write_all(&output[..2]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            crate::persistence::owner::tests::crash_pause_response();
+        }
         let written = tokio::select! {
             biased;
 

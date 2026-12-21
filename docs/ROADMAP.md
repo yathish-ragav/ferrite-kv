@@ -231,6 +231,13 @@ and must be resolved within separately reviewed scope before dependent gates.
 | M7F · Observability | Implement the reviewed bounded schema and explicit authorized INFO selector only after lifecycle transitions and fault oracles are established. Update affected protocol/security/operator guidance. | R14–R16. Exact metric event deltas and wire bytes, privacy, saturation, sizing, contention and failure isolation. All existing metadata and backend behavior retained. No new public network endpoint. |
 | M7G · Integrated reliability acceptance | Complete all applicable configuration and failure tuples, preserve accepted suites and bounded client correctness fixtures. Reconcile artifacts, operator documentation, limitations and outstanding observations. | R2–R17 and independent review. Full ordinary-parallel suite, exact inventory and green CI. Recorded coverage and residual risks. No benchmark or host qualification. |
 
+The independent M7D sequencing decision authorizes R8–R10 implementation
+from the accepted 430-test deterministic M7C checkpoint at
+`21b36df1dcd7a752878af7116843afb5450caa92` (green CI #71). The outstanding
+M7C coverage-guided acceptance gate is deferred in sequence and remains
+required for integrated M7 acceptance. M7D review does not close R7 or
+authorize M7E. See the [M7D review record](milestones/M7D-REVIEW.md).
+
 #### Deterministic M7 acceptance matrix
 
 Use the exact [configuration tuples and oracles](RELIABILITY.md#integrated-matrix-and-regression-ownership).

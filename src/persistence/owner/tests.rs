@@ -78,6 +78,14 @@ pub(in crate::persistence) fn after_apply(hook: impl FnOnce() + 'static) {
     HOOK.set(Some(Box::new(hook)));
 }
 
+pub(in crate::persistence) fn fail_partial_apply_after(hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Stage::PartialApply);
+    HOOK.set(Some(Box::new(move || {
+        hook();
+        FAIL.set(Some(Stage::PartialApply));
+    })));
+}
+
 pub(in crate::persistence) fn before_sync(hook: impl FnOnce() + 'static) {
     PAUSE_AT.set(Stage::AofSync);
     HOOK.set(Some(Box::new(hook)));
@@ -643,9 +651,18 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
 mod crash;
 pub(in crate::persistence) mod process;
 
+pub(crate) fn crash_response_checkpoint() -> Option<bool> {
+    crash::response_checkpoint()
+}
+
+pub(crate) fn crash_pause_response() -> ! {
+    crash::pause()
+}
+
 pub(crate) fn crash_listener_ready(address: std::net::SocketAddr) {
     crash::listener_ready(address);
 }
+mod m7d;
 pub(in crate::persistence) mod memory;
 mod ownership;
 mod repair;

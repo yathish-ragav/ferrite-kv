@@ -1455,3 +1455,63 @@ async fn authenticated_persistent_deadlines_isolate_buffered_mutations_and_relea
     assert_eq!(reopened.status().unwrap().0.sequence, 3);
     reopened.close().unwrap();
 }
+
+#[tokio::test]
+async fn m7d_partial_composite_failure_discards_followers() {
+    use crate::persistence::{
+        Format,
+        owner::tests::{fail_partial_apply_after, memory::options},
+    };
+    for policy in [Always, Everysec, Never] {
+        let tmp = Arc::new(Temp::new());
+        let mut initial =
+            FileOwner::open_versioned(&tmp.0, Initialize, Always, options(Format::V2, true))
+                .unwrap();
+        initial.set(b"a", b"x").unwrap();
+        initial.close().unwrap();
+        let queue = Queue::new().unwrap();
+        let (ready, receive) = oneshot::channel();
+        let (paused, entered) = oneshot::channel();
+        let (release, resume) = mpsc::sync_channel(1);
+        let owner = {
+            let queue = queue.clone();
+            let tmp = tmp.clone();
+            tokio::task::spawn_blocking(move || {
+                queue.supervise_open(
+                    || {
+                        let file = FileOwner::open_versioned(
+                            &tmp.0,
+                            Reopen,
+                            policy,
+                            options(Format::V2, true),
+                        )?;
+                        fail_partial_apply_after(move || {
+                            paused.send(()).unwrap();
+                            resume.recv_timeout(WAIT).unwrap();
+                        });
+                        Ok(file)
+                    },
+                    ready,
+                )
+            })
+        };
+        timeout(WAIT, receive).await.unwrap().unwrap();
+        let mutation = start(&queue, set("v"));
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let read = start(&queue, Command::Get("a".into()));
+        let write = start(&queue, set("late"));
+        release.send(()).unwrap();
+        assert!(timeout(WAIT, owner).await.unwrap().unwrap().is_err());
+        assert!(*queue.shutdown().borrow());
+        for request in [mutation, read, write] {
+            assert_eq!(timeout(WAIT, request).await.unwrap(), None);
+        }
+        assert_eq!(queue.slots.available_permits(), CAPACITY);
+        let mut db =
+            FileOwner::open_versioned(&tmp.0, Reopen, Never, options(Format::V2, false)).unwrap();
+        assert_eq!(db.status().unwrap().0.sequence, 2);
+        assert_eq!(db.get(b"a"), Ok(None));
+        assert_eq!(db.get(b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+        db.close().unwrap();
+    }
+}
