@@ -17,7 +17,10 @@ pub(in crate::persistence) fn options(format: Format, eviction: bool) -> ReplayO
 }
 
 fn open(tmp: &Temp, mode: OpenMode, durability: Durability, eviction: bool) -> FileOwner {
-    FileOwner::open_versioned(&tmp.0, mode, durability, options(Format::V2, eviction)).unwrap()
+    FileOwner::open_versioned(&tmp.0, mode, durability, options(Format::V2, eviction))
+        .unwrap_or_else(|error| {
+            panic!("composite open {mode:?} {durability:?} eviction={eviction}: {error:?}")
+        })
 }
 
 fn meta(tmp: &Temp) -> Metadata {

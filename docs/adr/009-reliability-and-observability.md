@@ -1,6 +1,6 @@
 # ADR-009 — Reliability verification and bounded observability
 
-- Status: Proposed (M7A, pending independent architectural review)
+- Status: Accepted (M7A independent architectural review, exact commit `90cdd44ea6428bac5f6262c0ca933874a91f7e3a`, [CI #69](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50632942264))
 - Entry: `384f25003adcfd3dbe704e2469a9069956c682ad`, `m7/reliability`
 - Functional baseline: `m6-functional-baseline` (`89883ad1078beccf5d47a49a334bb5b6cb4e186d`)
 
@@ -15,7 +15,7 @@ historical schedules are unresolved. The existing correctness contracts and
 The [reliability contract](../RELIABILITY.md) inventories the code, specifies
 test oracles and metric semantics, and defines the outstanding investigations.
 
-## Proposed decision
+## Decision
 
 1. Extend existing deterministic tests with bounded generated malformed input,
    independent request/response oracles and a separately invoked coverage-guided

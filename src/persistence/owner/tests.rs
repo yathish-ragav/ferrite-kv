@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
 };
 
@@ -87,7 +87,14 @@ pub(in crate::persistence) fn fail_next_sync() {
     FAIL.set(Some(Stage::AofSync));
 }
 
-pub(in crate::persistence) struct Temp(pub(in crate::persistence) PathBuf);
+#[derive(Clone)]
+pub(in crate::persistence) struct Temp(pub(in crate::persistence) PathBuf, Arc<Fixture>);
+
+struct Fixture {
+    path: PathBuf,
+    preserve: AtomicBool,
+}
+
 impl Temp {
     pub(in crate::persistence) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -103,7 +110,16 @@ impl Temp {
             NEXT.fetch_add(1, SeqCst)
         ));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
+        Self(
+            path.clone(),
+            Arc::new(Fixture {
+                path,
+                preserve: AtomicBool::new(false),
+            }),
+        )
+    }
+    pub(in crate::persistence) fn preserve(&self) {
+        self.1.preserve.store(true, SeqCst);
     }
     pub(in crate::persistence) fn open(
         &self,
@@ -146,9 +162,16 @@ impl Temp {
             .unwrap();
     }
 }
-impl Drop for Temp {
+impl Drop for Fixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        if self.preserve.load(SeqCst) {
+            eprintln!("preserved fixture {}", self.path.display());
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!("fixture cleanup failed {}: {error}", self.path.display());
+            assert!(std::thread::panicking(), "fixture cleanup failed: {error}");
+        }
     }
 }
 
@@ -571,28 +594,15 @@ fn independent_process_cannot_enter_locked_database() {
     }
     let tmp = Temp::new();
     let db = tmp.open(Initialize, Always).unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .env(CHILD, &tmp.0)
-        .args([
-            "--exact",
-            "persistence::owner::tests::independent_process_cannot_enter_locked_database",
-        ])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("lock attempt blocked");
-        }
-        std::thread::yield_now();
-    }
+    let mut child = process::Process::launch(&tmp, "independent-lock", |command| {
+        command.env(CHILD, &tmp.0);
+    });
+    assert!(
+        child
+            .finish_until(false, Instant::now() + Duration::from_secs(10))
+            .unwrap()
+            .success()
+    );
     db.close().unwrap();
 }
 
@@ -631,6 +641,11 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
     assert!(tmp.0.join("data.meta.tmp").exists());
 }
 mod crash;
+pub(in crate::persistence) mod process;
+
+pub(crate) fn crash_listener_ready(address: std::net::SocketAddr) {
+    crash::listener_ready(address);
+}
 pub(in crate::persistence) mod memory;
 mod ownership;
 mod repair;

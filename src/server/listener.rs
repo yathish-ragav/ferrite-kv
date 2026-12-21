@@ -254,6 +254,9 @@ where
     let handler = Arc::new(handler);
     let mut connections = JoinSet::new();
 
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    crate::persistence::owner::tests::crash_listener_ready(local_addr);
+
     info!(
         address = %local_addr,
         max_connections = config.max_connections,

@@ -2,9 +2,17 @@
 
 ## Status and baseline
 
-Proposed M7 contract, pending independent M7A architectural review. The
-implementation requirements below are future gates. Existing behavior is
-identified explicitly. [ADR-009](adr/009-reliability-and-observability.md)
+M7A's architectural contract received independent review and was accepted
+at `90cdd44ea6428bac5f6262c0ca933874a91f7e3a` on `m7/reliability`.
+[CI #69](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50632942264)
+completed successfully on that exact push. The Rust checks job log confirms
+the checkout, disposable ext4 mount and all 413 default tests (341 library,
+seven executable, 38 runtime integration and 27 TCP integration) passed.
+M7B entered with a clean working tree and index, the configured upstream
+`origin/m7/reliability` at the same commit, and unchanged `origin/main` and
+five functional tag objects and peeled ancestor commits listed below.
+Implementation requirements remain individually gated and require independent
+review. Existing behavior is identified explicitly. [ADR-009](adr/009-reliability-and-observability.md)
 records the architectural decision and [the roadmap](ROADMAP.md#m7-reliability-gates)
 sets the implementation sequence and deterministic acceptance matrix.
 
@@ -44,7 +52,7 @@ historical FAIL, frozen artifacts, disabled primary execution/reporting and
 M7 covers correctness, boundedness, detection and recoverability within the
 single-node v1 scope. Availability under arbitrary scheduler stalls, device
 power-loss behavior, comprehensive fuzz coverage and production readiness
-require additional evidence. M7A authorizes no execution of benchmarks,
+require additional evidence. M7A and M7B authorize no execution of benchmarks,
 readiness rehearsals or experimental campaigns.
 
 ## Implementation examination
@@ -611,6 +619,17 @@ accept the residual uncertainty before integrated M7 acceptance. Any current
 unexplained failure blocks acceptance. Historical observations remain in the
 M6F record even if a deterministic cause is later established for a new case.
 
+## M7B execution status
+
+The [M7B review record](milestones/M7B-REVIEW.md) reports the scoped harness,
+controlled descriptor-transfer and death tests, exact inventory, historical
+investigation outcomes and all first failures. Both M6F schedules remain
+unresolved. The supported-host verification passed the controlled group,
+both 20-invocation investigation groups and three ordinary concurrent
+421-test full suites. Historical startup failures remain recorded with
+unresolved causality. M7B is approved for commit and awaits revision-specific
+green CI before acceptance and separate M7C authorization.
+
 ## Integrated matrix and regression ownership
 
 Use the [M7 matrix](ROADMAP.md#deterministic-m7-acceptance-matrix) as the minimum
@@ -733,9 +752,11 @@ sampled LRU), without timed workload or research qualification.
   bounds structurally and with deterministic size/work assertions. Measured
   performance, high-water allocation/RSS behavior and throughput overhead
   remain for separately authorized measurement.
-- Both retained M6F schedules remain unresolved. The proposed diagnostic
-  changes and campaigns have yet to establish whether those exact events can
-  be reproduced. Ongoing default suite failures block acceptance.
+- Both retained M6F schedules remain unresolved after M7B investigation.
+  The historical M7B readiness failures also remain unexplained. The
+  supported-host verification passed without changing the reviewed
+  implementation or test deadlines. See the
+  [M7B review record](milestones/M7B-REVIEW.md).
 - Local supported ext4 and actual process kill establish bounded evidence
   for the tested scenarios. Disk exhaustion, AOF growth, corrupt or dishonest
   devices, OS page-cache loss, hostile hosts, external deployment, research

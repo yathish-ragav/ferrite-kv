@@ -1,5 +1,7 @@
 //! Blocking Linux file owner. Drive from one thread. Call `close` for a
 //! checked shutdown. Dropping the owner models loss of the process.
+#[cfg(test)]
+use super::runtime::readiness::{self, Stage as StartupStage};
 use super::{
     CodecError, Format, MAX_BULK, MAX_RECORD_BYTES, Metadata, Prefix, RecordHeader, ReplayError,
     ReplayOptions, format, replay,
@@ -21,7 +23,7 @@ mod files;
 mod repair;
 pub use repair::{RepairEvidence, RepairReview};
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
@@ -233,10 +235,18 @@ impl Journal {
         {
             return Err(Error::Invariant);
         }
+        #[cfg(test)]
+        readiness::start(StartupStage::AofSync);
         point(Stage::AofSync)?;
         self.aof.sync_all()?;
+        #[cfg(test)]
+        readiness::end(StartupStage::AofSync);
         self.dir.progress();
+        #[cfg(test)]
+        readiness::start(StartupStage::BarrierValidation);
         self.dir.check_aof(&self.aof, p.end_offset)?;
+        #[cfg(test)]
+        readiness::end(StartupStage::BarrierValidation);
         let next = Metadata {
             floor,
             synchronized_sequence: p.sequence,
@@ -439,7 +449,12 @@ impl FileOwner {
         }
         let mut aof = dir.open_aof(create)?;
         let meta = if create {
-            files::initialize(&dir, &mut aof)?
+            #[cfg(test)]
+            readiness::start(StartupStage::Initialization);
+            let metadata = files::initialize(&dir, &mut aof)?;
+            #[cfg(test)]
+            readiness::end(StartupStage::Initialization);
+            metadata
         } else {
             dir.read_meta()?
         };
@@ -454,6 +469,8 @@ impl FileOwner {
         options: ReplayOptions,
         clock: impl Clock + 'static,
     ) -> Result<Self> {
+        #[cfg(test)]
+        readiness::start(StartupStage::Replay);
         let extent = aof.metadata()?.len();
         aof.rewind()?;
         point(Stage::Replay)?;
@@ -480,22 +497,32 @@ impl FileOwner {
             return Err(Error::Stopped);
         }
         let (store, accepted) = result?;
+        #[cfg(test)]
+        readiness::end(StartupStage::Replay);
         if dir.progress() {
             nix::unistd::close(aof)?;
             dir.close()?;
             return Err(Error::Stopped);
         }
+        #[cfg(test)]
+        readiness::start(StartupStage::RecoveryValidation);
         dir.check_aof(&aof, extent)?;
         if dir.read_meta()? != installed {
             return Err(Error::Changed);
         }
         dir.remove_stale()?;
+        #[cfg(test)]
+        readiness::end(StartupStage::RecoveryValidation);
+        #[cfg(test)]
+        readiness::start(StartupStage::ScratchReserve);
         let mut buffer = Vec::new();
         #[cfg(test)]
         point(Stage::ScratchReserve).map_err(|_| CodecError::Allocation)?;
         buffer
             .try_reserve_exact(MAX_RECORD_BYTES)
             .map_err(|_| CodecError::Allocation)?;
+        #[cfg(test)]
+        readiness::end(StartupStage::ScratchReserve);
         let mut journal = Journal {
             aof,
             dir,
@@ -506,7 +533,11 @@ impl FileOwner {
             buffer,
         };
         // All policies require a clean recovery barrier, even on an empty pair.
+        #[cfg(test)]
+        readiness::start(StartupStage::RecoveryBarrier);
         journal.barrier(store.floor())?;
+        #[cfg(test)]
+        readiness::end(StartupStage::RecoveryComplete);
         Ok(Self {
             store,
             journal,

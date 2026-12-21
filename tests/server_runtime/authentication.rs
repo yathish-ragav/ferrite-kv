@@ -68,7 +68,7 @@ fn server(
     mode: &str,
     configure: impl FnOnce(&mut Command),
 ) -> TestServer {
-    TestServer::configured("127.0.0.1:0", None, |cmd| {
+    let server = TestServer::configured("127.0.0.1:0", None, |cmd| {
         if let Some(password) = password {
             cmd.env("FERRITE_PASSWORD_FILE", &password.path);
         }
@@ -78,7 +78,11 @@ fn server(
                 .env("FERRITE_AOF_POLICY", policy);
         }
         configure(cmd);
-    })
+    });
+    match backend {
+        Some((db, _)) => server.with_database(db),
+        None => server,
+    }
 }
 
 fn ready(server: &mut TestServer) -> SocketAddr {
@@ -131,26 +135,14 @@ fn check_redacted(server: &TestServer) {
 
 fn stop(mut server: TestServer) {
     server.send_signal("-TERM");
-    let status = server
-        .process
-        .wait_for_exit()
-        .unwrap()
-        .expect("security server shutdown timed out");
+    let status = server.wait_for_exit();
     assert!(status.success(), "security server shutdown failed");
     assert!(server.log.read().contains("FerriteKV shutdown complete"));
     check_redacted(&server);
 }
 
 fn rejected(mut server: TestServer) {
-    assert_eq!(
-        server
-            .process
-            .wait_for_exit()
-            .unwrap()
-            .expect("security failure timed out")
-            .code(),
-        Some(1)
-    );
+    assert_eq!(server.wait_for_exit().code(), Some(1));
     assert!(
         server.stderr.read() == SECURITY_ERROR,
         "unexpected security configuration diagnostic"
@@ -771,10 +763,7 @@ fn valid_security_preserves_recovery_before_bind_and_bind_failure_reopen() {
                 occupied.local_addr().unwrap().to_string(),
             );
         });
-        assert_eq!(
-            blocked.process.wait_for_exit().unwrap().unwrap().code(),
-            Some(1)
-        );
+        assert_eq!(blocked.wait_for_exit().code(), Some(1));
         assert!(blocked.stderr.read().contains("I/O error"));
         assert!(!blocked.log.read().contains("TCP accept loop started"));
         check_redacted(&blocked);
@@ -792,10 +781,7 @@ fn valid_security_preserves_recovery_before_bind_and_bind_failure_reopen() {
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(&aof, &corrupt).unwrap();
         let mut failed = server(Some(&password), Some((&db, policy)), "reopen", |_| {});
-        assert_eq!(
-            failed.process.wait_for_exit().unwrap().unwrap().code(),
-            Some(1)
-        );
+        assert_eq!(failed.wait_for_exit().code(), Some(1));
         assert!(failed.stderr.read().contains("persistence error"));
         assert!(!failed.log.read().contains("TCP listener bound"));
         check_redacted(&failed);

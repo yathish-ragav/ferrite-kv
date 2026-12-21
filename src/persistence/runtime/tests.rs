@@ -3,7 +3,7 @@ use crate::{
     persistence::owner::{
         Durability::{Always, Everysec, Never},
         OpenMode::{Initialize, Reopen},
-        tests::{NOW, Temp, before_append, fail_next_sync},
+        tests::{NOW, Temp, before_append, fail_next_sync, process::Process},
     },
     storage::exclusive::INTERRUPT_APPLICATION,
 };
@@ -16,6 +16,56 @@ use std::{
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
+
+fn trace_readiness(queue: &Queue, context: String) -> Arc<readiness::Trace> {
+    let trace = readiness::Trace::new(context);
+    assert!(queue.readiness.set(trace.clone()).is_ok());
+    trace
+}
+
+async fn observe_readiness(
+    receive: &mut oneshot::Receiver<()>,
+    trace: &readiness::Trace,
+    wait: Duration,
+) -> Result<(), readiness::Snapshot> {
+    match timeout(wait, receive).await {
+        Ok(Ok(())) => Ok(()),
+        result => {
+            // Snapshot and report the first failure before requesting cutoff.
+            let snapshot = trace.snapshot();
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "readiness failure {} result={result:?} budget={wait:?} {snapshot:?}",
+                trace.context
+            );
+            Err(snapshot)
+        }
+    }
+}
+
+async fn require_readiness(
+    mut receive: oneshot::Receiver<()>,
+    trace: &readiness::Trace,
+    queue: &Queue,
+    tmp: &Temp,
+    owner: &mut tokio::task::JoinHandle<Result<(), Error>>,
+) {
+    if let Err(first) = observe_readiness(&mut receive, trace, WAIT).await {
+        tmp.preserve();
+        queue.drain();
+        drop(receive);
+        let termination = timeout(WAIT, owner).await;
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "readiness cleanup {} result={termination:?} {:?}",
+            trace.context,
+            trace.snapshot()
+        );
+        panic!("owner readiness failed {} first={first:?}", trace.context);
+    }
+}
 
 fn set(value: &'static str) -> Command {
     Command::Set {
@@ -289,7 +339,6 @@ fn arrivals_do_not_feed_watchdog_and_progress_cannot_extend_drain() {
 
 #[test]
 fn stalled_recovery_and_drain_force_process_failure_without_detaching() {
-    use std::process::{Command, Stdio};
     const CHILD: &str = "FERRITE_TEST_STALL_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
         let queue = Queue::new().unwrap();
@@ -312,25 +361,12 @@ fn stalled_recovery_and_drain_force_process_failure_without_detaching() {
         );
         panic!("watchdog failed to terminate process: {result:?}");
     }
+    let tmp = Temp::new();
     for mode in ["recovery", "drain"] {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "persistence::runtime::tests::stalled_recovery_and_drain_force_process_failure_without_detaching"])
-            .env(CHILD, mode)
-            .stdout(Stdio::null())
-            .spawn().unwrap();
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert_eq!(status.code(), Some(1));
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("stalled owner escaped watchdog");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        let mut child = Process::launch(&tmp, mode, |command| {
+            command.env(CHILD, mode);
+        });
+        assert_eq!(child.finish(false).unwrap().code(), Some(1));
     }
 }
 
@@ -381,13 +417,24 @@ async fn paused_mutation_excludes_followers_and_preserves_admission_order_on_dra
         storage::{ShardCount, StorageLimits},
     };
     for shards in [1, 3, 16, 64] {
-        for boundary in [before_append, before_apply, after_apply] {
+        for (index, boundary) in [before_append, before_apply, after_apply]
+            .into_iter()
+            .enumerate()
+        {
             let tmp = Arc::new(Temp::new());
             let queue = Queue::new().unwrap();
+            let boundary_name = ["before_append", "before_apply", "after_apply"][index];
+            let trace = trace_readiness(
+                &queue,
+                format!(
+                    "format=V1 policy=Always shards={shards} boundary={boundary_name} fixture={}",
+                    tmp.0.display()
+                ),
+            );
             let (ready, receive) = oneshot::channel();
             let (paused, entered) = oneshot::channel();
             let (release, resume) = mpsc::sync_channel(1);
-            let owner = {
+            let mut owner = {
                 let queue = queue.clone();
                 let tmp = tmp.clone();
                 tokio::task::spawn_blocking(move || {
@@ -403,17 +450,19 @@ async fn paused_mutation_excludes_followers_and_preserves_admission_order_on_dra
                                 },
                                 ShardCount::new(shards).unwrap(),
                             )?;
+                            readiness::start(readiness::Stage::FixturePreparation);
                             boundary(move || {
                                 paused.send(()).unwrap();
                                 resume.recv_timeout(WAIT).unwrap();
                             });
+                            readiness::end(readiness::Stage::FixturePreparation);
                             Ok(db)
                         },
                         ready,
                     )
                 })
             };
-            timeout(WAIT, receive).await.unwrap().unwrap();
+            require_readiness(receive, &trace, &queue, &tmp, &mut owner).await;
             let first = start(&queue, set("v"));
             timeout(WAIT, entered).await.unwrap().unwrap();
             drop(first);
@@ -799,13 +848,24 @@ async fn composite_fifo_saturation_cancellation_and_shutdown_across_durability_p
         owner::tests::{after_apply, before_apply, memory::options},
     };
     for policy in [Always, Everysec, Never] {
-        for boundary in [before_append, before_apply, after_apply] {
+        for (index, boundary) in [before_append, before_apply, after_apply]
+            .into_iter()
+            .enumerate()
+        {
             let tmp = Arc::new(Temp::new());
             let queue = Queue::new().unwrap();
+            let boundary_name = ["before_append", "before_apply", "after_apply"][index];
+            let trace = trace_readiness(
+                &queue,
+                format!(
+                    "format=V2 policy={policy:?} shards=1 boundary={boundary_name} fixture={}",
+                    tmp.0.display()
+                ),
+            );
             let (ready, receive) = oneshot::channel();
             let (paused, entered) = oneshot::channel();
             let (release, resume) = mpsc::sync_channel(1);
-            let owner = {
+            let mut owner = {
                 let queue = queue.clone();
                 let tmp = tmp.clone();
                 tokio::task::spawn_blocking(move || {
@@ -817,18 +877,20 @@ async fn composite_fifo_saturation_cancellation_and_shutdown_across_durability_p
                                 policy,
                                 options(Format::V2, true),
                             )?;
+                            readiness::start(readiness::Stage::FixturePreparation);
                             file.set(b"a", b"x")?;
                             boundary(move || {
                                 paused.send(()).unwrap();
                                 resume.recv_timeout(WAIT).unwrap();
                             });
+                            readiness::end(readiness::Stage::FixturePreparation);
                             Ok(file)
                         },
                         ready,
                     )
                 })
             };
-            timeout(WAIT, receive).await.unwrap().unwrap();
+            require_readiness(receive, &trace, &queue, &tmp, &mut owner).await;
             let first = start(&queue, set("v"));
             timeout(WAIT, entered).await.unwrap().unwrap();
             drop(first);
@@ -950,7 +1012,6 @@ fn composite_stalled_barrier_watchdog_terminates_and_recovery_is_atomic() {
         Format,
         owner::tests::{before_sync, memory::options},
     };
-    use std::process::{Command as ProcessCommand, Stdio};
     const CHILD: &str = "FERRITE_TEST_COMPOSITE_STALL";
     let settings = options(Format::V2, true);
     if let Some(path) = std::env::var_os(CHILD) {
@@ -998,27 +1059,65 @@ fn composite_stalled_barrier_watchdog_terminates_and_recovery_is_atomic() {
     let mut db = FileOwner::open_versioned(&tmp.0, Initialize, Always, settings).unwrap();
     db.set(b"a", b"x").unwrap();
     db.close().unwrap();
-    let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
-        .args(["--exact", "persistence::runtime::tests::composite_stalled_barrier_watchdog_terminates_and_recovery_is_atomic"])
-        .env(CHILD, &tmp.0)
-        .stdout(Stdio::null())
-        .spawn().unwrap();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(1));
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("stalled composite escaped watchdog");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let mut child = Process::launch(&tmp, "composite-stall", |command| {
+        command.env(CHILD, &tmp.0);
+    });
+    assert_eq!(child.finish(false).unwrap().code(), Some(1));
     let mut db = FileOwner::open_versioned(&tmp.0, Reopen, Never, settings).unwrap();
     assert_eq!(db.status().unwrap().0.sequence, 2);
     assert_eq!(db.get(b"a"), Ok(None));
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
     db.close().unwrap();
+}
+
+#[tokio::test]
+async fn readiness_timeout_captures_blocked_recovery_barrier_before_cancellation() {
+    use crate::persistence::owner::tests::before_sync;
+    use readiness::Stage;
+    let tmp = Arc::new(Temp::new());
+    let queue = Queue::new().unwrap();
+    let trace = trace_readiness(
+        &queue,
+        format!(
+            "format=V1 policy=Always shards=16 boundary=recovery_sync fixture={}",
+            tmp.0.display()
+        ),
+    );
+    let (ready, mut receive) = oneshot::channel();
+    let (entered, paused) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    before_sync(move || {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    });
+                    tmp.open(Initialize, Always)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, paused).await.unwrap().unwrap();
+    // The owner is blocked at the real sync checkpoint until explicitly
+    // released. Even a zero-budget readiness observation must time out.
+    let first = observe_readiness(&mut receive, &trace, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(first.active, Some(Stage::AofSync));
+    assert_eq!(first.last, Some(Stage::ScratchReserve));
+    assert_eq!(first.supervisor, 1);
+    assert_eq!(first.owner, 1);
+    queue.drain();
+    drop(receive);
+    release.send(()).unwrap();
+    timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+    let final_state = trace.snapshot();
+    assert_eq!(final_state.supervisor, 2);
+    assert_eq!(final_state.owner, 2);
+    assert_eq!(first.active, Some(Stage::AofSync));
 }

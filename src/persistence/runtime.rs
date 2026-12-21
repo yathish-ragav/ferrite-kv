@@ -64,6 +64,8 @@ pub(crate) struct Queue {
     work: Condvar,
     monitor: Condvar,
     shutdown: watch::Sender<bool>,
+    #[cfg(test)]
+    readiness: std::sync::OnceLock<Arc<readiness::Trace>>,
 }
 
 impl Queue {
@@ -84,6 +86,8 @@ impl Queue {
             work: Condvar::new(),
             monitor: Condvar::new(),
             shutdown: watch::channel(false).0,
+            #[cfg(test)]
+            readiness: std::sync::OnceLock::new(),
         }))
     }
 
@@ -169,6 +173,16 @@ impl Queue {
     }
 
     fn terminate(&self) -> ! {
+        #[cfg(test)]
+        if let Some(trace) = self.readiness.get() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "readiness watchdog termination: {} {:?}",
+                trace.context,
+                trace.snapshot()
+            );
+        }
         self.stop(true);
         // A blocked system call cannot be safely cancelled. Do not return
         // to a caller that could start a second writer.
@@ -278,16 +292,39 @@ impl Queue {
             Err(Error::Stopped) if self.lock().phase == Phase::Draining => return Ok(()),
             result => result?,
         };
+        #[cfg(test)]
+        readiness::start(readiness::Stage::ReadinessPublication);
         // Close admission before unwinding the file owner on a failed turn.
         let mut guard = FailureGuard(Some(self));
         if self.publish() {
-            if ready.send(()).is_err() {
+            let sent = ready.send(());
+            if sent.is_err() {
                 self.drain();
             }
+            #[cfg(test)]
+            readiness::end(if sent.is_ok() {
+                readiness::Stage::Ready
+            } else {
+                readiness::Stage::ReadinessReceiverClosed
+            });
+            #[cfg(test)]
+            readiness::leave();
             self.drive(&mut owner)?;
         }
         guard.0 = None;
-        owner.close()
+        #[cfg(test)]
+        if let Some(trace) = self.readiness.get() {
+            readiness::leave();
+            trace.start(readiness::Stage::OwnerClose);
+        }
+        let result = owner.close();
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(trace) = self.readiness.get()
+        {
+            trace.end(readiness::Stage::OwnerClose);
+        }
+        result
     }
 
     fn watch(&self) {
@@ -339,14 +376,28 @@ impl Queue {
         open: impl FnOnce() -> Result<FileOwner, Error> + Send,
         ready: oneshot::Sender<()>,
     ) -> Result<(), Error> {
-        thread::scope(|scope| {
+        #[cfg(test)]
+        if let Some(trace) = self.readiness.get() {
+            trace.supervisor(1);
+        }
+        let result = thread::scope(|scope| {
             let worker = thread::Builder::new()
                 .name("ferrite-aof".into())
                 .spawn_scoped(scope, || {
+                    #[cfg(test)]
+                    readiness::enter(self.readiness.get());
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.run(open, ready)
-                    }))
-                    .unwrap_or(Err(Error::Stopped));
+                    }));
+                    #[cfg(test)]
+                    if let Some(trace) = self.readiness.get() {
+                        trace.owner(match &result {
+                            Ok(Ok(())) => 2,
+                            Ok(Err(_)) => 3,
+                            Err(_) => 4,
+                        });
+                    }
+                    let result = result.unwrap_or(Err(Error::Stopped));
                     if result.is_err() {
                         self.stop(true);
                     }
@@ -356,7 +407,12 @@ impl Queue {
                 })?;
             self.watch();
             worker.join().map_err(|_| Error::Stopped)?
-        })
+        });
+        #[cfg(test)]
+        if let Some(trace) = self.readiness.get() {
+            trace.supervisor(if result.is_ok() { 2 } else { 3 });
+        }
+        result
     }
 }
 
@@ -377,5 +433,7 @@ enum Turn {
     Command(Request),
 }
 
+#[cfg(test)]
+pub(super) mod readiness;
 #[cfg(test)]
 mod tests;

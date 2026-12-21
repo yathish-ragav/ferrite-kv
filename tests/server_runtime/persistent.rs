@@ -6,7 +6,13 @@ const SET: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n\0\xff\r\n\r\n";
 const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
 const SIZE: &[u8] = b"*1\r\n$6\r\nDBSIZE\r\n";
 
-pub(super) struct Database(pub(super) PathBuf);
+#[derive(Clone)]
+pub(super) struct Database(pub(super) PathBuf, std::sync::Arc<DatabaseFixture>);
+
+struct DatabaseFixture {
+    path: PathBuf,
+    preserve: std::sync::atomic::AtomicBool,
+}
 
 impl Database {
     pub(super) fn new() -> Self {
@@ -21,7 +27,17 @@ impl Database {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
+        Self(
+            path.clone(),
+            std::sync::Arc::new(DatabaseFixture {
+                path,
+                preserve: std::sync::atomic::AtomicBool::new(false),
+            }),
+        )
+    }
+
+    pub(super) fn preserve(&self) {
+        self.1.preserve.store(true, Ordering::SeqCst);
     }
 
     fn server(&self, mode: &str, policy: &str) -> TestServer {
@@ -34,6 +50,7 @@ impl Database {
                 .env("FERRITE_AOF_MODE", mode)
                 .env("FERRITE_AOF_POLICY", policy);
         })
+        .with_database(self)
     }
 
     fn synced(&self) -> u64 {
@@ -43,9 +60,20 @@ impl Database {
     }
 }
 
-impl Drop for Database {
+impl Drop for DatabaseFixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        if self.preserve.load(Ordering::SeqCst) {
+            eprintln!("preserved database fixture {}", self.path.display());
+        } else if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!(
+                "database fixture cleanup failed {}: {error}",
+                self.path.display()
+            );
+            assert!(
+                thread::panicking(),
+                "database fixture cleanup failed: {error}"
+            );
+        }
     }
 }
 
@@ -54,7 +82,8 @@ fn invalid_settings_missing_pair_and_corrupt_replay_never_bind() {
     let db = Database::new();
     let partial = TestServer::configured("127.0.0.1:0", None, |cmd| {
         cmd.env("FERRITE_AOF_DIR", &db.0);
-    });
+    })
+    .with_database(&db);
     for server in [partial, db.server("initialize", "sensitive-value")] {
         let error = rejected_startup(server);
         assert!(error.contains("configuration error"));
