@@ -339,6 +339,45 @@ async fn authentication_gate_preserves_shared_locks_clock_and_expiration() {
         let mut response = vec![0; expected.len()];
         client.read_exact(&mut response).await.unwrap();
         assert!(response == expected);
+        for authorized in [false, true] {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(handle_connection_with_policy(
+                socket,
+                ServerConfig::default(),
+                db.clone(),
+                stop.subscribe(),
+                SecurityPolicy::synthetic(),
+                tokio::time::Instant::now(),
+            ));
+            let login = if authorized {
+                request(&[b"AUTH", &[b'a'; 64]])
+            } else {
+                Vec::new()
+            };
+            peer.write_all(
+                &[
+                    login,
+                    b"*1\r\n$1\r\nx!".to_vec(),
+                    request(&[b"SET", b"permanent", b"forbidden"]),
+                ]
+                .concat(),
+            )
+            .await
+            .unwrap();
+            let expected = if authorized {
+                b"+OK\r\n-ERR protocol error\r\n".as_slice()
+            } else {
+                b"-ERR protocol error\r\n".as_slice()
+            };
+            let mut reply = vec![0; expected.len()];
+            peer.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            task.await.unwrap();
+        }
         assert_eq!(crate::command::EXECUTOR_CALLS.get(), before_calls);
         assert_eq!(clock.reads(), before);
         assert_eq!(db.clock.floor(), floor);

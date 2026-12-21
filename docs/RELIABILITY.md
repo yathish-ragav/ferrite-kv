@@ -126,7 +126,10 @@ Invariants at every step:
   work. Bounded header rescans are permitted within 32 bytes. Do not infer a
   linear-time guarantee from a single runtime measurement.
 - A terminal decoder error ends that session. No resynchronization, execution
-  of the suffix, reflected input, panic or unbounded allocation. Prior fully
+  of the suffix, reflected input, panic or unbounded allocation. Competing
+  malformed-input violations may produce different terminal diagnostics
+  depending on supplied bytes; the terminal session classification and
+  complete-prefix effects are invariant. Prior fully
   executed requests retain their effects. Command validation errors continue on
   the same connection. EOF on partial input discards that incomplete request.
 - Encoder output is exact RESP2 with byte lengths, signed integer extrema,
@@ -627,8 +630,24 @@ investigation outcomes and all first failures. Both M6F schedules remain
 unresolved. The supported-host verification passed the controlled group,
 both 20-invocation investigation groups and three ordinary concurrent
 421-test full suites. Historical startup failures remain recorded with
-unresolved causality. M7B is approved for commit and awaits revision-specific
-green CI before acceptance and separate M7C authorization.
+unresolved causality. M7B received independent acceptance at
+`12656b4da5a19ca06202bc0e726b59692676d091` with 421 default tests and
+[CI #70](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50792274598)
+completed successfully on that revision. M7C received separate authorization.
+
+## M7C execution status
+
+The [M7C review record](milestones/M7C-REVIEW.md) records deterministic R5–R7
+verification, independent oracles, synthetic corpus replay and the exact
+421-name baseline comparison. R5 and R6 deterministic verification received
+independent approval, including the competing-header diagnostic distinction.
+The targeted follow-up adds authenticated persistent frame-assembly and
+response-write deadline evidence, retaining all 429 reviewed tests. The
+follow-up suite passed all 430 default tests. Separate tooling preparation
+remains outside the deterministic checkpoint pending approval.
+Coverage-guided execution requires separate tooling approval and remains
+outstanding. M7C integrated acceptance remains pending independent review,
+coverage-guided evidence and revision-specific green CI.
 
 ## Integrated matrix and regression ownership
 

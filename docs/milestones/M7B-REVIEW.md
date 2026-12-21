@@ -6,7 +6,10 @@ M7B implements the reviewed R2–R4 test infrastructure and investigations.
 The [supported-host verification](#supported-host-verification-and-disposition)
 records successful completion of the previously outstanding test schedule.
 Independent engineering disposition: approve the reviewed changes for commit
-and revision-specific CI. M7B acceptance remains pending green CI.
+and revision-specific CI. M7B was subsequently independently accepted at
+`12656b4da5a19ca06202bc0e726b59692676d091`, with 421 default Rust tests and
+[CI #70](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50792274598)
+completed successfully at that exact revision.
 The historical M6F and M7B failure observations below remain preserved,
 with their exact causes unresolved.
 
@@ -389,10 +392,10 @@ Tested-source patch SHA-256:
 Evidence manifest SHA-256:
 `6ffbb8f42519c75616b7a61953b575057fa1f39b6048aec077a5e6669b36241d`.
 
-Disposition: the local M7B verification gate is satisfied. Proceed with
-the reviewed increment and revision-specific CI. Preserve historical
-diagnostic uncertainty for integrated M7 verification. M7C requires M7B
-acceptance and separate authorization.
+Disposition: the local M7B verification gate was satisfied and the reviewed
+increment received revision-specific green CI #70. M7B is accepted by
+independent engineering review. Historical diagnostic uncertainty remains
+tracked for integrated M7 verification. M7C received separate authorization.
 
 No EXP-002 qualification, performance result, production-readiness
 claim or hardware durability guarantee follows from this campaign.

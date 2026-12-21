@@ -96,6 +96,8 @@ impl Encoder {
         output: &mut BytesMut,
         depth: usize,
     ) -> Result<(), EncodeError> {
+        #[cfg(test)]
+        robustness::record_node(depth);
         match response {
             Response::SimpleString(value) => {
                 validate_line_value(value)?;
@@ -156,6 +158,8 @@ impl Encoder {
         }
 
         output.extend_from_slice(bytes);
+        #[cfg(test)]
+        robustness::record_capacity(output.capacity());
         Ok(())
     }
 }
@@ -308,3 +312,6 @@ mod tests {
         assert_eq!(&output[..], b"+OK\r\n:7\r\n");
     }
 }
+
+#[cfg(test)]
+mod robustness;

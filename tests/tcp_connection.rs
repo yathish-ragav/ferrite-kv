@@ -761,3 +761,33 @@ mod concurrency {
         }
     }
 }
+
+#[tokio::test]
+async fn terminal_pipeline_and_partial_eof_release_permit_without_later_effects() {
+    let config = ServerConfig {
+        max_connections: 1,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..ServerConfig::default()
+    };
+    let (address, shutdown, server) = start_server(config).await;
+    let set = request(&[b"SET", b"k\0\xff", b"good"]);
+    let forbidden = request(&[b"SET", b"k\0\xff", b"bad"]);
+    let mut writer = within(TcpStream::connect(address)).await.unwrap();
+    within(writer.write_all(&[set.as_slice(), b"*1\r\n$1\r\nx!", &forbidden].concat()))
+        .await
+        .unwrap();
+    expect_bytes(&mut writer, &[b"+OK\r\n", PROTOCOL_ERROR].concat()).await;
+    expect_eof(&mut writer).await;
+    let mut partial = within(TcpStream::connect(address)).await.unwrap();
+    within(partial.write_all(&forbidden[..forbidden.len() - 1]))
+        .await
+        .unwrap();
+    within(partial.shutdown()).await.unwrap();
+    expect_eof(&mut partial).await;
+    let mut observer = within(TcpStream::connect(address)).await.unwrap();
+    command(&mut observer, &[b"GET", b"k\0\xff"], b"$4\r\ngood\r\n").await;
+    command(&mut observer, &[b"PING"], PONG).await;
+    shutdown.send(true).unwrap();
+    within(server).await.unwrap().unwrap();
+    expect_eof(&mut observer).await;
+}

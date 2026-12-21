@@ -541,3 +541,44 @@ async fn bound_handler_rejects_mismatched_stream_before_authentication() {
     );
     assert_eq!(store.dbsize().await, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn login_retires_auth_timer_but_coalesced_partial_frame_has_absolute_deadline() {
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let policy = SecurityPolicy::synthetic();
+    let config = ServerConfig {
+        frame_assembly_timeout: Duration::from_secs(2),
+        ..ServerConfig::default()
+    };
+    let (mut client, socket) = duplex(256);
+    let (_stop, receiver) = watch::channel(false);
+    let accepted = Instant::now();
+    advance(Duration::from_secs(14)).await;
+    let mut handler = pin!(serve(
+        socket,
+        &config,
+        Database::Memory(&store),
+        &receiver,
+        Session::new(&policy, accepted),
+    ));
+    let split = SET.len() - 2;
+    client
+        .write_all(&[auth().as_slice(), &SET[..split]].concat())
+        .await
+        .unwrap();
+    pending(handler.as_mut());
+    let mut reply = [0; 5];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, OK);
+    // The original authentication deadline passes, but the authorized
+    // frame remains pending until its own absolute assembly deadline.
+    advance(Duration::from_millis(1500)).await;
+    client.write_all(&SET[split..split + 1]).await.unwrap();
+    pending(handler.as_mut());
+    assert_eq!(store.dbsize().await, 0);
+    advance(Duration::from_millis(500)).await;
+    client.write_all(&SET[split + 1..]).await.unwrap();
+    timeout(Duration::from_millis(1), handler).await.unwrap();
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(store.dbsize().await, 0);
+}

@@ -40,7 +40,12 @@ not an error and is retained for a later decode attempt.
 
 Malformed framing returns a controlled protocol error. The connection layer
 must close the connection rather than attempt to resynchronize within an
-untrusted byte stream.
+untrusted byte stream. Competing malformed-header violations can yield
+different terminal `DecodeError` variants depending on the bytes supplied in
+each call (for example, `InvalidTerminator` versus `HeaderTooLong`). Both
+classifications terminate the session and preserve the accepted network error
+and closure contract. The `competing-header-errors` synthetic corpus seed
+retains this independently reviewed distinction.
 
 Unsupported commands are command-level errors and are handled above the
 protocol decoder.
@@ -216,3 +221,11 @@ Redis 6.0.16. Positive TTL replies are checked against per-server monotonic
 observation brackets. See the [differential guide](../tests/differential/README.md#m3-expiration-correctness)
 and [M3 acceptance record](milestones/M3-ACCEPTANCE.md) for the cases,
 intentional compatibility differences and results.
+
+## Deterministic robustness verification
+
+The [M7C review record](milestones/M7C-REVIEW.md) documents independent request
+and response oracles, generated and golden boundaries, resource assertions,
+synthetic corpus replay and terminal pipeline isolation. The existing wire
+contract and limit values remain authoritative. Coverage-guided verification
+requires the separately reviewed tooling gate.

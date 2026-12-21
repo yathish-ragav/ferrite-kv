@@ -900,3 +900,11 @@ test-only hooks out of production.
   The [M4 operational risks](milestones/M4-ACCEPTANCE.md#operations-and-open-risks)
   and [historical EXP-002 failure](ROADMAP.md#exp-002-research-obligation)
   remain unchanged.
+
+## M7C deterministic transport verification
+
+The [M7C review record](milestones/M7C-REVIEW.md) records real-loopback and
+controlled-I/O evidence for malformed framing, AUTH transition, absolute
+deadlines, permit reuse and absence of forbidden backend effects. The accepted
+security boundary and resource limits remain authoritative. Coverage-guided
+verification and integrated M7 acceptance are pending.

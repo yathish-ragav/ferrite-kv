@@ -1100,3 +1100,132 @@ fn invalid_memory_startup_has_no_file_effects_and_security_errors_win() {
         }
     }
 }
+
+#[test]
+fn parser_terminal_suffix_isolates_backends_and_preserves_committed_prefix() {
+    use ferrite_kv::persistence::{Format, VersionedEffect, decode_record_versioned};
+    let password = PasswordFile::new();
+    let key = b"m7c\0\xff";
+    let value = vec![0xfe; 1025];
+    let mutation = request(&[b"SET", key, &value]);
+    let forbidden = request(&[b"SET", key, b"forbidden"]);
+    let get = request(&[b"GET", key]);
+    let bulk = [b"$1025\r\n".as_slice(), &value, b"\r\n"].concat();
+    let malformed = b"*1\r\n$1\r\nx\r!";
+    let login = auth(&SECRET);
+    for backend in [
+        None,
+        Some(("1", "always")),
+        Some(("1", "everysec")),
+        Some(("1", "never")),
+        Some(("2", "always")),
+        Some(("2", "everysec")),
+        Some(("2", "never")),
+    ] {
+        let db = backend.map(|_| Database::new());
+        let binding = db.as_ref().zip(backend.map(|(_, policy)| policy));
+        let configure = |cmd: &mut Command| {
+            if let Some((format, _)) = backend {
+                cmd.env("FERRITE_AOF_FORMAT", format);
+            }
+        };
+        let mut service = server(Some(&password), binding, "initialize", configure);
+        let address = ready(&mut service);
+        let journal = || {
+            db.as_ref()
+                .map(|db| fs::read(db.0.join("data.aof")).unwrap())
+        };
+        let before = journal();
+        let mut observer = connect(address);
+        exchange(&mut observer, &login, OK);
+        for wire in [
+            [forbidden.as_slice(), malformed, &login, &forbidden].concat(),
+            [b"*1\r\n$1025\r\n".as_slice(), &login, &forbidden].concat(),
+        ] {
+            let mut attacker = connect(address);
+            let expected = if wire.starts_with(&forbidden) {
+                [NOAUTH, PROTOCOL].concat()
+            } else {
+                PROTOCOL.to_vec()
+            };
+            exchange(&mut attacker, &wire, &expected);
+            closed(&mut attacker);
+            exchange(&mut observer, &get, b"$-1\r\n");
+            assert_eq!(journal(), before);
+        }
+        let mut writer = connect(address);
+        exchange(
+            &mut writer,
+            &[
+                login.as_slice(),
+                &mutation,
+                &request(&[b"GET"]),
+                &get,
+                malformed,
+                &forbidden,
+            ]
+            .concat(),
+            &[
+                OK,
+                OK,
+                b"-ERR wrong number of arguments for GET\r\n",
+                &bulk,
+                PROTOCOL,
+            ]
+            .concat(),
+        );
+        closed(&mut writer);
+        exchange(&mut observer, &get, &bulk);
+        let committed = journal();
+        if let (Some((format, _)), Some(before), Some(committed)) = (backend, &before, &committed) {
+            assert!(committed.starts_with(before));
+            let format = if format == "1" {
+                Format::V1
+            } else {
+                Format::V2
+            };
+            let record = decode_record_versioned(format, &committed[before.len()..]).unwrap();
+            assert_eq!(record.header.sequence, 1);
+            assert_eq!(
+                record.effect,
+                VersionedEffect::Legacy(Effect::Set { key, value: &value })
+            );
+        }
+        let mut incomplete = connect(address);
+        exchange(&mut incomplete, &login, OK);
+        incomplete
+            .write_all(&forbidden[..forbidden.len() - 1])
+            .unwrap();
+        incomplete.shutdown(std::net::Shutdown::Write).unwrap();
+        closed(&mut incomplete);
+        exchange(
+            &mut observer,
+            &[get.as_slice(), PING].concat(),
+            &[bulk.as_slice(), PONG].concat(),
+        );
+        assert_eq!(journal(), committed);
+        // Successful login followed immediately by malformed framing closes
+        // before the subsequent valid mutation could enter either backend.
+        let mut fresh = connect(address);
+        exchange(
+            &mut fresh,
+            &[login.as_slice(), malformed, &forbidden].concat(),
+            &[OK, PROTOCOL].concat(),
+        );
+        closed(&mut fresh);
+        exchange(&mut observer, &get, &bulk);
+        assert_eq!(journal(), committed);
+        stop(service);
+        if binding.is_some() {
+            let mut reopened = server(Some(&password), binding, "reopen", configure);
+            let mut client = connect(ready(&mut reopened));
+            exchange(
+                &mut client,
+                &[login.as_slice(), &get].concat(),
+                &[OK, &bulk].concat(),
+            );
+            assert_eq!(journal(), committed);
+            stop(reopened);
+        }
+    }
+}

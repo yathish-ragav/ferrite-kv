@@ -681,7 +681,7 @@ async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
         storage::{Clock, ShardCount, StorageLimits, Ttl},
     };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Default)]
     struct Manual {
@@ -775,6 +775,45 @@ async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
                 _ = &mut handler => panic!("handler closed early"),
                 _ = &mut exchange => {}
             }
+        }
+        // Framing failures before and after login must bypass FIFO admission,
+        // even when the suffix is a complete authorized mutation.
+        for authorized in [false, true] {
+            let (mut peer, socket) = tcp_pair().await;
+            let login = if authorized {
+                wire(&[b"AUTH", &[b'a'; 64]])
+            } else {
+                Vec::new()
+            };
+            let wire = [
+                login,
+                b"*1\r\n$1\r\nx!".to_vec(),
+                wire(&[b"SET", b"permanent", b"forbidden"]),
+            ]
+            .concat();
+            let expected = if authorized {
+                b"+OK\r\n-ERR protocol error\r\n".as_slice()
+            } else {
+                b"-ERR protocol error\r\n".as_slice()
+            };
+            timeout(WAIT, async {
+                tokio::join!(
+                    handle(
+                        socket,
+                        &config,
+                        Database::Persistent(&queue),
+                        queue.shutdown(),
+                        &security,
+                        tokio::time::Instant::now()
+                    ),
+                    async {
+                        auth_exchange(&mut peer, &wire, expected).await;
+                        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                    }
+                );
+            })
+            .await
+            .unwrap();
         }
         assert_eq!(QUEUE_CALLS.get(), before);
         assert_eq!(queue.slots.available_permits(), CAPACITY);
@@ -1120,4 +1159,299 @@ async fn readiness_timeout_captures_blocked_recovery_barrier_before_cancellation
     assert_eq!(final_state.supervisor, 2);
     assert_eq!(final_state.owner, 2);
     assert_eq!(first.active, Some(Stage::AofSync));
+}
+
+#[tokio::test]
+async fn authenticated_persistent_deadlines_isolate_buffered_mutations_and_release_connections() {
+    use crate::{
+        config::SecurityPolicy,
+        persistence::{Effect, decode_record},
+        server::{
+            connection::{Database, handle},
+            listener,
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpSocket, TcpStream},
+        time::sleep,
+    };
+
+    // A panic or outer timeout must still cut off the supervised owner and
+    // listener. Normal completion additionally checks both joins and permits.
+    struct Drain(Arc<Queue>);
+    impl Drop for Drain {
+        fn drop(&mut self) {
+            self.0.drain();
+        }
+    }
+
+    let tmp = Arc::new(Temp::new());
+    let queue = Queue::new().unwrap();
+    let _drain = Drain(queue.clone());
+    let (ready, receive) = oneshot::channel();
+    let trace = trace_readiness(
+        &queue,
+        "M7C authenticated V1/always transport deadlines".into(),
+    );
+    let payload_len = crate::protocol::DecoderLimits::default().max_bulk_bytes;
+    let mut owner = {
+        let tmp = tmp.clone();
+        let queue = queue.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    let mut file = tmp.open(Initialize, Always)?;
+                    file.set(b"blob", &vec![b'x'; payload_len])?;
+                    file.set(b"guard", b"good")?;
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    require_readiness(receive, &trace, &queue, &tmp, &mut owner).await;
+    let journal_path = tmp.0.join("data.aof");
+    let initial = std::fs::read(&journal_path).unwrap();
+    assert_eq!(tmp.metadata().synchronized_sequence, 2);
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        max_connections: 2,
+        frame_assembly_timeout: Duration::from_millis(400),
+        response_write_timeout: Duration::from_millis(300),
+        ..ServerConfig::default()
+    };
+    // Match the accepted shared backpressure fixture: buffers are set before
+    // the TCP handshake so a 1 MiB response cannot fit while reading stops.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(4096).unwrap();
+    socket.bind(config.bind_addr).unwrap();
+    let listener = socket.listen(2).unwrap();
+    let address = listener.local_addr().unwrap();
+    let login = wire(&[b"AUTH", &[b'a'; 64]]);
+    let pipeline = Arc::new(
+        [
+            login.clone(),
+            wire(&[b"GET", b"blob"]),
+            wire(&[b"SET", b"guard", b"forbidden"]),
+        ]
+        .concat(),
+    );
+    let (finished, mut completed) = tokio::sync::mpsc::channel(4);
+    let server = {
+        let handler_queue = queue.clone();
+        let handler_config = config.clone();
+        let policy = SecurityPolicy::synthetic();
+        let accepted = AtomicUsize::new(0);
+        let pipeline = pipeline.clone();
+        tokio::spawn(listener::run_with_accept_time(
+            listener,
+            config,
+            queue.shutdown(),
+            move |stream, peer, at| {
+                let index = accepted.fetch_add(1, Relaxed);
+                let queue = handler_queue.clone();
+                let config = handler_config.clone();
+                let policy = policy.clone();
+                let finished = finished.clone();
+                let pipeline = pipeline.clone();
+                async move {
+                    if index == 2 {
+                        // Establish the entire short AUTH/GET/SET pipeline in the
+                        // receive queue before the handler reads its first frame.
+                        // Peek leaves the exact bytes for the real decoder.
+                        let mut peeked = vec![0; pipeline.len()];
+                        timeout(WAIT, async {
+                            loop {
+                                let count = stream.peek(&mut peeked).await.unwrap();
+                                assert!(count > 0);
+                                if count == pipeline.len() {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        assert!(peeked == *pipeline);
+                    }
+                    handle(
+                        stream,
+                        &config,
+                        Database::Persistent(&queue),
+                        queue.shutdown(),
+                        &policy,
+                        at,
+                    )
+                    .await;
+                    finished.try_send(peer).unwrap();
+                }
+            },
+        ))
+    };
+
+    let calls = QUEUE_CALLS.get();
+    let mut observer = timeout(WAIT, TcpStream::connect(address))
+        .await
+        .unwrap()
+        .unwrap();
+    auth_exchange(&mut observer, &login, b"+OK\r\n").await;
+    let mut partial = timeout(WAIT, TcpStream::connect(address))
+        .await
+        .unwrap()
+        .unwrap();
+    let partial_peer = partial.local_addr().unwrap();
+    auth_exchange(
+        &mut partial,
+        &[
+            login.clone(),
+            wire(&[b"PING"]),
+            b"*3\r\n$3\r\nSET\r\n$8\r\nassembly\r\n$4096\r\n".to_vec(),
+        ]
+        .concat(),
+        b"+OK\r\n+PONG\r\n",
+    )
+    .await;
+    // Incremental arrivals continue until the original assembly deadline.
+    // A resetting deadline would instead keep this socket alive past WAIT.
+    timeout(WAIT, async {
+        let (mut reader, mut writer) = partial.split();
+        let mut trailing = [0];
+        let mut writes = 0;
+        loop {
+            tokio::select! {
+                result = reader.read(&mut trailing) => {
+                    assert_eq!(result.unwrap(), 0);
+                    assert!(writes >= 2, "deadline fired before incremental arrivals");
+                    break;
+                }
+                _ = sleep(Duration::from_millis(40)) => {
+                    writer.write_all(b"a").await.unwrap();
+                    writes += 1;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        timeout(WAIT, completed.recv()).await.unwrap(),
+        Some(partial_peer)
+    );
+    assert_eq!(QUEUE_CALLS.get(), calls + 1);
+    assert_eq!(std::fs::read(&journal_path).unwrap(), initial);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+
+    // The observer still occupies one permit, so admitting another client
+    // proves the assembly timeout released the other connection permit.
+    let blocked_socket = TcpSocket::new_v4().unwrap();
+    blocked_socket.set_recv_buffer_size(4096).unwrap();
+    let mut blocked = timeout(WAIT, blocked_socket.connect(address))
+        .await
+        .unwrap()
+        .unwrap();
+    let blocked_peer = blocked.local_addr().unwrap();
+    let expected = format!("+OK\r\n${payload_len}\r\n");
+    auth_exchange(&mut blocked, &pipeline, expected.as_bytes()).await;
+    assert!(
+        timeout(Duration::from_millis(50), completed.recv())
+            .await
+            .is_err(),
+        "connection closed before response-write deadline"
+    );
+
+    // Progress while the other client is blocked on the large GET reply.
+    // The accepted buffered SET may not enter the FIFO behind that reply.
+    auth_exchange(
+        &mut observer,
+        &[
+            wire(&[b"GET", b"guard"]),
+            wire(&[b"SET", b"peer", b"ok"]),
+            wire(&[b"PING"]),
+        ]
+        .concat(),
+        b"$4\r\ngood\r\n+OK\r\n+PONG\r\n",
+    )
+    .await;
+    assert!(
+        matches!(
+            completed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "blocked connection closed before independent progress"
+    );
+    assert_eq!(QUEUE_CALLS.get(), calls + 5);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert_eq!(
+        timeout(WAIT, completed.recv()).await.unwrap(),
+        Some(blocked_peer)
+    );
+    let mut received = Vec::new();
+    timeout(
+        WAIT,
+        blocked
+            .take((payload_len + 2) as u64)
+            .read_to_end(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        received.len() < payload_len + 2,
+        "complete response fit in TCP buffers"
+    );
+    assert!(received.iter().all(|&byte| byte == b'x'));
+    assert_eq!(QUEUE_CALLS.get(), calls + 5);
+
+    // Once again both permits were occupied. Replacement must be admitted
+    // while the observer remains authenticated on its original socket.
+    let mut replacement = timeout(WAIT, TcpStream::connect(address))
+        .await
+        .unwrap()
+        .unwrap();
+    auth_exchange(
+        &mut replacement,
+        &[
+            login,
+            wire(&[b"GET", b"guard"]),
+            wire(&[b"GET", b"peer"]),
+            wire(&[b"GET", b"assembly"]),
+        ]
+        .concat(),
+        b"+OK\r\n$4\r\ngood\r\n$2\r\nok\r\n$-1\r\n",
+    )
+    .await;
+    assert_eq!(QUEUE_CALLS.get(), calls + 8);
+    let committed = std::fs::read(&journal_path).unwrap();
+    assert!(committed.starts_with(&initial));
+    let record = decode_record(&committed[initial.len()..]).unwrap();
+    assert_eq!(record.header.sequence, 3);
+    assert_eq!(
+        record.effect,
+        Effect::Set {
+            key: b"peer",
+            value: b"ok"
+        }
+    );
+    assert_eq!(tmp.metadata().synchronized_sequence, 3);
+    queue.drain();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, &mut owner).await.unwrap().unwrap().unwrap();
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert!(queue.lock().pending.is_empty());
+    for client in [&mut observer, &mut replacement] {
+        assert_eq!(
+            timeout(WAIT, client.read(&mut [0])).await.unwrap().unwrap(),
+            0
+        );
+    }
+    let mut reopened = tmp.open(Reopen, Always).unwrap();
+    assert_eq!(reopened.get(b"guard").unwrap().unwrap().as_ref(), b"good");
+    assert_eq!(reopened.get(b"peer").unwrap().unwrap().as_ref(), b"ok");
+    assert!(reopened.get(b"assembly").unwrap().is_none());
+    assert_eq!(reopened.get(b"blob").unwrap().unwrap().len(), payload_len);
+    assert_eq!(reopened.status().unwrap().0.sequence, 3);
+    reopened.close().unwrap();
 }

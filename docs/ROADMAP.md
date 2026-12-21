@@ -58,7 +58,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
-| M7 — Reliability | M7A accepted, M7B verified locally; CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
+| M7 — Reliability | M7A and M7B accepted, M7C R5/R6 approved, targeted R7 verification complete; tooling/review/CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
@@ -238,7 +238,7 @@ Record per-row case identifiers, source revision, existing/new test names,
 configuration, actual outcomes, any unexercised combination and evidence
 identity. R1 is accepted. Implementation rows require independent review and
 revision-specific CI. The [M7B review record](milestones/M7B-REVIEW.md)
-records R2–R4 implementation, successful supported-host verification and preserved historical failure evidence.
+records accepted R2–R4 implementation, successful supported-host verification and preserved historical failure evidence. The [M7C review record](milestones/M7C-REVIEW.md) records deterministic R5–R7 evidence; the coverage-guided gate remains outstanding.
 
 | ID | Required deterministic verification | Acceptance oracle |
 | --- | --- | --- |

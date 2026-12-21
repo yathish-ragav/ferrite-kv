@@ -231,6 +231,8 @@ impl Decoder {
                         return Ok(None);
                     }
 
+                    #[cfg(test)]
+                    robustness::record_copy(length);
                     self.args
                         .push(Bytes::copy_from_slice(&input[start..payload_end]));
 
@@ -293,6 +295,8 @@ fn find_crlf(
     let end = start + scan_len;
 
     for index in start..end {
+        #[cfg(test)]
+        robustness::record_scan();
         match input[index] {
             b'\n' if index == start || input[index - 1] != b'\r' => {
                 return Err(DecodeError::InvalidTerminator);
@@ -620,3 +624,6 @@ mod tests {
         assert!(input.is_empty());
     }
 }
+
+#[cfg(test)]
+mod robustness;
