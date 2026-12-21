@@ -218,3 +218,39 @@ fn encoder_golden_and_limit_edges() {
         assert!(!verify(&response, NORMAL, b"existing"));
     }
 }
+
+#[test]
+fn m7f_reliability_scratch_and_reused_output_bound() {
+    // Use the schema's worst-case body allowance (including slack) and the
+    // real transactional encoder, including its existing work instrumentation.
+    let mut body = String::new();
+    body.try_reserve_exact(3188).unwrap();
+    body.extend(std::iter::repeat_n('9', 3188));
+    let body_capacity = body.capacity();
+    let response = Response::bulk(body);
+    for capacity in [
+        0,
+        1,
+        128,
+        2048,
+        3187,
+        4096,
+        8192,
+        DEFAULT_MAX_RESPONSE_BYTES,
+    ] {
+        let mut output = BytesMut::with_capacity(capacity);
+        let before = output.capacity();
+        WORK.set((0, 0, 0));
+        Encoder::default().encode(&response, &mut output).unwrap();
+        let (nodes, depth, scratch) = WORK.get();
+        assert_eq!((nodes, depth), (1, 0));
+        assert!(output.len() <= 8192);
+        let new_allocation = if output.capacity() > before {
+            output.capacity()
+        } else {
+            0
+        };
+        // Allow for the bulk handle and temporary decimal length allocation.
+        assert!(body_capacity + scratch + new_allocation + 256 <= 32 * 1024);
+    }
+}

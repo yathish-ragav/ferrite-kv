@@ -11,8 +11,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::owner::{Error, FileOwner, monotonic};
 use crate::{
-    command::{Command, execute_persistent},
+    command::{Command, execute_persistent_result},
     config::{PersistenceConfig, ServerConfig},
+    metrics::{Field, Metrics, Phase as MetricPhase},
     protocol::Response,
     storage::SystemClock,
 };
@@ -29,7 +30,8 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 struct Request {
     command: Command,
-    reply: oneshot::Sender<Response>,
+    reply: oneshot::Sender<(Response, bool)>,
+    enqueued: Instant,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -64,12 +66,25 @@ pub(crate) struct Queue {
     work: Condvar,
     monitor: Condvar,
     shutdown: watch::Sender<bool>,
+    pub(crate) metrics: Option<Arc<Metrics>>,
     #[cfg(test)]
     readiness: std::sync::OnceLock<Arc<readiness::Trace>>,
 }
 
 impl Queue {
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Arc<Self>, Error> {
+        Self::with_metrics(None)
+    }
+
+    pub(crate) fn observed(settings: &PersistenceConfig) -> Result<Arc<Self>, Error> {
+        Self::with_metrics(Some(Arc::new(Metrics::persistent(
+            settings.format,
+            settings.policy,
+        ))))
+    }
+
+    fn with_metrics(metrics: Option<Arc<Metrics>>) -> Result<Arc<Self>, Error> {
         let mut pending = VecDeque::new();
         pending
             .try_reserve_exact(CAPACITY)
@@ -86,6 +101,7 @@ impl Queue {
             work: Condvar::new(),
             monitor: Condvar::new(),
             shutdown: watch::channel(false).0,
+            metrics,
             #[cfg(test)]
             readiness: std::sync::OnceLock::new(),
         }))
@@ -99,7 +115,7 @@ impl Queue {
         self.shutdown.subscribe()
     }
 
-    fn handoff(&self, request: Request) -> bool {
+    fn handoff(&self, mut request: Request) -> bool {
         let mut state = self.lock();
         if state.phase != Phase::Serving {
             return false;
@@ -110,21 +126,31 @@ impl Queue {
             state.progress = now;
             self.monitor.notify_one();
         }
+        request.enqueued = now;
         state.pending.push_back(request);
+        if let Some(m) = &self.metrics {
+            m.set(Field::QueuePending, state.pending.len() as u64);
+            m.inc(Field::QueueHandoffTotal);
+        }
         self.work.notify_one();
         true
     }
 
     pub(crate) async fn execute(&self, command: Command) -> Option<Response> {
+        if let Some(m) = &self.metrics {
+            m.inc(Field::OrdinaryStartedTotal);
+        }
         #[cfg(test)]
         QUEUE_CALLS.with(|calls| calls.set(calls.get() + 1));
         if self.lock().phase != Phase::Serving {
             return None;
         }
         match command {
-            Command::Ping(None) => return Some(Response::simple_string("PONG")),
+            Command::Ping(None) => {
+                return self.ordinary_result(Response::simple_string("PONG"), false);
+            }
             Command::Ping(Some(message)) | Command::Echo(message) => {
-                return Some(Response::bulk(message));
+                return self.ordinary_result(Response::bulk(message), false);
             }
             _ => {}
         }
@@ -142,17 +168,28 @@ impl Queue {
             command,
             reply,
             _permit: permit,
+            enqueued: Instant::now(),
         }) {
             return None;
         }
         match receive.await {
-            Ok(response) => Some(response),
+            Ok((response, rejected)) => self.ordinary_result(response, rejected),
             Err(_) => {
                 // Loss of the sender differs from a disconnected client.
                 self.stop(true);
                 None
             }
         }
+    }
+
+    fn ordinary_result(&self, response: Response, rejected: bool) -> Option<Response> {
+        if let Some(m) = &self.metrics {
+            m.inc(Field::OrdinaryResultsTotal);
+            if rejected {
+                m.inc(Field::OrdinaryRejectedTotal);
+            }
+        }
+        Some(response)
     }
 
     pub(crate) fn drain(&self) {
@@ -165,13 +202,28 @@ impl Queue {
         state.drain_by.get_or_insert(now + DRAIN);
         state.progress = state.progress.min(now);
         if fatal {
+            if state.phase != Phase::Failed
+                && let Some(m) = &self.metrics
+            {
+                m.inc(Field::OwnerFailuresTotal);
+                m.phase(Field::OwnerPhase, MetricPhase::Failed);
+                m.phase(Field::Phase, MetricPhase::Failed);
+            }
             state.phase = Phase::Failed;
         } else if state.phase != Phase::Failed {
             state.phase = Phase::Draining;
+            if let Some(m) = &self.metrics {
+                m.phase(Field::OwnerPhase, MetricPhase::Draining);
+                m.phase(Field::Phase, MetricPhase::Draining);
+            }
         }
         // No reserved slot can cross this cutoff. Drop queued requests
         // outside the mutex so waking their waiters cannot delay the cutoff.
         let discarded = fatal.then(|| std::mem::take(&mut state.pending));
+        if let (Some(discarded), Some(m)) = (&discarded, &self.metrics) {
+            m.add(Field::QueueDiscardedTotal, discarded.len() as u128);
+            m.set(Field::QueuePending, 0);
+        }
         drop(state);
         self.slots.close();
         self.work.notify_one();
@@ -207,6 +259,9 @@ impl Queue {
             self.terminate();
         }
         state.progress = now;
+        if let Some(m) = &self.metrics {
+            m.progress();
+        }
         state
     }
 
@@ -221,6 +276,10 @@ impl Queue {
             return false;
         }
         state.phase = Phase::Serving;
+        if let Some(m) = &self.metrics {
+            m.phase(Field::OwnerPhase, MetricPhase::Serving);
+            m.phase(Field::Phase, MetricPhase::Starting);
+        }
         true
     }
 
@@ -246,6 +305,11 @@ impl Queue {
                 return Turn::Maintain;
             }
             if let Some(request) = state.pending.pop_front() {
+                if let Some(m) = &self.metrics {
+                    m.set(Field::QueuePending, state.pending.len() as u64);
+                    m.set(Field::QueueExecuting, 1);
+                    m.duration(Field::QueueWaitUsTotal, request.enqueued.elapsed());
+                }
                 return Turn::Command(request);
             }
             let wake = sync.map_or(maintenance, |at| at.min(maintenance));
@@ -269,18 +333,30 @@ impl Queue {
                 Turn::Maintain => {
                     owner.maintain()?;
                     if monotonic() >= warn_after && owner.take_clock_failure() {
+                        if let Some(m) = &self.metrics {
+                            m.inc(Field::ClockFailureReportsTotal);
+                        }
                         tracing::warn!("expiration clock unavailable since previous check");
                         warn_after = monotonic() + Duration::from_secs(60);
                     }
                     maintenance = monotonic() + MAINTENANCE;
                 }
                 Turn::Command(request) => {
-                    let response = execute_persistent(request.command, owner)?;
+                    let executing = Executing(self.metrics.as_deref());
+                    let response = execute_persistent_result(request.command, owner)?;
                     if self.completed().phase == Phase::Failed {
                         return Err(Error::Stopped);
                     }
+                    if let Some(m) = &self.metrics {
+                        m.inc(Field::QueueTurnCompletedTotal);
+                    }
+                    drop(executing);
                     // A receiver can vanish even before the append begins.
-                    let _ = request.reply.send(response);
+                    if request.reply.send(response).is_err()
+                        && let Some(m) = &self.metrics
+                    {
+                        m.inc(Field::QueueReplyLostTotal);
+                    }
                     continue;
                 }
             }
@@ -370,7 +446,7 @@ impl Queue {
         let observer = self.clone();
         self.supervise_open(
             || {
-                FileOwner::open_observed_versioned(
+                FileOwner::open_with_metrics(
                     &settings.directory,
                     settings.mode,
                     settings.policy,
@@ -382,6 +458,7 @@ impl Queue {
                     },
                     SystemClock,
                     Some(Box::new(move || observer.progress())),
+                    self.metrics.clone(),
                 )
             },
             ready,
@@ -419,6 +496,11 @@ impl Queue {
                         self.stop(true);
                     }
                     self.completed().finished = true;
+                    if result.is_ok()
+                        && let Some(m) = &self.metrics
+                    {
+                        m.phase(Field::OwnerPhase, MetricPhase::Stopped);
+                    }
                     self.monitor.notify_one();
                     result
                 })?;
@@ -435,6 +517,26 @@ impl Queue {
         result
     }
 }
+
+struct Executing<'a>(Option<&'a Metrics>);
+impl Drop for Executing<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            m.set(Field::QueueExecuting, 0);
+        }
+    }
+}
+
+// The insertion timestamp, typed result tag and executing guard share the
+// per-turn budget with the covering barrier observation on the owner.
+const _: () = assert!(
+    std::mem::size_of::<Request>()
+        - std::mem::size_of::<(Command, oneshot::Sender<Response>, OwnedSemaphorePermit)>()
+        + std::mem::size_of::<(Response, bool)>()
+        - std::mem::size_of::<Response>()
+        + std::mem::size_of::<Executing<'_>>()
+        <= 32
+);
 
 struct FailureGuard<'a>(Option<&'a Queue>);
 impl Drop for FailureGuard<'_> {

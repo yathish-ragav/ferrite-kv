@@ -65,23 +65,42 @@ async fn run_after_preflight(
         }
         () = std::future::ready(()) => {}
     }
-    let queue = Queue::new().map_err(failure)?;
+    let queue = Queue::observed(&settings).map_err(failure)?;
     let parent = Parent(queue.clone());
     let (ready, recover) = oneshot::channel();
     let owner_config = config.clone();
     let owner = tokio::task::spawn_blocking(move || queue.supervise(owner_config, settings, ready));
 
     let result = serve(&parent.0, recover, signal, bind).await;
+    let metrics = parent.0.metrics.clone();
+    if result.is_err()
+        && let Some(m) = &metrics
+    {
+        m.phase(crate::metrics::Field::Phase, crate::metrics::Phase::Failed);
+    }
     drop(parent);
     let owner_result = owner
         .await
         .map_err(|_| failure(Error::Stopped))
         .and_then(|result| result.map_err(failure));
     if let Err(error) = owner_result {
+        if let Some(m) = &metrics {
+            m.phase(crate::metrics::Field::Phase, crate::metrics::Phase::Failed);
+        }
         if let Err(service_error) = result {
             warn!(%service_error, "persistent service stopped before owner cleanup completed");
         }
         return Err(error);
+    }
+    if let Some(m) = &metrics {
+        m.phase(
+            crate::metrics::Field::Phase,
+            if result.is_ok() {
+                crate::metrics::Phase::Stopped
+            } else {
+                crate::metrics::Phase::Failed
+            },
+        );
     }
     result?;
     info!("FerriteKV shutdown complete");

@@ -58,7 +58,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
-| M7 — Reliability | M7A and M7B accepted, M7C R5/R6 approved, targeted R7 verification complete; tooling/review/CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
+| M7 — Reliability | M7A–M7F functional increments accepted; M7C coverage-guided verification and M7G outstanding | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
@@ -245,7 +245,10 @@ M7E received independent functional acceptance for R11–R13 after
 M7D crash matrix. Local readiness failures remain preserved and their exact
 cause is unresolved. Independent-host verification is the acceptance basis,
 not local host qualification. See the [M7E review record](milestones/M7E-REVIEW.md).
-M7F requires separate authorization.
+M7F received separate authorization at `32caf43be0c4e52f81f77ea694ba065d3c4dc25c`
+(accepted CI #74, `50850630446`, 452 default tests). M7F received independent functional acceptance for R14–R16 after
+[CI #75](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50896072576) passed all 473 default Rust tests.
+Integrated M7 acceptance remains outstanding.
 
 #### Deterministic M7 acceptance matrix
 

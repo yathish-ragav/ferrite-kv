@@ -190,12 +190,24 @@ pub(crate) fn replay_versioned(
     options: ReplayOptions,
     clock: impl Clock + 'static,
 ) -> Result<(Exclusive, Prefix), ReplayError> {
+    replay_versioned_observed(reader, extent, metadata, options, clock, None)
+}
+
+pub(crate) fn replay_versioned_observed(
+    reader: impl Read,
+    extent: u64,
+    metadata: &[u8],
+    options: ReplayOptions,
+    clock: impl Clock + 'static,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Result<(Exclusive, Prefix), ReplayError> {
     let metadata =
         Metadata::decode_versioned(options.format, metadata).map_err(|kind| PrefixError {
             last_valid: None,
             kind,
         })?;
-    let (mut owner, scan) = replay_prefix_versioned(reader, extent, metadata, options, clock)?;
+    let (mut owner, scan) =
+        replay_prefix_versioned_observed(reader, extent, metadata, options, clock, metrics)?;
     let failure = |kind| ReplayError {
         last_valid: Some(scan.prefix),
         kind,
@@ -218,6 +230,17 @@ pub(super) fn replay_prefix_versioned(
     options: ReplayOptions,
     clock: impl Clock + 'static,
 ) -> Result<(Exclusive, super::PrefixReport), ReplayError> {
+    replay_prefix_versioned_observed(reader, extent, metadata, options, clock, None)
+}
+
+fn replay_prefix_versioned_observed(
+    reader: impl Read,
+    extent: u64,
+    metadata: Metadata,
+    options: ReplayOptions,
+    clock: impl Clock + 'static,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Result<(Exclusive, super::PrefixReport), ReplayError> {
     let ReplayOptions {
         format,
         limits,
@@ -237,7 +260,11 @@ pub(super) fn replay_prefix_versioned(
                 last_valid: Some(previous),
                 kind: error.into(),
             }
-        })
+        })?;
+        if let Some(m) = metrics {
+            m.inc(crate::metrics::Field::AofReplayedRecordsTotal);
+        }
+        Ok::<(), ReplayError>(())
     })?;
     Ok((owner, scan))
 }

@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use super::connection::{self, Database};
 use crate::config::{ConfigError, SecurityPolicy, ServerConfig};
 use crate::error::FerriteError;
+use crate::metrics::{ConnectionLifetime, Field, Metrics, Phase};
 use crate::storage::Store;
 
 /// Bind a TCP listener after validating the server configuration.
@@ -63,6 +64,11 @@ impl BoundListener {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+
+    #[cfg(test)]
     pub(super) async fn mismatched_loopback(
         mut config: ServerConfig,
         policy: SecurityPolicy,
@@ -88,8 +94,15 @@ impl BoundListener {
         store: Arc<Store>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), FerriteError> {
-        self.run_database(Backend::Memory(store), shutdown, None::<fn()>)
-            .await
+        let result = self
+            .run_database(Backend::Memory(store.clone()), shutdown, None::<fn()>)
+            .await;
+        if result.is_ok() {
+            store.reliability_stopped();
+        } else {
+            store.reliability_failed();
+        }
+        result
     }
 
     /// Serve the executable's shared store and notify maintenance on failure.
@@ -113,7 +126,7 @@ impl BoundListener {
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    pub(super) async fn run_persistent(
+    pub(crate) async fn run_persistent(
         self,
         queue: Arc<crate::persistence::runtime::Queue>,
     ) -> Result<(), FerriteError> {
@@ -154,17 +167,21 @@ impl BoundListener {
         if *shutdown.borrow() || shutdown.has_changed().is_err() {
             return Ok(());
         }
+        let metrics = backend.metrics();
+        if let Some(m) = &metrics {
+            m.phase(Field::Phase, Phase::Serving);
+        }
         info!(address = %endpoint, "TCP listener bound");
         let handler_config = config.clone();
         let handler_shutdown = shutdown.clone();
-        accept_loop(
+        accept_loop_observed(
             listener,
             config,
             shutdown,
             endpoint,
-            on_failure,
+            (on_failure, metrics),
             TcpListener::poll_accept,
-            move |stream, _, accepted_at| {
+            move |stream, _, accepted_at, lifetime| {
                 let backend = backend.clone();
                 let config = handler_config.clone();
                 let policy = policy.clone();
@@ -175,14 +192,14 @@ impl BoundListener {
                         #[cfg(all(target_os = "linux", target_env = "gnu"))]
                         Backend::Persistent(queue) => Database::Persistent(queue),
                     };
-                    connection::handle_bound(
+                    connection::handle_bound_observed(
                         stream,
                         &config,
                         database,
                         shutdown,
                         &policy,
                         accepted_at,
-                        endpoint,
+                        (endpoint, &lifetime),
                     )
                     .await;
                 }
@@ -197,6 +214,16 @@ enum Backend {
     Memory(Arc<Store>),
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     Persistent(Arc<crate::persistence::runtime::Queue>),
+}
+
+impl Backend {
+    fn metrics(&self) -> Option<Arc<Metrics>> {
+        match self {
+            Self::Memory(store) => store.metrics.clone(),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            Self::Persistent(queue) => queue.metrics.clone(),
+        }
+    }
 }
 
 /// Run the TCP accept loop.
@@ -356,7 +383,15 @@ impl AcceptErrors {
     }
 }
 
-fn check_join(completed: Option<Result<(), tokio::task::JoinError>>) -> io::Result<()> {
+fn check_join(
+    completed: Option<Result<(), tokio::task::JoinError>>,
+    metrics: Option<&Metrics>,
+) -> io::Result<()> {
+    if let (Some(Err(error)), Some(m)) = (&completed, metrics)
+        && error.is_panic()
+    {
+        m.inc(Field::HandlerPanicsTotal);
+    }
     match completed {
         Some(Ok(())) => Ok(()),
         _ => Err(io::Error::other("connection task failed unexpectedly")),
@@ -366,10 +401,10 @@ fn check_join(completed: Option<Result<(), tokio::task::JoinError>>) -> io::Resu
 pub(crate) async fn accept_loop<F, Fut>(
     listener: TcpListener,
     config: ServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     local_addr: SocketAddr,
     on_failure: Option<impl FnOnce()>,
-    mut accept: impl FnMut(
+    accept: impl FnMut(
         &TcpListener,
         &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<(TcpStream, SocketAddr)>>,
@@ -379,6 +414,35 @@ where
     F: Fn(TcpStream, SocketAddr, Instant) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    accept_loop_observed(
+        listener,
+        config,
+        shutdown,
+        local_addr,
+        (on_failure, None),
+        accept,
+        move |stream, peer, time, _| handler(stream, peer, time),
+    )
+    .await
+}
+
+async fn accept_loop_observed<F, Fut>(
+    listener: TcpListener,
+    config: ServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    local_addr: SocketAddr,
+    observation: (Option<impl FnOnce()>, Option<Arc<Metrics>>),
+    mut accept: impl FnMut(
+        &TcpListener,
+        &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<(TcpStream, SocketAddr)>>,
+    handler: F,
+) -> Result<(), FerriteError>
+where
+    F: Fn(TcpStream, SocketAddr, Instant, ConnectionLifetime) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (on_failure, metrics) = observation;
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let handler = Arc::new(handler);
     let mut connections = JoinSet::new();
@@ -402,7 +466,11 @@ where
             break Ok(());
         }
 
-        // Reap completed tasks and acquire capacity before accepting.
+        // Count a capacity wait once when this admission's acquire first
+        // returns Pending. Join and shutdown retain their original priority.
+        let acquire = Arc::clone(&semaphore).acquire_owned();
+        tokio::pin!(acquire);
+        let mut waited = false;
         let permit = tokio::select! {
             biased;
 
@@ -415,14 +483,21 @@ where
             }
 
             completed = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = check_join(completed) {
+                if let Err(error) = check_join(completed, metrics.as_deref()) {
                     break Err(error);
                 }
 
                 continue;
             }
 
-            permit = Arc::clone(&semaphore).acquire_owned() => {
+            permit = std::future::poll_fn(|cx| {
+                let polled = acquire.as_mut().poll(cx);
+                if polled.is_pending() && !waited {
+                    waited = true;
+                    if let Some(m) = &metrics { m.inc(Field::ConnectionLimitWaitsTotal); }
+                }
+                polled
+            }) => {
                 match permit {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -447,7 +522,7 @@ where
             }
 
             completed = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = check_join(completed) {
+                if let Err(error) = check_join(completed, metrics.as_deref()) {
                     break Err(error);
                 }
                 continue;
@@ -458,8 +533,11 @@ where
 
         match accepted {
             Ok((stream, peer_addr)) => {
+                let lifetime = ConnectionLifetime::new(metrics.clone());
                 accept_errors.unclassified = 0;
                 if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                    lifetime.reason(Field::CloseShutdownTotal);
+                    drop(stream);
                     break Ok(());
                 }
                 let accepted_at = Instant::now();
@@ -467,11 +545,15 @@ where
                     .local_addr()
                     .is_ok_and(|address| address == local_addr)
                 {
+                    lifetime.reason(Field::CloseSetupTotal);
                     warn!("accepted socket endpoint mismatch; closing connection");
+                    drop(stream);
                     continue;
                 }
                 if let Err(error) = stream.set_nodelay(true) {
+                    lifetime.reason(Field::CloseSetupTotal);
                     warn!(%peer_addr, %error, "failed to enable TCP_NODELAY; closing connection");
+                    drop(stream);
                     continue;
                 }
                 debug!(%peer_addr, "accepted TCP connection");
@@ -482,13 +564,16 @@ where
                     // The permit remains alive for the entire handler lifetime.
                     let _permit = permit;
 
-                    handler(stream, peer_addr, accepted_at).await;
+                    handler(stream, peer_addr, accepted_at, lifetime).await;
 
                     debug!(%peer_addr, "connection handler finished");
                 });
             }
 
             Err(accept_error) => {
+                if let Some(m) = &metrics {
+                    m.inc(Field::AcceptErrorsTotal);
+                }
                 // Release connection capacity before backing off.
                 drop(permit);
 
@@ -506,7 +591,7 @@ where
                             }
                         }
                         completed = connections.join_next(), if !connections.is_empty() => {
-                            if let Err(error) = check_join(completed) {
+                            if let Err(error) = check_join(completed, metrics.as_deref()) {
                                 break 'admission Err(error);
                             }
                         }
@@ -517,6 +602,16 @@ where
         }
     };
 
+    if let Some(m) = &metrics {
+        m.phase(
+            Field::Phase,
+            if result.is_ok() {
+                Phase::Draining
+            } else {
+                Phase::Failed
+            },
+        );
+    }
     drop(listener);
 
     // Stop active sessions before joining them. A persistent service failure
@@ -526,7 +621,9 @@ where
             stop();
         } else {
             connections.abort_all();
-            while connections.join_next().await.is_some() {}
+            while let Some(completed) = connections.join_next().await {
+                let _ = check_join(Some(completed), metrics.as_deref());
+            }
             return result.map_err(Into::into);
         }
     }
@@ -535,7 +632,7 @@ where
     // Give active connection handlers the configured grace period.
     let graceful_result = timeout(config.shutdown_grace_period, async {
         while let Some(completed) = connections.join_next().await {
-            if let Err(error) = check_join(Some(completed))
+            if let Err(error) = check_join(Some(completed), metrics.as_deref())
                 && result.is_ok()
             {
                 result = Err(error);
@@ -555,17 +652,26 @@ where
 
         // Drain the JoinSet so cancellation is fully observed.
         while let Some(completed) = connections.join_next().await {
-            if let Err(join_error) = completed
-                && !join_error.is_cancelled()
-                && result.is_ok()
-            {
-                result = Err(io::Error::other(
-                    "connection task failed during forced shutdown",
-                ));
+            if let Err(join_error) = completed {
+                if join_error.is_panic()
+                    && let Some(m) = &metrics
+                {
+                    m.inc(Field::HandlerPanicsTotal);
+                }
+                if !join_error.is_cancelled() && result.is_ok() {
+                    result = Err(io::Error::other(
+                        "connection task failed during forced shutdown",
+                    ));
+                }
             }
         }
     }
 
+    if result.is_err()
+        && let Some(m) = &metrics
+    {
+        m.phase(Field::Phase, Phase::Failed);
+    }
     info!("TCP listener stopped");
 
     result.map_err(Into::into)
@@ -1325,3 +1431,6 @@ mod security_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod reliability_tests;

@@ -153,8 +153,11 @@ library command parser remains unchanged. See the
 [security contract](SECURITY.md#authorization-and-reply-precedence) for
 exact replies, state transitions and smaller pre-authentication limits,
 and the [metadata contract](SECURITY.md#operational-metadata) for exact
-arrays, sections, selectors and static errors. Metadata is connection-local
-and reports only fixed fields and the configured AOF-enabled bit.
+arrays, sections, selectors and static errors. Metadata is connection-local.
+M7F additionally implements explicit `INFO reliability`
+on the policy-bound runtime path, with the fixed schema in
+[RELIABILITY.md](RELIABILITY.md#metric-schema-and-event-semantics). Legacy
+sections and descriptors retain their original bytes.
 
 Eviction remains planned.
 
@@ -183,8 +186,9 @@ even for signed `i64`. Null and `+OK` take five bytes each, `+PONG` seven,
 and every current static error fits within 46 bytes including framing.
 The longest is `-ERR value is not an integer or out of range\r\n`.
 EXPIRE and TTL arity errors and the clock error also fit that budget.
-The maximum encoded INFO reply is 73 bytes, CONFIG GET 30 bytes and
+The maximum encoded legacy INFO reply is 73 bytes, CONFIG GET 30 bytes and
 COMMAND 638 bytes (three array levels and at most 14 elements per array).
+The explicit M7F reliability bulk has a hard 8192-byte response limit.
 All metadata errors fit the existing 46-byte static error budget.
 All mutation replies therefore fit independently of the stored data.
 Configuration validation has no codec override to reconcile with these

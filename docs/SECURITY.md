@@ -506,8 +506,9 @@ prevents any buffered login. Fragmentation does not change these rules.
 INFO, COMMAND and CONFIG GET require an authorized socket. Use
 ASCII-insensitive whole-token comparisons for the listed keywords and
 selectors. No patterns, dynamic registry, environment enumeration or
-storage query. Responses use only constants and the validated backend
-selection. Unsupported forms return `-ERR unsupported command` and allow
+storage query. Legacy responses use only constants and the validated backend
+selection. The explicit M7F reliability selector reads fixed aggregate runtime
+observations. Unsupported forms return `-ERR unsupported command` and allow
 the next frame, except for the explicit arity errors below.
 
 | Request | Exact RESP2 result |
@@ -515,6 +516,7 @@ the next frame, except for the explicit arity errors below.
 | `INFO server` | One bulk containing `# Server\r\nserver_name:ferrite-kv\r\n` |
 | `INFO persistence` | One bulk containing `# Persistence\r\naof_enabled:0\r\n`, with `1` instead of `0` when AOF is enabled |
 | `INFO` | One bulk containing the server block, one additional CRLF, then the persistence block |
+| `INFO reliability` | One bulk with the 73 fixed fields of schema version 1 when a runtime metrics instance is present |
 | `INFO` with more than one argument | `-ERR wrong number of arguments for INFO` |
 | `CONFIG GET save` | Two bulks in order, `save` and the zero-length bulk (no snapshots) |
 | `CONFIG GET appendonly` | Two bulks in order, `appendonly` and `no` in memory or `yes` for all three AOF policies |
@@ -555,16 +557,20 @@ is a minimum. The syntax limits above and in the
 | ttl | 2 | readonly | 1 | 1 | 1 |
 
 Including framing, COMMAND occupies 638 bytes, at most three array
-levels and 14 elements in any array. INFO occupies at most 73 bytes,
+levels and 14 elements in any array. Legacy INFO occupies at most 73 bytes,
 CONFIG GET at most 30. All new line replies fit the existing 46-byte
 static error budget. Use the existing transactional encoder, with
 2 MiB, 1024 elements per array and eight levels as hard defaults.
 No unbounded output based on client input.
 
-M7A separately proposes an additional authorized INFO selector under the
-[reliability contract](RELIABILITY.md#exposure-and-operator-boundary). The
-accepted metadata replies above remain the current implementation contract
-pending independent architecture and implementation review.
+M7F implements the explicit selector under the
+[reliability contract](RELIABILITY.md#exposure-and-operator-boundary), with
+independent engineering review completed. The authorized connection gate applies before
+collection, including when the owner FIFO or storage locks are busy. Collection
+uses aggregate fixed labels, no storage/clock/FIFO or file access and a hard
+8192-byte response budget. Legacy entry points without runtime observations
+continue to reject this selector. Recoverable formatting failure returns
+`-ERR reliability metrics unavailable\r\n`.
 
 ### Execution and lifecycle
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::command::execute_persistent;
 use crate::{
     persistence::owner::{
         Durability::{Always, Everysec, Never},
@@ -162,6 +163,7 @@ async fn reserved_permit_cannot_cross_cutoff_and_lost_reply_sender_is_fatal() {
         command: set("late"),
         reply: oneshot::channel().0,
         _permit: permit,
+        enqueued: Instant::now(),
     }));
     assert_eq!(queue.slots.available_permits(), CAPACITY);
     assert!(queue.lock().pending.is_empty());
@@ -847,7 +849,7 @@ async fn denied_frames_do_not_observe_owner_clock_or_change_persistent_bytes() {
         assert_eq!(queue.slots.available_permits(), CAPACITY - 1);
         let result = execute_persistent(request.command, &mut owner).unwrap();
         assert_eq!(result, Response::simple_string("OK"));
-        request.reply.send(result).unwrap();
+        request.reply.send((result, false)).unwrap();
         drop(request._permit);
         assert_eq!(queue.slots.available_permits(), CAPACITY);
         let next = std::fs::read(&aof_path).unwrap();
@@ -1713,4 +1715,270 @@ fn late_owner_completion_cannot_erase_expired_watchdog_or_drain_deadline() {
         });
         assert_eq!(child.finish(false).unwrap().code(), Some(1));
     }
+}
+
+#[tokio::test]
+async fn m7f_full_fifo_scrape_abandonment_and_healthy_drain() {
+    use crate::{
+        config::SecurityPolicy,
+        metrics::Field::*,
+        persistence::{Format, ReplayOptions},
+        server::listener::BoundListener,
+        storage::{MemoryPolicy, ShardCount, StorageLimits},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+    let tmp = Arc::new(Temp::new());
+    let settings = PersistenceConfig {
+        directory: tmp.0.clone(),
+        mode: Initialize,
+        policy: Never,
+        format: Format::V1,
+        memory: MemoryPolicy::default(),
+    };
+    let queue = Queue::observed(&settings).unwrap();
+    let m = queue.metrics.as_ref().unwrap().clone();
+    let (ready, receive) = oneshot::channel();
+    let (paused, entered) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        tokio::task::spawn_blocking(move || {
+            let observer = queue.clone();
+            queue.supervise_open(
+                || {
+                    let file = FileOwner::open_with_metrics(
+                        &settings.directory,
+                        Initialize,
+                        Never,
+                        ReplayOptions {
+                            format: Format::V1,
+                            limits: StorageLimits {
+                                max_entries: 1,
+                                ..Default::default()
+                            },
+                            shards: ShardCount::default(),
+                            policy: settings.memory,
+                        },
+                        SystemClock,
+                        Some(Box::new(move || observer.progress())),
+                        queue.metrics.clone(),
+                    )?;
+                    before_append(move || {
+                        paused.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    });
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, receive).await.unwrap().unwrap();
+    let first = start(&queue, set("first"));
+    timeout(WAIT, entered).await.unwrap().unwrap();
+    drop(first);
+    let result = start(&queue, Command::Get("k".into()));
+    for _ in 0..13 {
+        drop(start(&queue, set("last")));
+    }
+    drop(start(
+        &queue,
+        Command::Set {
+            key: "other".into(),
+            value: "rejected".into(),
+        },
+    ));
+    drop(start(&queue, set("not-handed-off")));
+    assert_eq!(m.get(QueueExecuting), 1);
+    assert_eq!(m.get(QueuePending), 15);
+    assert_eq!(m.get(QueueHandoffTotal), 16);
+    assert_eq!(m.get(OrdinaryStartedTotal), 17);
+    let log = std::fs::read(tmp.0.join("data.aof")).unwrap();
+    let marker = std::fs::read(tmp.0.join("data.meta")).unwrap();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+    let listener = BoundListener::bind(config, SecurityPolicy::default())
+        .await
+        .unwrap();
+    let address = listener.test_endpoint();
+    let server = tokio::spawn(listener.run_persistent(queue.clone()));
+    timeout(WAIT, async {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        // The queue mutex itself is also held by a separate fixture thread.
+        // Collection must not touch it or the exhausted FIFO semaphore.
+        let (locked, observed) = oneshot::channel();
+        let (unlock, unlocked) = mpsc::sync_channel(1);
+        let holder = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = queue.lock();
+                locked.send(()).unwrap();
+                unlocked.recv_timeout(WAIT).unwrap();
+            })
+        };
+        observed.await.unwrap();
+        client
+            .write_all(b"*2\r\n$4\r\nINFO\r\n$11\r\nreliability\r\n*1\r\n$4\r\nQUIT\r\n")
+            .await
+            .unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        unlock.send(()).unwrap();
+        holder.await.unwrap();
+        let body = String::from_utf8(wire).unwrap();
+        for expected in [
+            "queue_pending:15\r\n",
+            "queue_executing:1\r\n",
+            "queue_handoff_total:16\r\n",
+            "queue_turn_completed_total:0\r\n",
+            "aof_appended_sequence:0\r\n",
+            "ordinary_started_total:17\r\n",
+        ] {
+            assert!(body.contains(expected), "{expected}");
+        }
+        assert!(body.ends_with("\r\n+OK\r\n"));
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(tmp.0.join("data.aof")).unwrap(), log);
+    assert_eq!(std::fs::read(tmp.0.join("data.meta")).unwrap(), marker);
+    queue.drain();
+    release.send(()).unwrap();
+    assert_eq!(
+        timeout(WAIT, result).await.unwrap(),
+        Some(Response::bulk("first"))
+    );
+    timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    assert_eq!(m.get(QueuePending), 0);
+    assert_eq!(m.get(QueueExecuting), 0);
+    assert_eq!(m.get(QueueTurnCompletedTotal), 16);
+    assert_eq!(m.get(QueueReplyLostTotal), 15);
+    assert_eq!(m.get(QueueDiscardedTotal), 0);
+    assert_eq!(m.get(OrdinaryResultsTotal), 1);
+    assert_eq!(m.get(AofAppendedSequence), 14);
+    assert_eq!(m.get(AofAppliedSequence), 14);
+    assert_eq!(m.get(AofDirtyRecords), 14);
+    assert_eq!(m.get(StorageEntryRejectedTotal), 1);
+    assert_eq!(m.get(OrdinaryRejectedTotal), 0);
+    assert_eq!(m.get(OwnerPhase), MetricPhase::Stopped as u64);
+    assert_eq!(m.get(OwnerFailuresTotal), 0);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+}
+
+#[tokio::test]
+async fn m7f_fatal_disposal_and_pre_handoff_cancellation() {
+    use crate::{
+        metrics::Field::*,
+        persistence::{Format, owner::Durability},
+    };
+    let queue = Queue::with_metrics(Some(Arc::new(Metrics::persistent(
+        Format::V1,
+        Durability::Never,
+    ))))
+    .unwrap();
+    let m = queue.metrics.as_ref().unwrap();
+    assert!(queue.publish());
+    let all = queue
+        .slots
+        .clone()
+        .try_acquire_many_owned(CAPACITY as u32)
+        .unwrap();
+    drop(start(&queue, set("cancelled")));
+    drop(all);
+    assert_eq!(m.get(QueueHandoffTotal), 0);
+    let first = start(&queue, set("one"));
+    let second = start(&queue, set("two"));
+    assert_eq!(m.get(QueuePending), 2);
+    queue.stop(true);
+    queue.stop(true);
+    assert_eq!(timeout(WAIT, first).await.unwrap(), None);
+    assert_eq!(timeout(WAIT, second).await.unwrap(), None);
+    assert_eq!(m.get(QueueHandoffTotal), 2);
+    assert_eq!(m.get(QueueDiscardedTotal), 2);
+    assert_eq!(m.get(QueuePending), 0);
+    assert_eq!(m.get(OrdinaryStartedTotal), 3);
+    assert_eq!(m.get(OrdinaryResultsTotal), 0);
+    assert_eq!(m.get(OwnerFailuresTotal), 1);
+    assert_eq!(m.get(OwnerPhase), MetricPhase::Failed as u64);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+}
+
+#[tokio::test]
+async fn m7f_supervised_owner_barrier_failure_discards_unstarted_turns() {
+    use crate::{
+        metrics::Field::*,
+        persistence::{Format, ReplayOptions},
+        storage::{MemoryPolicy, ShardCount, StorageLimits},
+    };
+    let tmp = Temp::new();
+    let m = Arc::new(Metrics::persistent(Format::V1, Always));
+    let queue = Queue::with_metrics(Some(m.clone())).unwrap();
+    let (ready, receive) = oneshot::channel();
+    let (paused, entered) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    let file = FileOwner::open_with_metrics(
+                        &tmp.0,
+                        Initialize,
+                        Always,
+                        ReplayOptions {
+                            format: Format::V1,
+                            limits: StorageLimits::default(),
+                            shards: ShardCount::default(),
+                            policy: MemoryPolicy::default(),
+                        },
+                        SystemClock,
+                        None,
+                        queue.metrics.clone(),
+                    )?;
+                    before_append(move || {
+                        paused.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                        fail_next_sync();
+                    });
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, receive).await.unwrap().unwrap();
+    let first = start(&queue, set("candidate"));
+    timeout(WAIT, entered).await.unwrap().unwrap();
+    let second = start(&queue, set("must-not-append"));
+    release.send(()).unwrap();
+    assert_eq!(timeout(WAIT, first).await.unwrap(), None);
+    assert_eq!(timeout(WAIT, second).await.unwrap(), None);
+    assert!(timeout(WAIT, owner).await.unwrap().unwrap().is_err());
+    assert_eq!(m.get(OwnerFailuresTotal), 1);
+    assert_eq!(m.get(OwnerPhase), MetricPhase::Failed as u64);
+    assert_eq!(m.get(Field::Phase), MetricPhase::Failed as u64);
+    assert_eq!(m.get(QueueHandoffTotal), 2);
+    assert_eq!(m.get(QueueTurnCompletedTotal), 0);
+    assert_eq!(m.get(QueueDiscardedTotal), 1);
+    assert_eq!(m.get(QueueExecuting), 0);
+    assert_eq!(m.get(QueuePending), 0);
+    assert_eq!(m.get(AofAppendedSequence), 1);
+    assert_eq!(m.get(AofAppliedSequence), 1);
+    assert_eq!(m.get(AofSynchronizedSequence), 0);
+    assert_eq!(m.get(AofBarrierFailuresTotal), 1);
+    assert_eq!(m.get(OrdinaryResultsTotal), 0);
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    let mut reopened = tmp.open(Reopen, Never).unwrap();
+    assert_eq!(
+        reopened.get(b"k").unwrap().unwrap(),
+        b"candidate".as_slice()
+    );
+    reopened.close().unwrap();
 }

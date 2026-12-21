@@ -47,6 +47,23 @@ test oracles and metric semantics, and defines the outstanding investigations.
    regression evidence for any correction. Bounded unsuccessful reproduction
    remains an explicitly open observation requiring independent disposition.
 
+### M7F accept observation clarification
+
+M7F review explicitly approved the existing Tokio `poll_accept` result as the
+observation boundary. A successful result represents an application-observed,
+registered socket before FerriteKV endpoint and socket setup. It starts one
+active lifetime and ultimately one close reason. Every returned error counts
+once as an accept error, including readiness and registration failures. Tokio
+can consume readiness retries internally and can fail registration after a
+successful OS accept. The interface therefore describes application-observed
+results and admitted lifetimes. Underlying OS accept syscall statistics are
+outside this schema. This clarification preserves the M7E accept error policy
+and the fixed 73 fields, with no raw socket or dependency change.
+
+Connection permit waits use the first Pending acquisition poll per admission
+attempt. Cooperative scheduling may contribute to that observation; the
+counter does not establish exact semaphore exhaustion.
+
 ## Alternatives considered
 
 | Choice | Benefits | Costs and disposition |

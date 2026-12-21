@@ -9,7 +9,9 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::command::{self, Command};
 use crate::config::{SecurityPolicy, ServerConfig};
+use crate::metrics::{ConnectionLifetime, Field};
 use crate::protocol::{Decoder, Encoder, Response};
+use Field::*;
 
 use super::authentication::{Gate, Session};
 use crate::storage::Store;
@@ -77,7 +79,16 @@ pub(crate) async fn handle(
     if !loopback_endpoint(stream.local_addr()) {
         return;
     }
-    serve_connection(stream, config, database, shutdown, policy, accepted_at).await;
+    serve_connection(
+        stream,
+        config,
+        database,
+        shutdown,
+        policy,
+        accepted_at,
+        None,
+    )
+    .await;
 }
 
 fn loopback_endpoint(local: std::io::Result<std::net::SocketAddr>) -> bool {
@@ -85,6 +96,7 @@ fn loopback_endpoint(local: std::io::Result<std::net::SocketAddr>) -> bool {
 }
 
 /// Only the internally bound listener supplies an expected external endpoint.
+#[cfg(test)]
 pub(super) async fn handle_bound(
     stream: TcpStream,
     config: &ServerConfig,
@@ -94,12 +106,52 @@ pub(super) async fn handle_bound(
     accepted_at: Instant,
     endpoint: std::net::SocketAddr,
 ) {
+    let lifetime = ConnectionLifetime::new(None);
+    handle_bound_observed(
+        stream,
+        config,
+        database,
+        shutdown,
+        policy,
+        accepted_at,
+        (endpoint, &lifetime),
+    )
+    .await;
+}
+
+pub(super) async fn handle_bound_observed(
+    stream: TcpStream,
+    config: &ServerConfig,
+    database: Database<'_>,
+    shutdown: watch::Receiver<bool>,
+    policy: &SecurityPolicy,
+    accepted_at: Instant,
+    observation: (std::net::SocketAddr, &ConnectionLifetime),
+) {
+    let (endpoint, lifetime) = observation;
+    if stopping(&shutdown) {
+        lifetime.reason(CloseShutdownTotal);
+        drop(stream);
+        return;
+    }
     if !stream.local_addr().is_ok_and(|actual| actual == endpoint)
         || policy.validate_endpoint_mode(endpoint).is_err()
     {
+        lifetime.reason(CloseSetupTotal);
+        drop(stream);
         return;
     }
-    serve_connection(stream, config, database, shutdown, policy, accepted_at).await;
+    let reason = serve_connection(
+        stream,
+        config,
+        database,
+        shutdown,
+        policy,
+        accepted_at,
+        Some(lifetime),
+    )
+    .await;
+    lifetime.reason(reason);
 }
 
 async fn serve_connection(
@@ -109,29 +161,53 @@ async fn serve_connection(
     shutdown: watch::Receiver<bool>,
     policy: &SecurityPolicy,
     accepted_at: Instant,
-) {
+    lifetime: Option<&ConnectionLifetime>,
+) -> Field {
     // Poll shutdown first on every wake, including a contended store lock.
     // A handed-off persistent turn survives cancellation of this handler.
     let mut signal = shutdown.clone();
     tokio::select! {
         biased;
 
-        _ = signal.wait_for(|stop| *stop) => {}
-        _ = serve(stream, config, database, &shutdown, Session::new(policy, accepted_at)) => {}
+        _ = signal.wait_for(|stop| *stop) => CloseShutdownTotal,
+        reason = serve_observed(stream, config, database, &shutdown, Session::new(policy, accepted_at), lifetime) => reason,
     }
+}
+
+fn cutoff(shutdown: &watch::Receiver<bool>, session: &Session<'_>) -> Option<Field> {
+    if stopping(shutdown) {
+        Some(CloseShutdownTotal)
+    } else if session.expired() {
+        Some(CloseLoginTimeoutTotal)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+async fn serve(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    config: &ServerConfig,
+    database: Database<'_>,
+    shutdown: &watch::Receiver<bool>,
+    session: Session<'_>,
+) {
+    let _ = serve_observed(stream, config, database, shutdown, session, None).await;
 }
 
 fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
 
-async fn serve(
+async fn serve_observed(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     config: &ServerConfig,
     database: Database<'_>,
     shutdown: &watch::Receiver<bool>,
     mut session: Session<'_>,
-) {
+    lifetime: Option<&ConnectionLifetime>,
+) -> Field {
+    let metrics = lifetime.and_then(ConnectionLifetime::metrics);
     let aof_enabled = match database {
         Database::Memory(_) => false,
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -149,8 +225,8 @@ async fn serve(
 
     loop {
         // The outer select observes shutdown during I/O and scheduler yields.
-        if stopping(shutdown) || session.expired() {
-            return;
+        if let Some(reason) = cutoff(shutdown, &session) {
+            return reason;
         }
 
         let (response, terminal, login) = match decoder.decode(&mut input) {
@@ -158,10 +234,13 @@ async fn serve(
                 // Reads occur only for an incomplete front frame, so any bytes
                 // beyond a completed frame came from the most recent read.
                 first_byte_at = (!input.is_empty()).then_some(last_read_at);
-                if stopping(shutdown) || session.expired() {
-                    return;
+                if let Some(m) = metrics {
+                    m.inc(FramesDecodedTotal);
                 }
-                match session.classify(request) {
+                if let Some(reason) = cutoff(shutdown, &session) {
+                    return reason;
+                }
+                match session.classify(request, metrics) {
                     Gate::Local {
                         response,
                         terminal,
@@ -169,50 +248,78 @@ async fn serve(
                     } => (response, terminal, login),
                     Gate::Authorized(request) => {
                         let response = if let Some(response) =
-                            command::metadata::reply(&request, aof_enabled)
+                            command::metadata::reply_observed(&request, aof_enabled, metrics)
                         {
                             response
                         } else {
                             match Command::parse(request) {
-                                Ok(_) if stopping(shutdown) => return,
+                                Ok(_) if stopping(shutdown) => return CloseShutdownTotal,
                                 Ok(command) => match database {
                                     Database::Memory(store) => {
-                                        command::execute(command, store).await
+                                        if let Some(m) = metrics {
+                                            m.inc(OrdinaryStartedTotal);
+                                        }
+                                        let (response, rejected) =
+                                            command::execute_result(command, store).await;
+                                        if let Some(m) = metrics {
+                                            m.inc(OrdinaryResultsTotal);
+                                            if rejected {
+                                                m.inc(OrdinaryRejectedTotal);
+                                            }
+                                        }
+                                        response
                                     }
                                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                     Database::Persistent(queue) => {
                                         let Some(response) = queue.execute(command).await else {
-                                            return;
+                                            return if stopping(shutdown) {
+                                                CloseShutdownTotal
+                                            } else {
+                                                CloseOwnerTotal
+                                            };
                                         };
                                         response
                                     }
                                 },
-                                Err(error) => Response::error(error.message()),
+                                Err(error) => {
+                                    if let Some(m) = metrics {
+                                        m.inc(CommandErrorsTotal);
+                                    }
+                                    Response::error(error.message())
+                                }
                             }
                         };
-                        (response, false, false)
+                        (response, None, false)
                     }
                 }
             }
             Ok(None) if input.len() < max_frame_bytes => {
-                let (started_at, limit) = match first_byte_at {
-                    Some(started_at) => (started_at, config.frame_assembly_timeout),
-                    None => (Instant::now(), config.idle_timeout),
+                let (started_at, limit, close) = match first_byte_at {
+                    Some(started_at) => (
+                        started_at,
+                        config.frame_assembly_timeout,
+                        CloseFrameTimeoutTotal,
+                    ),
+                    None => (Instant::now(), config.idle_timeout, CloseIdleTimeoutTotal),
                 };
                 let remaining = session.remaining(limit.saturating_sub(started_at.elapsed()));
                 if remaining.is_zero() {
-                    return;
+                    return cutoff(shutdown, &session).unwrap_or(close);
                 }
-
                 let read_limit = (max_frame_bytes - input.len()).min(read_chunk.len());
-                let Ok(Ok(n)) =
-                    timeout(remaining, stream.read(&mut read_chunk[..read_limit])).await
-                else {
-                    return;
-                };
+                let result = timeout(remaining, stream.read(&mut read_chunk[..read_limit])).await;
                 last_read_at = Instant::now();
-                if n == 0 || last_read_at.duration_since(started_at) >= limit || session.expired() {
-                    return;
+                if let Some(reason) = cutoff(shutdown, &session) {
+                    return reason;
+                }
+                let n = match result {
+                    Ok(Ok(0)) => return CloseEofTotal,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => return CloseIoErrorTotal,
+                    Err(_) => return close,
+                };
+                if last_read_at.duration_since(started_at) >= limit {
+                    return close;
                 }
                 first_byte_at.get_or_insert(last_read_at);
 
@@ -231,22 +338,34 @@ async fn serve(
                 input.extend_from_slice(&read_chunk[..n]);
                 continue;
             }
-            Ok(None) | Err(_) => (Response::error("ERR protocol error"), true, false),
+            Ok(None) | Err(_) => {
+                if let Some(m) = metrics {
+                    m.inc(ProtocolErrorsTotal);
+                }
+                (
+                    Response::error("ERR protocol error"),
+                    Some(CloseProtocolTotal),
+                    false,
+                )
+            }
         };
 
-        if stopping(shutdown) || session.expired() {
-            return;
+        if let (Some(reason), Some(lifetime)) = (terminal, lifetime) {
+            lifetime.reason(reason);
+        }
+        if let Some(reason) = cutoff(shutdown, &session) {
+            return reason;
         }
         output.clear();
         if encoder.encode(&response, &mut output).is_err() {
-            return;
+            return CloseEncodeTotal;
         }
         drop(response);
 
         let write_start = Instant::now();
         let write_limit = session.remaining(config.response_write_timeout);
         if write_limit.is_zero() || stopping(shutdown) {
-            return;
+            return cutoff(shutdown, &session).unwrap_or(CloseWriteTimeoutTotal);
         }
         #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
         if let Some(partial) = crate::persistence::owner::tests::crash_response_checkpoint() {
@@ -261,21 +380,43 @@ async fn serve(
         }
         let written = tokio::select! {
             biased;
-
-            _ = sleep(write_limit) => false,
-            result = stream.write_all(&output) => result.is_ok(),
+            _ = sleep(write_limit) => Err(CloseWriteTimeoutTotal),
+            result = stream.write_all(&output) => result.map_err(|_| CloseIoErrorTotal),
         };
-        if !written
-            || terminal
-            || stopping(shutdown)
-            || session.expired()
-            || write_start.elapsed() >= write_limit
+        let write_end = Instant::now();
+        let elapsed = write_end.duration_since(write_start);
+        let cutoff = if stopping(shutdown) {
+            Some(CloseShutdownTotal)
+        } else if session.expired_at(write_end) {
+            Some(CloseLoginTimeoutTotal)
+        } else {
+            None
+        };
+        // Successful write statistics include terminal replies, even if the
+        // shutdown watch was set during the synchronous completion poll.
+        if written.is_ok()
+            && elapsed < write_limit
+            && !session.expired_at(write_end)
+            && let Some(m) = metrics
         {
-            return;
+            m.inc(ResponsesWrittenTotal);
+            m.duration(ResponseWriteUsTotal, elapsed);
+        }
+        if let Some(reason) = cutoff {
+            return reason;
+        }
+        if let Err(reason) = written {
+            return reason;
+        }
+        if elapsed >= write_limit {
+            return CloseWriteTimeoutTotal;
+        }
+        if let Some(reason) = terminal {
+            return reason;
         }
 
         if login {
-            session.complete_login();
+            session.complete_login(metrics);
             // The decoder returned exactly one frame and is reset. Retain
             // buffered suffix bytes and their original first-byte timestamp.
             decoder = Decoder::default();

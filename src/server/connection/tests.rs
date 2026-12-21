@@ -582,3 +582,313 @@ async fn login_retires_auth_timer_but_coalesced_partial_frame_has_absolute_deadl
     assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
     assert_eq!(store.dbsize().await, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn m7f_transport_close_reasons_and_partial_write() {
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let metrics = store.metrics.as_ref().unwrap();
+    let open = SecurityPolicy::default();
+    let required = SecurityPolicy::synthetic();
+    let config = ServerConfig {
+        idle_timeout: Duration::from_secs(1),
+        frame_assembly_timeout: Duration::from_secs(1),
+        response_write_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    for (bytes, reason, policy) in [
+        (&b""[..], CloseIdleTimeoutTotal, &open),
+        (&PING[..PING.len() - 1], CloseFrameTimeoutTotal, &open),
+        (b"*x\r\n".as_slice(), CloseProtocolTotal, &open),
+        (QUIT, CloseWriteTimeoutTotal, &open),
+    ] {
+        // A one-byte response buffer forces a partial write on terminal
+        // QUIT. Protocol errors use enough capacity to finish their reply.
+        let capacity = if reason == CloseWriteTimeoutTotal {
+            1
+        } else {
+            256
+        };
+        let (mut client, socket) = duplex(capacity);
+        let (_stop, shutdown) = watch::channel(false);
+        let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+        let mut handler = pin!(serve_observed(
+            socket,
+            &config,
+            Database::Memory(&store),
+            &shutdown,
+            Session::new(policy, Instant::now()),
+            Some(&lifetime)
+        ));
+        if !bytes.is_empty() {
+            // The full QUIT request cannot fit in the one-byte duplex buffer
+            // unless the reader is concurrently polled.
+            let sender = async {
+                client.write_all(bytes).await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(sender);
+            let result = tokio::select! { reason = &mut handler => reason, () = &mut sender => unreachable!() };
+            assert_eq!(result, reason);
+        } else {
+            assert_eq!(handler.await, reason);
+        }
+        lifetime.reason(reason);
+    }
+    let (mut client, socket) = duplex(256);
+    let (_stop, shutdown) = watch::channel(false);
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    let accepted = Instant::now() - Duration::from_secs(14);
+    // Pending login deadline and idle deadline tie; login must win.
+    let reason = serve_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        &shutdown,
+        Session::new(&required, accepted),
+        Some(&lifetime),
+    )
+    .await;
+    assert_eq!(reason, CloseLoginTimeoutTotal);
+    lifetime.reason(reason);
+    drop(lifetime);
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    let (mut client, socket) = duplex(256);
+    client.write_all(&PING[..PING.len() - 1]).await.unwrap();
+    drop(client);
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    let reason = serve_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        &shutdown,
+        Session::new(&open, Instant::now()),
+        Some(&lifetime),
+    )
+    .await;
+    assert_eq!(reason, CloseEofTotal);
+    lifetime.reason(reason);
+    drop(lifetime);
+    assert_eq!(metrics.get(CloseIdleTimeoutTotal), 1);
+    assert_eq!(metrics.get(CloseFrameTimeoutTotal), 1);
+    assert_eq!(metrics.get(CloseProtocolTotal), 1);
+    assert_eq!(metrics.get(CloseWriteTimeoutTotal), 1);
+    assert_eq!(metrics.get(CloseLoginTimeoutTotal), 1);
+    assert_eq!(metrics.get(CloseEofTotal), 1);
+    assert_eq!(metrics.get(ProtocolErrorsTotal), 1);
+    assert_eq!(metrics.get(FramesDecodedTotal), 1);
+    assert_eq!(metrics.get(ResponsesWrittenTotal), 1);
+    assert_eq!(
+        metrics.get(ConnectionsAcceptedTotal),
+        metrics.get(ConnectionsClosedTotal)
+    );
+}
+
+#[tokio::test]
+async fn m7f_unpolled_cancellation_and_shutdown_win_without_mutation() {
+    let store = Arc::new(Store::new(StorageLimits::default()).unwrap());
+    let metrics = store.metrics.as_ref().unwrap();
+    let (mut client, socket) = pair().await;
+    let (stop, shutdown) = watch::channel(false);
+    let config = ServerConfig::default();
+    let policy = SecurityPolicy::default();
+    let endpoint = socket.local_addr().unwrap();
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    let handler = handle_bound_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        shutdown,
+        &policy,
+        Instant::now(),
+        (endpoint, &lifetime),
+    );
+    // An observed watch cutoff must win even with a ready buffered SET.
+    client.write_all(SET).await.unwrap();
+    stop.send_replace(true);
+    timeout(Duration::from_secs(3), handler).await.unwrap();
+    drop(lifetime);
+    assert_eq!(metrics.get(CloseShutdownTotal), 1);
+    assert_eq!(metrics.get(FramesDecodedTotal), 0);
+    assert_eq!(metrics.get(OrdinaryStartedTotal), 0);
+    assert_eq!(store.dbsize().await, 0);
+    assert_eq!(metrics.get(ConnectionsClosedTotal), 1);
+    // Dropping an unpolled accepted handler also releases the lifetime.
+    let (_client, socket) = pair().await;
+    let (_stop, shutdown) = watch::channel(false);
+    let endpoint = socket.local_addr().unwrap();
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    drop(handle_bound_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        shutdown,
+        &policy,
+        Instant::now(),
+        (endpoint, &lifetime),
+    ));
+    drop(lifetime);
+    assert_eq!(metrics.get(CloseCancelledTotal), 1);
+    assert_eq!(metrics.get(ConnectionsActive), 0);
+    assert_eq!(metrics.get(ConnectionsAcceptedTotal), 2);
+    assert_eq!(metrics.get(ConnectionsClosedTotal), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m7f_slow_and_disconnected_scrapes_use_existing_write_outcomes() {
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let metrics = store.metrics.as_ref().unwrap();
+    let config = ServerConfig {
+        response_write_timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let policy = SecurityPolicy::default();
+    let (_stop, shutdown) = watch::channel(false);
+    let info = b"*2\r\n$4\r\nINFO\r\n$11\r\nreliability\r\n";
+    for disconnect in [false, true] {
+        let (mut client, socket) = duplex(1);
+        let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+        let handler = serve_observed(
+            socket,
+            &config,
+            Database::Memory(&store),
+            &shutdown,
+            Session::new(&policy, Instant::now()),
+            Some(&lifetime),
+        );
+        let exchange = async {
+            client.write_all(info).await.unwrap();
+            // The first byte demonstrates the snapshot already reached the
+            // writer. Keep the remaining write blocked or disconnect here.
+            assert_eq!(client.read_u8().await.unwrap(), b'$');
+            if disconnect {
+                drop(client);
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(handler, exchange);
+        let reason = tokio::select! {
+            reason = &mut handler => reason,
+            () = &mut exchange => handler.await,
+        };
+        let expected = if disconnect {
+            CloseIoErrorTotal
+        } else {
+            CloseWriteTimeoutTotal
+        };
+        assert_eq!(reason, expected);
+        lifetime.reason(reason);
+    }
+    assert_eq!(metrics.get(FramesDecodedTotal), 2);
+    assert_eq!(metrics.get(ResponsesWrittenTotal), 0);
+    assert_eq!(metrics.get(OrdinaryStartedTotal), 0);
+    assert_eq!(metrics.get(CloseIoErrorTotal), 1);
+    assert_eq!(metrics.get(CloseWriteTimeoutTotal), 1);
+    assert_eq!(metrics.get(ResidentEntries), 0);
+}
+
+#[tokio::test]
+async fn m7f_auth_budget_and_encode_close_are_distinct() {
+    let store = Store::new(StorageLimits::default()).unwrap();
+    let metrics = store.metrics.as_ref().unwrap();
+    let config = ServerConfig::default();
+    let (_stop, shutdown) = watch::channel(false);
+    let required = SecurityPolicy::synthetic();
+    let open = SecurityPolicy::default();
+    let (mut client, socket) = pair().await;
+    let endpoint = socket.local_addr().unwrap();
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    let handler = handle_bound_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        shutdown.clone(),
+        &required,
+        Instant::now(),
+        (endpoint, &lifetime),
+    );
+    let exchange = async {
+        client
+            .write_all(
+                &[
+                    auth(),
+                    auth(),
+                    b"*2\r\n$4\r\nAUTH\r\n$0\r\n\r\n".to_vec(),
+                    SET.to_vec(),
+                ]
+                .concat(),
+            )
+            .await
+            .unwrap();
+        expect(&mut client, &[OK, OK, WRONG].concat()).await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(handler, exchange)
+    })
+    .await
+    .unwrap();
+    drop(lifetime);
+    assert_eq!(metrics.get(AuthSuccessTotal), 1);
+    assert_eq!(metrics.get(AuthFailureTotal), 1);
+    assert_eq!(metrics.get(AuthorizationDeniedTotal), 1);
+    assert_eq!(metrics.get(CloseAuthBudgetTotal), 1);
+    assert_eq!(metrics.get(FramesDecodedTotal), 3);
+    assert_eq!(metrics.get(OrdinaryStartedTotal), 0);
+    assert_eq!(metrics.get(ResponsesWrittenTotal), 3);
+    // The public Store API permits a value larger than the transport encoder.
+    store.set(b"k", &vec![0; 2 * 1024 * 1024]).await.unwrap();
+    let (mut client, socket) = pair().await;
+    let endpoint = socket.local_addr().unwrap();
+    let lifetime = ConnectionLifetime::new(Some(metrics.clone()));
+    let handler = handle_bound_observed(
+        socket,
+        &config,
+        Database::Memory(&store),
+        shutdown,
+        &open,
+        Instant::now(),
+        (endpoint, &lifetime),
+    );
+    let exchange = async {
+        client.write_all(b"*1\r\n$4\r\nAUTH\r\n*2\r\n$4\r\nAUTH\r\n$1\r\nx\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n").await.unwrap();
+        expect(&mut client, b"-ERR wrong number of arguments for AUTH\r\n").await;
+        expect(&mut client, b"-ERR AUTH called without a password set\r\n").await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(handler, exchange)
+    })
+    .await
+    .unwrap();
+    drop(lifetime);
+    assert_eq!(metrics.get(AuthSuccessTotal), 1);
+    assert_eq!(metrics.get(AuthFailureTotal), 2);
+    assert_eq!(metrics.get(AuthorizationDeniedTotal), 2);
+    assert_eq!(metrics.get(CloseEncodeTotal), 1);
+    assert_eq!(metrics.get(OrdinaryStartedTotal), 1);
+    assert_eq!(metrics.get(OrdinaryResultsTotal), 1);
+    assert_eq!(metrics.get(ResponsesWrittenTotal), 5);
+    assert_eq!(metrics.get(ConnectionsClosedTotal), 2);
+}
+
+#[tokio::test]
+async fn m7f_legacy_generic_handler_keeps_reliability_selector_unsupported() {
+    let (mut client, socket) = pair().await;
+    let store = Arc::new(Store::new(StorageLimits::default()).unwrap());
+    let (_stop, shutdown) = watch::channel(false);
+    let handler = handle_connection(socket, ServerConfig::default(), store, shutdown);
+    let exchange = async {
+        client
+            .write_all(b"*2\r\n$4\r\nINFO\r\n$11\r\nreliability\r\n*1\r\n$4\r\nQUIT\r\n")
+            .await
+            .unwrap();
+        expect(&mut client, b"-ERR unsupported command\r\n+OK\r\n").await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(handler, exchange)
+    })
+    .await
+    .unwrap();
+}

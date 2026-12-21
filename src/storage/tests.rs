@@ -12,6 +12,7 @@ mod concurrency;
 mod eviction;
 mod expiration;
 mod memory;
+mod reliability;
 mod sharding;
 
 fn store(max_entries: usize, max_payload_bytes: usize) -> Store {

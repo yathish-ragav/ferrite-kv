@@ -331,10 +331,11 @@ The accepted `INFO`, `INFO server`, `INFO persistence`, `COMMAND` and
 `CONFIG GET` reply shapes and bytes remain authoritative
 ([M5 metadata](SECURITY.md#operational-metadata)). The current INFO bit is
 configuration only. [ADR-009](adr/009-reliability-and-observability.md)
-compares logs, explicit INFO, separate sockets and HTTP exporters. Recommend
+compares logs, explicit INFO, separate sockets and HTTP exporters. M7F implements
 one explicit `INFO reliability` selector on the policy-bound executable path,
-ASCII case-insensitive exact token match, returning a single RESP bulk. This
-addition requires independent M7A approval and M7F security/compatibility review.
+ASCII case-insensitive exact token match, returning a single RESP bulk. The
+selector received M7A architectural approval and M7F independent
+security/compatibility review.
 Keep legacy generic entry points loopback-only and their existing replies when
 no runtime metrics instance is present. Every other unsupported selector, glob,
 extra argument and error precedence retains M5 behavior. No dependency on a new
@@ -408,13 +409,13 @@ propagation into the private Exclusive store and pre-bind recovery.
 
 ### Metric schema and event semantics
 
-The proposed schema version is 1. Body begins `# Reliability\r\n`, followed by
+The schema version is 1. Body begins `# Reliability\r\n`, followed by
 fixed fields in the table order as `name:value\r\n`, with no client data. All
 numbers are canonical unsigned decimal. Enum values below are closed ASCII
 strings. A persistence-only value is `na` when AOF is disabled. A not-yet-known
 age/value is `na`. Never report unknown state as zero. Include a fixed field
 for saturation of gauges if wide arithmetic cannot be represented exactly.
-The 73 proposed fields have a maximum name length of 34 bytes. Using a
+The 73 fields have a maximum name length of 34 bytes. Using a
 20-digit value allowance for every field, the body plus framing is at most
 3188 bytes by schema arithmetic. Use the existing 2 MiB encoder, with an
 8192-byte hard budget for this response and at most 32 KiB additional transient
@@ -433,9 +434,9 @@ surviving state. The recovered prefix is a baseline, not a live append.
 | `schema_version`, `backend`, `aof_format`, `aof_policy` | F | `1`, `memory` or `aof`, `na`/`1`/`2`, `na`/`always`/`everysec`/`never`. No configuration paths or host identity. |
 | `phase`, `owner_phase` | G | Service `recovering`, `starting`, `serving`, `draining`, `failed`, `stopped`. Owner `recovering`, `serving`, `draining`, `failed`, `stopped` or `na`. Publish from existing lifecycle transitions, with service serving only after endpoint checks. `stopped` follows healthy completion. `failed` is sticky to exit. Values describe observed lifecycle state. |
 | `uptime_us`, `counter_saturated`, `gauge_saturated` | G | Monotonic elapsed since instance creation. Flags sticky until restart for any counter/gauge saturation. Wide values clamp at `u64::MAX`. |
-| `connections_accepted_total`, `connections_active`, `connections_closed_total` | C/G/C | Count successful accepted sockets before endpoint/socket setup validation. Active counts admitted socket lifetimes, including pending auth and setup until drop. Increment closed exactly once, including setup failure and task cancellation. At quiescence accepted = closed + active (before saturation). Held pre-accept permit isn't active. |
-| `accept_errors_total`, `connection_limit_waits_total`, `handler_panics_total` | C | Accept syscall errors, one per admission attempt found capacity unavailable, and observed handler panic joins. No count per poll or backoff tick. |
-| `close_eof_total`, `close_io_error_total`, `close_idle_timeout_total`, `close_frame_timeout_total`, `close_write_timeout_total`, `close_login_timeout_total`, `close_protocol_total`, `close_auth_budget_total`, `close_quit_total`, `close_shutdown_total`, `close_encode_total`, `close_setup_total`, `close_owner_total`, `close_cancelled_total` | C | Exactly one primary termination reason per accepted socket. EOF includes partial tail. Distinguish transport read/write error, idle, partial frame, write deadline, login deadline, malformed/full incomplete frame, auth cutoff/re-auth failure, QUIT, signal/fatal watch cancellation, encode failure, endpoint/socket setup, queue lost/no response, cancellation or unwind before other reason. An observed watch cutoff wins. Otherwise first terminal reason selected by actual control flow. If terminal error/QUIT reply itself fails, count the write failure/timeout. Corresponding protocol/auth counters still count detection. Login deadline wins a tied timeout before login. |
+| `connections_accepted_total`, `connections_active`, `connections_closed_total` | C/G/C | Count each successful registered socket returned by Tokio `poll_accept` before FerriteKV endpoint/socket setup validation. Active counts these admitted socket lifetimes, including pending auth and setup until drop. Increment closed exactly once, including setup failure and task cancellation. At quiescence accepted = closed + active (before saturation). Held pre-accept permit isn't active. |
+| `accept_errors_total`, `connection_limit_waits_total`, `handler_panics_total` | C | Errors returned by Tokio `poll_accept` (including readiness, accept and registration errors), one per admission attempt whose permit acquisition first returns Pending (including scheduler deferral), and observed handler panic joins. No count per poll or backoff tick. |
+| `close_eof_total`, `close_io_error_total`, `close_idle_timeout_total`, `close_frame_timeout_total`, `close_write_timeout_total`, `close_login_timeout_total`, `close_protocol_total`, `close_auth_budget_total`, `close_quit_total`, `close_shutdown_total`, `close_encode_total`, `close_setup_total`, `close_owner_total`, `close_cancelled_total` | C | Exactly one primary termination reason per accepted socket. EOF includes partial tail. Distinguish transport read/write error, idle, partial frame, write deadline, login deadline, malformed/full incomplete frame, auth cutoff/re-auth failure, QUIT, signal/fatal watch cancellation, encode failure, FerriteKV endpoint/socket setup after a successful `poll_accept`, queue lost/no response, cancellation or unwind before other reason. An observed watch cutoff wins. Otherwise first terminal reason selected by actual control flow. If terminal error/QUIT reply itself fails, count the write failure/timeout. Corresponding protocol/auth counters still count detection. Login deadline wins a tied timeout before login. |
 | `frames_decoded_total`, `protocol_errors_total`, `command_errors_total`, `authorization_denied_total` | C | One per completed syntactic request (including AUTH/INFO/empty array and denied frames), one per terminal malformed or full incomplete frame detected, one per authorized command/metadata validation error, one per invocation of the gate denial path (including failed AUTH and invalid QUIT arity). Separate decode and command errors. No suffix decoding after terminal. |
 | `auth_success_total`, `auth_failure_total` | C | Pending login transition only after complete successful reply before deadline, and failed AUTH decisions (including wrong arity/candidate as defined by gate). Disabled-mode successful ordinary traffic is not login. Use the gate's `denial(..., true)` classification, including invalid AUTH arity in open mode. Disabled-mode AUTH with valid arity and successful reauthentication add neither login nor failure. No credential-length or value observation. |
 | `ordinary_started_total`, `ordinary_results_total`, `ordinary_rejected_total` | C | One per validated ordinary executor/queue invocation (includes PING/ECHO), one per returned ordinary response, one per expected typed backend rejection among results. Cancellation/no owner result contributes no result. Persistent turns completed after client disconnect are counted separately below. No successful-reply inference from these counts. |
@@ -448,6 +449,21 @@ surviving state. The recovered prefix is a baseline, not a live append.
 | `aof_appended_sequence`, `aof_applied_sequence`, `aof_synchronized_sequence`, `aof_dirty_records`, `aof_end_bytes` | G | Last complete accepted append, completed application, covered marker installed after successful barrier, append sequence minus synchronized sequence computed by owner, and accepted end offset (including prologue). Initialize from recovered prefix/marker. No growth from rejected/no-op commands, partial write or floor-only update. `appended` may exceed `applied` and `synchronized` while in flight. |
 | `aof_appends_total`, `aof_barriers_total`, `aof_barrier_failures_total`, `aof_barrier_us_total`, `aof_replayed_records_total` | C | Completed new record append, completed covering AOF/metadata barriers (including initialization/recovery where a covering barrier completes), attempted barrier that fails, summed elapsed duration of successful barriers, and complete records semantically replayed in this startup. A floor-only publication is not a covering barrier. Composite is one append. No replay increment to live eviction/append counters. |
 | `owner_progress_age_us`, `owner_failures_total` | G/C | Elapsed since last completed progress event (zero at creation, `na` if no owner). Idle scheduled wake drives watchdog independently. Age is informational. Derive from existing progress boundary, using monotonic relative time with no future-wake timestamp misinterpretation. Count first fatal owner transition once, including panic/close failure. Watchdog exits may prevent a final snapshot. Supervisor exit status is authoritative. |
+
+The M7F implementation review approved application-observed accept statistics
+at the existing Tokio `poll_accept` boundary. Tokio can consume internal
+readiness retries and can fail registration after a successful OS accept.
+FerriteKV observes only the returned registered socket or returned error,
+without the underlying syscall outcome or error origin. Thus an OS-accepted
+socket whose registration fails contributes one accept error and no admitted
+lifetime. Internally consumed `WouldBlock` retries contribute no accept error.
+The connection identity and exact close-reason accounting apply to these
+application-observed lifetimes. This preserves the reviewed M7E accept policy.
+
+SET preserves the existing physical-residency decision. When an eviction plan
+already has a protected decision time, a replaced target can be classified at
+that time. A SET without such a time does not obtain an expiration observation
+for statistics. Expired removals in replay are excluded from live statistics.
 
 For quiescent persistent fixtures before saturation use the authoritative
 prefix/marker to verify `dirty = appended − synchronized`, `applied = appended`
@@ -702,6 +718,16 @@ verification encountered unresolved readiness failures. Independent
 [CI #73](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50847951463) passed all 452 default Rust tests on a dedicated ext4 fixture
 filesystem. M7E is functionally accepted for R11–R13 on that evidence.
 The local failure observations remain preserved without a proven cause.
+
+## M7F execution status
+
+The [M7F engineering review](milestones/M7F-REVIEW.md) and
+[R14–R16 evidence matrix](milestones/m7f/evidence-matrix.md) record the
+observability implementation, 21 locally verified focused regressions and
+473-test inventory retaining all 452 accepted names.
+Independent engineering review is complete.
+[CI #75](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50896072576) passed all 473 default tests,
+Clippy and release compilation. Integrated M7 acceptance remains pending.
 
 ## Integrated matrix and regression ownership
 

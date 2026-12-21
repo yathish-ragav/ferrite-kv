@@ -479,7 +479,11 @@ pub(super) fn random_id() -> Result<[u8; 16]> {
     Ok(database_id)
 }
 
-pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
+pub(super) fn initialize_observed(
+    dir: &Directory,
+    aof: &mut File,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Result<Metadata> {
     let prologue = Prologue {
         database_id: random_id()?,
     };
@@ -488,6 +492,7 @@ pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
     dir.progress();
     #[cfg(test)]
     readiness::start(StartupStage::PrologueSync);
+    let observation = super::BarrierObservation::new(metrics);
     point(Stage::PrologueSync)?;
     aof.sync_all()?;
     #[cfg(test)]
@@ -501,6 +506,7 @@ pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
     readiness::end(StartupStage::PrologueDirectorySync);
     let metadata = Metadata::initial_versioned(dir.format, prologue);
     dir.publish(None, metadata)?;
+    observation.success();
     Ok(metadata)
 }
 

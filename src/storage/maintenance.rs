@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::{Accounting, ShardState, Store};
+use crate::metrics::Field;
 
 pub(super) const SHARDS_PER_CYCLE: usize = 8;
 pub(super) const CANDIDATES_PER_SHARD: usize = 4;
@@ -56,8 +57,15 @@ impl ExpirationMaintenance<'_> {
             let mut next = *usage;
             let (inspected, removed) = shard.sweep(&mut next, now, CANDIDATES_PER_SHARD);
             *usage = next;
+            self.store.publish_accounting(next);
+            if let Some(m) = &self.store.metrics {
+                m.add(Field::ExpiredRemovedTotal, removed as u128);
+            }
             work.inspected += inspected;
             work.removed += removed;
+        }
+        if let Some(m) = &self.store.metrics {
+            m.maintenance(work.inspected, work.removed);
         }
         work
     }

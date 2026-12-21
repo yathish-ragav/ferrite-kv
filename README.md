@@ -94,6 +94,7 @@ a response in progress can be truncated.
 | `AUTH password` | Authenticate this connection with the configured credential; required mode only |
 | `QUIT` | Reply OK and close this connection |
 | `INFO [server\|persistence]` | Fixed server and AOF configuration sections |
+| `INFO reliability` | Fixed aggregate runtime diagnostics, schema version 1 (M7F, independently verified) |
 | `CONFIG GET save\|appendonly` | Fixed configuration value as a two-bulk array |
 | `COMMAND` | Array of the 14 supported command descriptors |
 

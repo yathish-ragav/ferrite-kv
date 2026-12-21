@@ -110,8 +110,14 @@ async fn run_server() -> Result<(), FerriteError> {
 
     let (shutdown, receiver) = watch::channel(false);
     let maintenance = maintain(Arc::clone(&store), receiver.clone());
-    let server = socket.run_memory_supervised(store, shutdown.clone());
-    supervise(signal, server, maintenance, shutdown).await
+    let server = socket.run_memory_supervised(store.clone(), shutdown.clone());
+    let result = supervise_observed(signal, server, maintenance, shutdown, Some(&store)).await;
+    if result.is_ok() {
+        store.reliability_stopped();
+    } else {
+        store.reliability_failed();
+    }
+    result
 }
 
 // A blocking credential load cannot be cancelled by dropping its waiter.
@@ -164,11 +170,22 @@ async fn preflight<T: Send + 'static>(
     }
 }
 
+#[cfg(test)]
 async fn supervise(
     signal: impl Future<Output = &'static str>,
     server: impl Future<Output = Result<(), FerriteError>>,
     maintenance: impl Future<Output = ()>,
     shutdown: watch::Sender<bool>,
+) -> Result<(), FerriteError> {
+    supervise_observed(signal, server, maintenance, shutdown, None).await
+}
+
+async fn supervise_observed(
+    signal: impl Future<Output = &'static str>,
+    server: impl Future<Output = Result<(), FerriteError>>,
+    maintenance: impl Future<Output = ()>,
+    shutdown: watch::Sender<bool>,
+    store: Option<&Store>,
 ) -> Result<(), FerriteError> {
     tokio::pin!(server);
     // Only the listener survives selection. Drop the pinned maintenance
@@ -189,11 +206,13 @@ async fn supervise(
                 None
             }
             result = &mut server => {
+                if result.is_err() && let Some(store) = store { store.reliability_failed(); }
                 shutdown.send_replace(true);
                 return result;
             }
             result = &mut maintenance => {
                 let failed = result.is_err() || !*shutdown.borrow();
+                if failed && let Some(store) = store { store.reliability_failed(); }
                 shutdown.send_replace(true);
                 failed.then(|| io::Error::other("expiration maintenance failed"))
             }
@@ -218,6 +237,7 @@ async fn maintain(store: Arc<Store>, shutdown: watch::Receiver<bool>) {
         driver.cycle();
         let now = Instant::now();
         if warning_due(last_warning, now) && driver.take_clock_failure() {
+            store.reliability_clock_report();
             warn!("expiration clock unavailable since previous check");
             last_warning = Some(now);
         }

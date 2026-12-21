@@ -8,17 +8,29 @@ const PERSISTENT: &str = "# Persistence\r\naof_enabled:1\r\n";
 
 /// Recognize metadata only after authorization. All replies are constructed
 /// from constants and the selected backend, never from client argument bytes.
+#[cfg(test)]
 pub(crate) fn reply(request: &Request, aof_enabled: bool) -> Option<Response> {
+    reply_observed(request, aof_enabled, None)
+}
+
+pub(crate) fn reply_observed(
+    request: &Request,
+    aof_enabled: bool,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Option<Response> {
     let args = request.args();
     let name = args.first()?;
     let unsupported = || Response::error("ERR unsupported command");
-    if name.eq_ignore_ascii_case(b"INFO") {
+    let response = if name.eq_ignore_ascii_case(b"INFO") {
         let persistence = if aof_enabled { PERSISTENT } else { MEMORY };
         Some(match &args[1..] {
             [] => Response::bulk(format!("{SERVER}\r\n{persistence}")),
             [section] if section.eq_ignore_ascii_case(b"server") => Response::bulk(SERVER),
             [section] if section.eq_ignore_ascii_case(b"persistence") => {
                 Response::bulk(persistence)
+            }
+            [section] if section.eq_ignore_ascii_case(b"reliability") && metrics.is_some() => {
+                return metrics.map(crate::metrics::Metrics::reply);
             }
             [_] => unsupported(),
             _ => Response::error("ERR wrong number of arguments for INFO"),
@@ -50,7 +62,13 @@ pub(crate) fn reply(request: &Request, aof_enabled: bool) -> Option<Response> {
         })
     } else {
         None
+    };
+    if matches!(&response, Some(Response::Error(_)))
+        && let Some(m) = metrics
+    {
+        m.inc(crate::metrics::Field::CommandErrorsTotal);
     }
+    response
 }
 
 fn descriptors() -> Response {

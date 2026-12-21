@@ -13,8 +13,11 @@ mod tests;
 #[cfg(test)]
 pub(crate) use executor::EXECUTOR_CALLS;
 pub use executor::execute;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 pub(crate) use executor::execute_persistent;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use executor::execute_persistent_result;
+pub(crate) use executor::execute_result;
 
 /// Parsed commands. Multi-key arguments retain their order and duplicates.
 #[derive(PartialEq, Eq)]

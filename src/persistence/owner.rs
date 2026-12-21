@@ -6,12 +6,14 @@ use super::{
     CodecError, Format, MAX_BULK, MAX_RECORD_BYTES, Metadata, Prefix, RecordHeader, ReplayError,
     ReplayOptions, format, replay,
 };
+use crate::metrics::{Field, Metrics};
 use crate::storage::{
     Clock, ExpireError, MemoryPolicy, ShardCount, StorageError, StorageLimits, SystemClock, Ttl,
     exclusive::{Exclusive, PrepareError, Prepared, composite::PreparedComposite},
 };
 use bytes::Bytes;
 use files::Directory;
+use std::sync::Arc;
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
@@ -188,6 +190,39 @@ fn write_progress(writer: &mut impl Write, mut bytes: &[u8], progress: impl Fn()
     Ok(())
 }
 
+struct BarrierObservation<'a> {
+    metrics: Option<&'a Metrics>,
+    started: Option<Instant>,
+}
+impl<'a> BarrierObservation<'a> {
+    fn new(metrics: Option<&'a Metrics>) -> Self {
+        Self {
+            metrics,
+            started: Some(Instant::now()),
+        }
+    }
+    fn success(mut self) {
+        let started = self.started.take().expect("one barrier completion");
+        if let Some(m) = self.metrics {
+            m.inc(Field::AofBarriersTotal);
+            m.duration(Field::AofBarrierUsTotal, started.elapsed());
+        }
+    }
+}
+impl Drop for BarrierObservation<'_> {
+    fn drop(&mut self) {
+        if self.started.is_some()
+            && let Some(m) = self.metrics
+        {
+            m.inc(Field::AofBarrierFailuresTotal);
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<BarrierObservation<'_>>() + std::mem::size_of::<Arc<Metrics>>() <= 32
+);
+
 struct Journal {
     aof: File,
     dir: Directory,
@@ -196,6 +231,7 @@ struct Journal {
     policy: Durability,
     due: Option<Instant>,
     buffer: Vec<u8>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl Journal {
@@ -223,6 +259,24 @@ impl Journal {
     }
 
     fn barrier(&mut self, floor: u64) -> Result<()> {
+        let metrics = self.metrics.clone();
+        let observation = BarrierObservation::new(metrics.as_deref());
+        self.barrier_inner(floor)?;
+        if let Some(m) = &metrics {
+            m.set(
+                Field::AofSynchronizedSequence,
+                self.installed.synchronized_sequence,
+            );
+            m.set(
+                Field::AofDirtyRecords,
+                self.accepted.sequence - self.installed.synchronized_sequence,
+            );
+        }
+        observation.success();
+        Ok(())
+    }
+
+    fn barrier_inner(&mut self, floor: u64) -> Result<()> {
         self.check()?;
         let p = self.accepted;
         if p.sequence < self.installed.synchronized_sequence
@@ -326,9 +380,21 @@ impl Journal {
             end_offset,
             checksum,
         };
+        if let Some(m) = &self.metrics {
+            m.set(Field::AofAppendedSequence, sequence);
+            m.set(Field::AofEndBytes, end_offset);
+            m.set(
+                Field::AofDirtyRecords,
+                sequence - self.installed.synchronized_sequence,
+            );
+            m.inc(Field::AofAppendsTotal);
+        }
         let completed = monotonic();
         point(Stage::Apply)?;
         let result = apply();
+        if let Some(m) = &self.metrics {
+            m.set(Field::AofAppliedSequence, sequence);
+        }
         point(Stage::Applied)?;
         self.dir.progress();
         self.dir.check_aof(&self.aof, end_offset)?;
@@ -433,6 +499,18 @@ impl FileOwner {
         clock: impl Clock + 'static,
         progress: Option<Progress>,
     ) -> Result<Self> {
+        Self::open_with_metrics(path, mode, policy, options, clock, progress, None)
+    }
+
+    pub(super) fn open_with_metrics(
+        path: &Path,
+        mode: OpenMode,
+        policy: Durability,
+        options: ReplayOptions,
+        clock: impl Clock + 'static,
+        progress: Option<Progress>,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Result<Self> {
         if options.format == Format::V1 && options.policy.evicts() {
             return Err(Error::Rejected(Rejection::Arguments));
         }
@@ -451,23 +529,35 @@ impl FileOwner {
         let meta = if create {
             #[cfg(test)]
             readiness::start(StartupStage::Initialization);
-            let metadata = files::initialize(&dir, &mut aof)?;
+            let metadata = files::initialize_observed(&dir, &mut aof, metrics.as_deref())?;
             #[cfg(test)]
             readiness::end(StartupStage::Initialization);
             metadata
         } else {
             dir.read_meta()?
         };
-        Self::recover(dir, aof, meta, policy, options, clock)
+        Self::recover_with_metrics(dir, aof, meta, policy, options, clock, metrics)
     }
 
     fn recover(
+        dir: Directory,
+        aof: File,
+        installed: Metadata,
+        policy: Durability,
+        options: ReplayOptions,
+        clock: impl Clock + 'static,
+    ) -> Result<Self> {
+        Self::recover_with_metrics(dir, aof, installed, policy, options, clock, None)
+    }
+
+    fn recover_with_metrics(
         dir: Directory,
         mut aof: File,
         installed: Metadata,
         policy: Durability,
         options: ReplayOptions,
         clock: impl Clock + 'static,
+        metrics: Option<Arc<Metrics>>,
     ) -> Result<Self> {
         #[cfg(test)]
         readiness::start(StartupStage::Replay);
@@ -484,19 +574,20 @@ impl FileOwner {
             file: &mut aof,
             cancelled: false,
         };
-        let result = replay::replay_versioned(
+        let result = replay::replay_versioned_observed(
             &mut reader,
             extent,
             &installed.encode_versioned(options.format)?,
             options,
             clock,
+            metrics.as_deref(),
         );
         if reader.cancelled {
             nix::unistd::close(aof)?;
             dir.close()?;
             return Err(Error::Stopped);
         }
-        let (store, accepted) = result?;
+        let (mut store, accepted) = result?;
         #[cfg(test)]
         readiness::end(StartupStage::Replay);
         if dir.progress() {
@@ -531,11 +622,19 @@ impl FileOwner {
             policy,
             due: None,
             buffer,
+            metrics: metrics.clone(),
         };
         // All policies require a clean recovery barrier, even on an empty pair.
         #[cfg(test)]
         readiness::start(StartupStage::RecoveryBarrier);
         journal.barrier(store.floor())?;
+        if let Some(m) = metrics {
+            m.set(Field::AofAppendedSequence, accepted.sequence);
+            m.set(Field::AofAppliedSequence, accepted.sequence);
+            m.set(Field::AofEndBytes, accepted.end_offset);
+            store.attach_metrics(m.clone());
+            m.recovered();
+        }
         #[cfg(test)]
         readiness::end(StartupStage::RecoveryComplete);
         Ok(Self {
@@ -597,6 +696,11 @@ impl FileOwner {
             self.journal.barrier(self.store.floor())?;
         }
         let result = op(self);
+        if let (Err(Error::Rejected(Rejection::Storage(error))), Some(m)) =
+            (&result, &self.journal.metrics)
+        {
+            m.storage_rejection(*error);
+        }
         if result.is_ok() || matches!(result, Err(Error::Rejected(_))) {
             self.journal.publish_floor(self.store.floor())?;
             point(Stage::Release)?;
