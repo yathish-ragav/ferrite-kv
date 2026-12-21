@@ -63,12 +63,12 @@ gaps at their original boundary, reusing current tests and interfaces.
 | Boundary | Implemented mechanism and existing evidence | Remaining M7 work |
 | --- | --- | --- |
 | RESP2 | [Decoder](../src/protocol/decoder.rs) retains cursor/state for incomplete frames, checks header, bulk, argument and total frame limits, resets after exactly one frame. [Encoder](../src/protocol/encoder.rs) validates lines and nested arrays and appends transactionally. Inline tests cover binary bytes, every boundary of one request, invalid lengths/terminators and response limits. [TCP tests](../tests/tcp_connection.rs) cover maximum frames, malformed suffix, partial reads/writes and backpressure. | Generated adversarial streams and mixed fragmentation schedules with independent oracles, long fragmented headers and repeated incomplete calls, resource and corpus bounds, reproducible fuzzing and coverage review. |
-| Listener and session | [Listener](../src/server/listener.rs) acquires a permit before accept, uses JoinSet, checks the endpoint, backs off accept errors and closes listener before draining tasks. [Connection](../src/server/connection.rs) owns its buffers, checks a biased shutdown watch, yields every 32 responses and separates idle, assembly and write deadlines. [Authentication](../src/server/authentication.rs) enforces pending limits and deadlines, login after complete write, and static replies. Tests verify interrupted login, permit reuse and shutdown precedence. | Distinguish exit reasons and resource release, supervise essential failures, classify repeated accept failure and preserve cancellation with observability at all return sites. Current handler return is `()`, and many unrelated exits are silent. JoinSet is polled when acquiring a permit but not while the listener waits in `accept`, so an idle listener can delay observation of a completed/panicked handler. |
+| Listener and session | [Listener](../src/server/listener.rs) acquires a permit before accept, uses JoinSet, checks the endpoint, backs off accept errors and closes listener before draining tasks. [Connection](../src/server/connection.rs) owns its buffers, checks a biased shutdown watch, yields every 32 responses and separates idle, assembly and write deadlines. [Authentication](../src/server/authentication.rs) enforces pending limits and deadlines, login after complete write, and static replies. Tests verify interrupted login, permit reuse and shutdown precedence. | M7E polls completed joins during capacity acquisition, accept and backoff, and propagates exceptional joins as service failures. Ordinary handler return is `()`, with connection-local I/O and protocol failures. M7F retains the separate exit-reason and metrics work. |
 | Commands and shared storage | [Command executor](../src/command/executor.rs), [Store](../src/storage/mod.rs), [adversarial tests](../src/storage/tests/adversarial.rs) and [concurrency checker](../src/storage/tests/concurrency/checker.rs) exercise typed validation, shard-order locking, accounting admission recheck, cancellation, atomic multi-key operations and binary ownership. [ADR-001](adr/001-command-boundaries.md), [ADR-002](adr/002-binary-ownership.md), [ADR-003](adr/003-shared-storage.md), [ADR-004](adr/004-command-atomicity.md) and [ADR-005](adr/005-storage-admission.md) constrain changes. | Verify faults and metrics at the actual transition, including cancellation after preparation and after commit, with no additional store query or lock order. |
 | Expiration | [Clock](../src/storage/clock.rs) and [maintenance](../src/storage/maintenance.rs) implement a protected floor, unavailable-clock behavior, strict expiry comparison and bounded try-lock work (up to eight shards, four candidates each). Rejected attempts already count toward work. [Expiration tests](../src/storage/tests/expiration.rs) and [adversarial expiry](../src/storage/tests/adversarial/expiration.rs) cover equality, rollback, missing time, contention and index/accounting. | Convey coalesced clock failures and completed maintenance work. Verify no new clock reads, no stale-index removals or metrics-driven reclamation. Bounded visits provide no unconditional reclamation-latency guarantee. |
 | Eviction | [Eviction planner](../src/storage/eviction.rs), [composite plan](../src/storage/exclusive/composite.rs), [eviction tests](../src/storage/tests/eviction.rs) and [model](../src/storage/exclusive/tests/model.rs) verify bounded local sampled LRU, preflight capacity, atomic accounting and explicit durable victims. Wide accounting uses `P + 256R`, with legacy limits retained. | Track committed live removals separately from expired cleanup and rejected pressure. Exercise faults around composite application and observe without consuming sampling draws, changing recency, or publishing partial state. |
 | AOF and recovery | [Owner](../src/persistence/owner.rs), [file operations](../src/persistence/owner/files.rs), [repair](../src/persistence/owner/repair.rs), [codec](../src/persistence/format.rs) and [replay](../src/storage/exclusive/recovery.rs) implement formats 1 and 2, protected floor, checked prefix, explicit repair, scratch reservation, full append/application ordering and checked close. [Owner tests](../src/persistence/owner/tests.rs), [memory cases](../src/persistence/owner/tests/memory.rs), [repair cases](../src/persistence/owner/tests/repair.rs) and [process checks](../src/persistence/owner/tests/crash.rs) exercise write, metadata, repair and crash faults. | Broaden integrated boundary coverage only where missing. Preserve distinction between accepted, applied, synchronized, released and delivered. Investigate retained Busy and WouldBlock independently. |
-| Supervision | [Runtime queue](../src/persistence/runtime.rs) owns FIFO permits through completion/disposal, coordinates cutoff and stop, schedules due barrier and maintenance ahead of new turns and supervises a scoped blocking owner. [Persistent server](../src/server/persistent.rs) binds after one-shot recovery and preflight. [Runtime tests](../src/persistence/runtime/tests.rs) cover reserved permits, abandoned work, sender loss, panic, stalled recovery/drain and final sync failure. [Executable](../src/main.rs) registers signals before startup and supervises in-memory maintenance. | Persistent and memory lifecycle verification, owner-health diagnostics independent of socket replies, and failure classification for essential-task exits. `main::supervise` currently does not signal shutdown if the maintenance future returns unexpectedly. It then awaits the listener. Verify and correct that branch. Listener join failures are logged, and repeated accept errors currently back off indefinitely. Define operational failure policy below. |
+| Supervision | [Runtime queue](../src/persistence/runtime.rs) owns FIFO permits through completion/disposal, coordinates cutoff and stop, schedules due barrier and maintenance ahead of new turns and supervises a scoped blocking owner. [Persistent server](../src/server/persistent.rs) binds after one-shot recovery and preflight. [Runtime tests](../src/persistence/runtime/tests.rs) cover reserved permits, abandoned work, sender loss, panic, stalled recovery/drain and final sync failure. [Executable](../src/main.rs) registers signals before startup and supervises in-memory maintenance. | M7E signals shared shutdown on unexpected maintenance or listener failure, retains blocking preflight ownership, and stops listener admission on exceptional joins or exhausted accept-error budget. The existing independent owner watchdog and FIFO remain authoritative. Owner-health diagnostics and metrics remain separately gated. |
 | Security/metadata | [Metadata](../src/command/metadata.rs) serves fixed INFO/COMMAND/CONFIG GET only after the single per-socket gate. [Authentication/runtime tests](../tests/server_runtime/authentication.rs) cover both entry paths, no pre-auth executor/FIFO effects, endpoints, exact metadata and secret redaction. | An authorized, fixed-cardinality process snapshot is missing. Add one explicitly reviewed selector. Verify zero storage/FIFO/clock effects, unchanged existing replies, bounded output, failure isolation and privacy. |
 | Test infrastructure | [CI](../.github/workflows/ci.yml) creates a disposable ext4 mount and runs the full locked suite normally in parallel. [Executable harness](../tests/server_runtime.rs) sanitizes overrides and redirects logs. The crash harness uses a UnixStream for stdout with a five-second read timeout and a 16-line cap. M6F added seven ownership lifecycle regressions. | Crash readiness and checkpoint currently share human-formatted output. Capture exact phase, child state, deadline and output budget failures separately. Use deterministic handshake, absolute deadlines, isolated artifacts and checked cleanup. Normal concurrent failures remain failures. |
 
@@ -266,7 +266,7 @@ and shutdown state rather than introduce a second coordinator.
 | Healthy persistent drain | Start the existing absolute 10 s drain bound once. Close insertion under the same mutex as handoff, keep queued and executing obligations in FIFO order and due barriers, skip new maintenance, finish checked close (including everysec final barrier) and join owner before reporting success. Client delivery is independent. No new owner after parent cancellation. |
 | Fatal persistent stop | Owner error, unwind, lost sender or failure of owner supervision closes insertion, signals sockets, discards queued unstarted turns and disposes the exclusive owner under existing lock lifetime rules. Error/exit status must indicate failure. A blocked syscall can outlive cooperation. The progress watchdog or drain expiry terminates process with status 1. Preserve both 10 s bounds, progress only on completed stages and late-completion check even if monitor is delayed. |
 | Unexpected memory service failure | An essential listener or maintenance failure must notify the other and active sessions, return an error and omit successful shutdown completion. In particular, an unexpectedly completed maintenance future must signal stop before waiting for listener cleanup. Treat an unexpected handler panic in the shared-storage path as a server failure. Ordinary network and validation errors remain per-connection. Do not silently continue after an invariant panic in shared storage. |
-| Listener errors | Retain bounded existing backoff for transient accept errors (including interrupted/resource-pressure errors). Count and rate-limit diagnostics. Classify known permanent listener invalidity (e.g. invalid descriptor or non-listening socket) as fatal. Fail closed on unexpected semaphore closure and join invariant failure. Review exact platform error classification in M7E with injected errors. Preserve backoff and recovery for known transient pressure. For unclassified consecutive errors propose a budget of 10 at the existing 100 ms backoff, reset on successful accept. On exhaustion signal stop and return failure. This finite diagnostic threshold is a proposed policy choice requiring review, balancing uncontrolled degradation and avoidable exit during an unfamiliar transient error. Do not use it to retry startup, mutations or owner failures. |
+| Listener errors | Retain bounded existing backoff for transient accept errors (including interrupted/resource-pressure errors). Rate-limit retry diagnostics. Classify known permanent listener invalidity as immediately fatal. Fail closed on unexpected semaphore closure and join invariant failure. Use a budget of ten unclassified accept errors at the existing 100 ms backoff, reset on successful accept. Known transient errors consume none of that budget. On exhaustion signal stop and return failure. See the platform policy below. Do not use it to retry startup, mutations or owner failures. |
 | Shutdown during preflight | Preserve early signal priority. Credential loading runs on the blocking pool. Bounded bytes, regular-file checks and O_NONBLOCK do not bound regular-file or directory syscall latency. Dropping the async waiter leaves blocking work running and runtime shutdown can wait indefinitely. On a signal during loading, retain join responsibility and deny all publication. Allow up to the existing shutdown grace duration (default 10 s) to finish and dispose the read-only loader. On expiry terminate with status 1 before runtime teardown, with no store, owner or listener created. Test a gated loader that returns before the deadline and a stalled subprocess at expiry. A loader stalled without a signal leaves service unready. Operators require an external startup deadline and process supervision. |
 
 Poll completed handler joins even while waiting on accept. Use the existing
@@ -278,6 +278,38 @@ queue drain with an overall nonzero service exit. An actual owner failure
 uses the fatal-disposal path. Preserve failure cause while observing owner
 close/join errors. For generic legacy handlers with no stop sender, bound
 cancellation through the existing task set and propagate listener failure.
+
+### M7E listener error policy
+
+The locked Tokio 1.54.1 `TcpListener::poll_accept` checks reactor readiness,
+calls Mio 1.2.5 accept, and registers the accepted stream. On GNU/Linux Mio
+calls `accept4` with fixed `SOCK_NONBLOCK | SOCK_CLOEXEC` and its own
+address buffer. `WouldBlock` is ordinarily consumed by Tokio's readiness
+loop. Errors returned by registration also reach the same policy.
+
+- GNU/Linux `EBADF`, `ENOTSOCK` and `EINVAL` are fatal. The fixed
+  arguments and TCP listener ownership eliminate request-dependent invalid
+  accept arguments. Invalid registration is an essential runtime failure.
+- Retry interruption, aborted connections, descriptor/buffer/memory pressure,
+  firewall rejection of a connection and the pending TCP/IP errors listed in
+  [accept(2)](https://man7.org/linux/man-pages/man2/accept.2.html). In particular,
+  Linux can return `EOPNOTSUPP` from a pending network error, so it is retryable.
+- Mio's Windows path delegates to the standard library's listener accept.
+  Winsock invalid descriptor, non-listening or invalid socket/type errors
+  (10009, 10022, 10038, 10045) are fatal, and descriptor/buffer pressure
+  (10024, 10055) is retryable. See [Winsock accept](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-accept).
+  Portable error kinds cover invalid input, interruption, connection errors
+  and recognized resource/network pressure. Other errors use the finite budget.
+  Native Windows and other Unix runtime verification remains outstanding.
+- Back off 100 ms after each retried error. Unclassified errors increment a
+  counter, known transient errors leave it unchanged, and any successful
+  accept resets it before per-stream checks. The tenth unclassified error
+  is fatal without another backoff. Retry warnings are limited to one per
+  second. Poll shutdown and completed handler joins throughout the backoff.
+- Once a socket is accepted, endpoint mismatch and TCP_NODELAY failure
+  remain connection-local. Unexpected task cancellation or panic during
+  admission or graceful joining is fatal. Cancellation initiated by the
+  listener's own forced shutdown is expected.
 
 Owner health derives from phase, actual progress and the watchdog. PING,
 ECHO and connection metadata can be answered locally and cannot certify owner
@@ -648,6 +680,28 @@ remains outside the deterministic checkpoint pending approval.
 Coverage-guided execution requires separate tooling approval and remains
 outstanding. M7C integrated acceptance remains pending independent review,
 coverage-guided evidence and revision-specific green CI.
+
+## M7D execution status
+
+M7D received independent engineering acceptance at
+`b72171fa029ba342223c8cb7c19cbb272bd97964` with 438 default Rust tests,
+294 verified process-crash scenarios and
+[CI #72](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50812672151)
+completed successfully on that revision. The [M7D review record](milestones/M7D-REVIEW.md)
+preserves the fault matrix and historical first failures. Its private accepted
+evidence is retained at `m7d-verification.b72171f/` under the Ferrite evidence
+directory. M7E received separate authorization. Coverage-guided M7C acceptance
+remains outstanding for integrated M7.
+
+## M7E execution status
+
+The [M7E review record](milestones/M7E-REVIEW.md) and
+[R11–R13 evidence matrix](milestones/m7e/evidence-matrix.md) describe the
+runtime changes and locally verified coverage. Local consolidated
+verification encountered unresolved readiness failures. Independent
+[CI #73](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50847951463) passed all 452 default Rust tests on a dedicated ext4 fixture
+filesystem. M7E is functionally accepted for R11–R13 on that evidence.
+The local failure observations remain preserved without a proven cause.
 
 ## Integrated matrix and regression ownership
 

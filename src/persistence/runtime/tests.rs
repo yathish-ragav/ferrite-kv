@@ -1515,3 +1515,202 @@ async fn m7d_partial_composite_failure_discards_followers() {
         db.close().unwrap();
     }
 }
+
+#[tokio::test]
+async fn recovery_cutoff_prevents_publication_and_reopens_exact_state() {
+    use crate::persistence::owner::tests::before_sync;
+    let tmp = Arc::new(Temp::new());
+    let mut initial = tmp.open(Initialize, Always).unwrap();
+    initial.set(b"k", b"before").unwrap();
+    initial.close().unwrap();
+    let queue = Queue::new().unwrap();
+    let (ready, mut receive) = oneshot::channel();
+    let (entered, paused) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    before_sync(move || {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    });
+                    tmp.open(Reopen, Everysec)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, paused).await.unwrap().unwrap();
+    assert!(matches!(
+        receive.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    queue.drain();
+    assert!(queue.execute(set("forbidden")).await.is_none());
+    release.send(()).unwrap();
+    assert!(timeout(WAIT, receive).await.unwrap().is_err());
+    timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    let mut reopened = tmp.open(Reopen, Never).unwrap();
+    assert_eq!(reopened.status().unwrap().0.sequence, 1);
+    assert_eq!(reopened.dbsize().unwrap(), 1);
+    assert_eq!(
+        reopened.get(b"k").unwrap().as_deref(),
+        Some(b"before".as_slice())
+    );
+    reopened.close().unwrap();
+}
+
+#[tokio::test]
+async fn unexpected_fifo_semaphore_closure_fails_service() {
+    let queue = Queue::new().unwrap();
+    assert!(queue.publish());
+    queue.slots.close();
+    assert_eq!(queue.execute(set("forbidden")).await, None);
+    assert!(*queue.shutdown().borrow());
+    assert!(queue.lock().phase == Phase::Failed);
+    assert!(queue.lock().pending.is_empty());
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+}
+
+#[tokio::test]
+async fn listener_failure_stops_sessions_but_drains_healthy_owner() {
+    use crate::{
+        config::SecurityPolicy,
+        server::{
+            connection::{Database, handle},
+            listener,
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let tmp = Arc::new(Temp::new());
+    let queue = Queue::new().unwrap();
+    let (ready, receive) = oneshot::channel();
+    let (entered, paused) = oneshot::channel();
+    let (release, resume) = mpsc::sync_channel(1);
+    let owner = {
+        let queue = queue.clone();
+        let tmp = tmp.clone();
+        tokio::task::spawn_blocking(move || {
+            queue.supervise_open(
+                || {
+                    let file = tmp.open(Initialize, Everysec)?;
+                    before_append(move || {
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    });
+                    Ok(file)
+                },
+                ready,
+            )
+        })
+    };
+    timeout(WAIT, receive).await.unwrap().unwrap();
+    drop(start(&queue, set("first")));
+    timeout(WAIT, paused).await.unwrap().unwrap();
+    drop(start(&queue, set("last")));
+    assert_eq!(queue.lock().pending.len(), 1);
+    assert_eq!(queue.slots.available_permits(), CAPACITY - 2);
+
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let config = ServerConfig {
+        bind_addr: address,
+        ..ServerConfig::default()
+    };
+    let handler_config = config.clone();
+    let handler_queue = queue.clone();
+    let (fail, mut failed) = oneshot::channel();
+    let server = listener::accept_loop(
+        socket,
+        config,
+        queue.shutdown(),
+        address,
+        Some(|| queue.drain()),
+        |listener, cx| {
+            if Pin::new(&mut failed).poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
+                    nix::errno::Errno::EBADF as i32,
+                )));
+            }
+            listener.poll_accept(cx)
+        },
+        move |stream, _, accepted_at| {
+            let queue = handler_queue.clone();
+            let config = handler_config.clone();
+            async move {
+                handle(
+                    stream,
+                    &config,
+                    Database::Persistent(&queue),
+                    queue.shutdown(),
+                    &SecurityPolicy::default(),
+                    accepted_at,
+                )
+                .await;
+            }
+        },
+    );
+    let client = async {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+        let mut pong = [0; 7];
+        client.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"+PONG\r\n");
+        fail.send(()).unwrap();
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(server, client) })
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert!(*queue.shutdown().borrow());
+    assert!(queue.lock().phase == Phase::Draining);
+    assert_eq!(queue.lock().pending.len(), 1);
+    assert_eq!(queue.execute(set("forbidden")).await, None);
+    release.send(()).unwrap();
+    timeout(WAIT, owner).await.unwrap().unwrap().unwrap();
+    assert_eq!(queue.slots.available_permits(), CAPACITY);
+    assert_eq!(tmp.metadata().synchronized_sequence, 2);
+    let mut reopened = tmp.open(Reopen, Never).unwrap();
+    assert_eq!(reopened.status().unwrap().0.sequence, 2);
+    assert_eq!(reopened.dbsize().unwrap(), 1);
+    assert_eq!(
+        reopened.get(b"k").unwrap().as_deref(),
+        Some(b"last".as_slice())
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn late_owner_completion_cannot_erase_expired_watchdog_or_drain_deadline() {
+    const CHILD: &str = "FERRITE_TEST_LATE_PROGRESS_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let queue = Queue::new().unwrap();
+        assert!(queue.publish());
+        if mode == "drain" {
+            queue.drain();
+            queue.lock().drain_by = Some(Instant::now());
+        } else {
+            queue.lock().progress = Instant::now() - WATCHDOG;
+        }
+        // No monitor is running. The completion path itself must terminate
+        // at the expired deadline before it can publish renewed progress.
+        queue.progress();
+        panic!("late owner completion escaped watchdog");
+    }
+    let tmp = Temp::new();
+    for mode in ["progress", "drain"] {
+        let mut child = Process::launch(&tmp, mode, |command| {
+            command.env(CHILD, mode);
+        });
+        assert_eq!(child.finish(false).unwrap().code(), Some(1));
+    }
+}

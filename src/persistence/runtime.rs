@@ -128,7 +128,15 @@ impl Queue {
             }
             _ => {}
         }
-        let permit = self.slots.clone().acquire_owned().await.ok()?;
+        let permit = match self.slots.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                if self.lock().phase == Phase::Serving {
+                    self.stop(true);
+                }
+                return None;
+            }
+        };
         let (reply, receive) = oneshot::channel();
         if !self.handoff(Request {
             command,
@@ -285,8 +293,10 @@ impl Queue {
         open: impl FnOnce() -> Result<FileOwner, Error>,
         ready: oneshot::Sender<()>,
     ) -> Result<(), Error> {
-        if self.lock().phase == Phase::Draining {
-            return Ok(());
+        match self.lock().phase {
+            Phase::Draining => return Ok(()),
+            Phase::Failed => return Err(Error::Stopped),
+            _ => {}
         }
         let mut owner = match open() {
             Err(Error::Stopped) if self.lock().phase == Phase::Draining => return Ok(()),
@@ -311,6 +321,9 @@ impl Queue {
             readiness::leave();
             self.drive(&mut owner)?;
         }
+        if self.lock().phase == Phase::Failed {
+            return Err(Error::Stopped);
+        }
         guard.0 = None;
         #[cfg(test)]
         if let Some(trace) = self.readiness.get() {
@@ -324,7 +337,11 @@ impl Queue {
         {
             trace.end(readiness::Stage::OwnerClose);
         }
-        result
+        result?;
+        if self.lock().phase == Phase::Failed {
+            return Err(Error::Stopped);
+        }
+        Ok(())
     }
 
     fn watch(&self) {
@@ -408,6 +425,9 @@ impl Queue {
             self.watch();
             worker.join().map_err(|_| Error::Stopped)?
         });
+        if result.is_err() {
+            self.stop(true);
+        }
         #[cfg(test)]
         if let Some(trace) = self.readiness.get() {
             trace.supervisor(if result.is_ok() { 2 } else { 3 });

@@ -71,7 +71,10 @@ listening socket before draining active connection handlers. After the
 configured grace period, it requests cancellation of remaining handlers
 and waits for their tasks to exit. Cancellation depends on cooperative
 asynchronous handlers yielding to Tokio. A blocking handler can delay
-shutdown indefinitely.
+shutdown indefinitely. Essential handler or listener failure stops admission
+and active sessions. Healthy persistent owners finish their handed-off turns
+under the accepted drain bound even when the service exits unsuccessfully.
+An actual owner failure uses fatal disposal.
 
 ### Library commands and storage
 
@@ -285,9 +288,12 @@ presence of a password in a client tool.
    (one line). Never include underlying path, OS error detail, bytes,
    lengths or environment values. Preserve existing static errors for
    unrelated invalid settings. Register shutdown signals before recovery.
-   If stopped, do not progress to serving. A cancelled loader has only
-   read access and cannot start an owner or listener. Blocking kernel
-   calls may delay exit.
+   An observed signal prevents serving. The read-only loader cannot construct
+   a store, start an owner or bind a listener. The executable retains its
+   blocking join for the current shutdown grace duration (default 10 s) and
+   disposes its result before returning. If the deadline expires, terminate
+   with status 1 before runtime teardown. Without a signal a stalled loader
+   leaves service unready, requiring external startup supervision.
 
 #### Provisioning and operation
 

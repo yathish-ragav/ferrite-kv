@@ -235,8 +235,17 @@ The independent M7D sequencing decision authorizes R8–R10 implementation
 from the accepted 430-test deterministic M7C checkpoint at
 `21b36df1dcd7a752878af7116843afb5450caa92` (green CI #71). The outstanding
 M7C coverage-guided acceptance gate is deferred in sequence and remains
-required for integrated M7 acceptance. M7D review does not close R7 or
-authorize M7E. See the [M7D review record](milestones/M7D-REVIEW.md).
+required for integrated M7 acceptance. M7D received independent acceptance
+at `b72171fa029ba342223c8cb7c19cbb272bd97964` with 438 default tests,
+294 verified process-crash scenarios and
+[CI #72](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50812672151)
+completed successfully. See the [M7D review record](milestones/M7D-REVIEW.md).
+M7E received independent functional acceptance for R11–R13 after
+[CI #73](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50847951463) passed all 452 default Rust tests, including the retained
+M7D crash matrix. Local readiness failures remain preserved and their exact
+cause is unresolved. Independent-host verification is the acceptance basis,
+not local host qualification. See the [M7E review record](milestones/M7E-REVIEW.md).
+M7F requires separate authorization.
 
 #### Deterministic M7 acceptance matrix
 

@@ -220,3 +220,234 @@ fn clock_diagnostics_are_rate_limited_by_monotonic_time() {
     ));
     assert!(warning_due(Some(start), start + Duration::from_secs(60)));
 }
+
+#[tokio::test]
+async fn unexpected_maintenance_exit_or_panic_stops_bound_listener_and_sessions() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+    for panics in [false, true] {
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let socket = ferrite_kv::server::listener::bind(&config).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let (stop, receiver) = watch::channel(false);
+        let (fail, failed) = oneshot::channel();
+        let store = Arc::new(Store::new(Default::default()).unwrap());
+        let session_shutdown = receiver.clone();
+        let session_config = config.clone();
+        let server = ferrite_kv::server::listener::run(
+            socket,
+            config,
+            receiver.clone(),
+            move |stream, _| {
+                ferrite_kv::server::connection::handle_connection(
+                    stream,
+                    session_config.clone(),
+                    store.clone(),
+                    session_shutdown.clone(),
+                )
+            },
+        );
+        let maintenance = async {
+            failed.await.unwrap();
+            assert!(!panics, "injected maintenance panic");
+        };
+        let client = async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+            let mut pong = [0; 7];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"+PONG\r\n");
+            fail.send(()).unwrap();
+            let mut byte = [0];
+            assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(supervise(pending(), server, maintenance, stop), client)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(FerriteError::Io(_))));
+        assert!(*receiver.borrow());
+        assert!(TcpStream::connect(address).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn preflight_shutdown_retains_loader_until_completion_and_discards_result() {
+    let (entered, started) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    let (signal, stopped) = oneshot::channel();
+    let mut stopped = Box::pin(async { stopped.await.unwrap() });
+    let (disposed, disposal) = oneshot::channel();
+    struct Loaded(Option<oneshot::Sender<()>>);
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            self.0.take().unwrap().send(()).unwrap();
+        }
+    }
+    let mut loading = Box::pin(preflight(
+        move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(Loaded(Some(disposed)))
+        },
+        true,
+        ServerConfig::default().shutdown_grace_period,
+        stopped.as_mut(),
+    ));
+    assert!(poll(loading.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    signal.send("test").unwrap();
+    assert!(poll(loading.as_mut()).is_pending());
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), loading)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(disposal.await.is_ok());
+}
+
+#[tokio::test]
+async fn preflight_shutdown_wins_when_load_finishes_during_poll() {
+    let (signal, stopped) = oneshot::channel();
+    let mut stopped = Box::pin(async { stopped.await.unwrap() });
+    let result = preflight(
+        move || {
+            signal.send("test").unwrap();
+            Ok(42)
+        },
+        false,
+        ServerConfig::default().shutdown_grace_period,
+        stopped.as_mut(),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_none());
+}
+
+#[cfg(unix)]
+#[path = "../tests/support/subprocess_output.rs"]
+mod subprocess_output;
+
+#[cfg(unix)]
+#[test]
+fn stalled_preflight_exits_before_runtime_teardown() {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::{Child, Command, Stdio},
+        time::Instant as HostInstant,
+    };
+    use subprocess_output::Drain;
+    const CHILD: &str = "FERRITE_TEST_PREFLIGHT_STALL_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (entered, started) = oneshot::channel();
+            let (_release, resume) = std::sync::mpsc::channel::<()>();
+            let (signal, stopped) = oneshot::channel();
+            let mut stopped = Box::pin(async { stopped.await.unwrap() });
+            let grace = ServerConfig::default().shutdown_grace_period;
+            let mut loading = Box::pin(preflight(
+                move || {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    Ok(())
+                },
+                true,
+                grace,
+                stopped.as_mut(),
+            ));
+            assert!(poll(loading.as_mut()).is_pending());
+            started.await.unwrap();
+            signal.send("test").unwrap();
+            assert!(poll(loading.as_mut()).is_pending());
+            eprintln!("preflight loader blocked and cutoff observed");
+            tokio::time::advance(grace).await;
+            let result = loading.await;
+            panic!("stalled loader escaped deadline: {result:?}");
+        });
+        unreachable!("preflight returned to runtime teardown");
+    }
+
+    // Reuse the M7B bounded diagnostic drains. Own and reap the child even
+    // when a timeout or assertion interrupts the test.
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if self.0.try_wait().unwrap().is_none() {
+                self.0.kill().unwrap();
+                self.0.wait().unwrap();
+            }
+        }
+    }
+    let (stdout, child_stdout) = UnixStream::pair().unwrap();
+    let (stderr, child_stderr) = UnixStream::pair().unwrap();
+    let mut stdout = Drain::start(stdout);
+    let mut stderr = Drain::start(stderr);
+    let mut child = Reap(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "maintenance_tests::stalled_preflight_exits_before_runtime_teardown",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(child_stdout))
+            .stderr(OwnedFd::from(child_stderr))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = HostInstant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            HostInstant::now() < deadline,
+            "preflight subprocess did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    stdout.finish(deadline).unwrap();
+    stderr.finish(deadline).unwrap();
+    stdout.report("preflight stdout");
+    stderr.report("preflight stderr");
+    assert_eq!(status.code(), Some(1));
+    let capture = stderr.capture.lock().unwrap();
+    assert!(
+        String::from_utf8_lossy(&capture.bytes)
+            .contains("preflight loader blocked and cutoff observed")
+    );
+}
+
+#[tokio::test]
+async fn observed_shutdown_prevents_preflight_submission() {
+    for blocking in [false, true] {
+        let mut signal = Box::pin(std::future::ready("test"));
+        let result = preflight(
+            || -> Result<(), ConfigError> { panic!("loader submitted after cutoff") },
+            blocking,
+            ServerConfig::default().shutdown_grace_period,
+            signal.as_mut(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+    }
+}

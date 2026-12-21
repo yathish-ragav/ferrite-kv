@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use super::connection::{self, Database};
 use crate::config::{ConfigError, SecurityPolicy, ServerConfig};
@@ -87,7 +88,28 @@ impl BoundListener {
         store: Arc<Store>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), FerriteError> {
-        self.run_database(Backend::Memory(store), shutdown).await
+        self.run_database(Backend::Memory(store), shutdown, None::<fn()>)
+            .await
+    }
+
+    /// Serve the executable's shared store and notify maintenance on failure.
+    pub async fn run_memory_supervised(
+        self,
+        store: Arc<Store>,
+        shutdown: watch::Sender<bool>,
+    ) -> Result<(), FerriteError> {
+        self.run_database(
+            Backend::Memory(store),
+            shutdown.subscribe(),
+            Some(|| {
+                shutdown.send_replace(true);
+            }),
+        )
+        .await?;
+        if !*shutdown.borrow() {
+            return Err(io::Error::other("memory listener exited without shutdown").into());
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -96,14 +118,23 @@ impl BoundListener {
         queue: Arc<crate::persistence::runtime::Queue>,
     ) -> Result<(), FerriteError> {
         let shutdown = queue.shutdown();
-        self.run_database(Backend::Persistent(queue), shutdown)
-            .await
+        self.run_database(
+            Backend::Persistent(queue.clone()),
+            shutdown,
+            Some(|| queue.drain()),
+        )
+        .await?;
+        if !*queue.shutdown().borrow() {
+            return Err(io::Error::other("persistent listener exited without shutdown").into());
+        }
+        Ok(())
     }
 
     async fn run_database(
         self,
         backend: Backend,
         shutdown: watch::Receiver<bool>,
+        on_failure: Option<impl FnOnce()>,
     ) -> Result<(), FerriteError> {
         let Self {
             listener,
@@ -131,6 +162,8 @@ impl BoundListener {
             config,
             shutdown,
             endpoint,
+            on_failure,
+            TcpListener::poll_accept,
             move |stream, _, accepted_at| {
                 let backend = backend.clone();
                 let config = handler_config.clone();
@@ -236,14 +269,110 @@ where
     config.validate()?;
     let local_addr = listener.local_addr()?;
     validate_actual(config.bind_addr, local_addr)?;
-    accept_loop(listener, config, shutdown, local_addr, handler).await
+    accept_loop(
+        listener,
+        config,
+        shutdown,
+        local_addr,
+        None::<fn()>,
+        TcpListener::poll_accept,
+        handler,
+    )
+    .await
 }
 
-async fn accept_loop<F, Fut>(
+// The accepted socket is registered with Tokio after Mio's accept syscall.
+// A registration failure is also returned by TcpListener::poll_accept.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    Transient,
+    Permanent,
+    Unclassified,
+}
+
+fn classify_accept(error: &io::Error) -> AcceptFailure {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(raw) = error.raw_os_error() {
+        use nix::errno::Errno::*;
+        match nix::errno::Errno::from_raw(raw) {
+            EBADF | ENOTSOCK | EINVAL => return AcceptFailure::Permanent,
+            EINTR | EAGAIN | ECONNABORTED | EMFILE | ENFILE | ENOBUFS | ENOMEM | ENETDOWN
+            | EPROTO | ENOPROTOOPT | EHOSTDOWN | ENONET | EHOSTUNREACH | EOPNOTSUPP
+            | ENETUNREACH | EPERM => return AcceptFailure::Transient,
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    if let Some(raw) = error.raw_os_error() {
+        match raw {
+            10009 | 10022 | 10038 | 10045 => return AcceptFailure::Permanent,
+            10024 | 10055 => return AcceptFailure::Transient,
+            _ => {}
+        }
+    }
+    match error.kind() {
+        // The listener and registration supply their own accept arguments.
+        ErrorKind::InvalidInput => AcceptFailure::Permanent,
+        ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::OutOfMemory
+        | ErrorKind::NetworkDown
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::TimedOut => AcceptFailure::Transient,
+        _ => AcceptFailure::Unclassified,
+    }
+}
+
+#[derive(Default)]
+struct AcceptErrors {
+    unclassified: usize,
+    last_warning: Option<Instant>,
+}
+
+impl AcceptErrors {
+    fn retry(&mut self, error: &io::Error) -> bool {
+        match classify_accept(error) {
+            AcceptFailure::Permanent => return false,
+            AcceptFailure::Transient => {}
+            AcceptFailure::Unclassified => {
+                self.unclassified += 1;
+                if self.unclassified == 10 {
+                    return false;
+                }
+            }
+        }
+        let now = Instant::now();
+        if self
+            .last_warning
+            .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(1))
+        {
+            warn!(%error, "TCP accept failed; retrying");
+            self.last_warning = Some(now);
+        }
+        true
+    }
+}
+
+fn check_join(completed: Option<Result<(), tokio::task::JoinError>>) -> io::Result<()> {
+    match completed {
+        Some(Ok(())) => Ok(()),
+        _ => Err(io::Error::other("connection task failed unexpectedly")),
+    }
+}
+
+pub(crate) async fn accept_loop<F, Fut>(
     listener: TcpListener,
     config: ServerConfig,
     mut shutdown: watch::Receiver<bool>,
     local_addr: SocketAddr,
+    on_failure: Option<impl FnOnce()>,
+    mut accept: impl FnMut(
+        &TcpListener,
+        &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<(TcpStream, SocketAddr)>>,
     handler: F,
 ) -> Result<(), FerriteError>
 where
@@ -253,7 +382,11 @@ where
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
     let handler = Arc::new(handler);
     let mut connections = JoinSet::new();
+    let mut accept_errors = AcceptErrors::default();
 
+    if *shutdown.borrow() || shutdown.has_changed().is_err() {
+        return Ok(());
+    }
     #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     crate::persistence::owner::tests::crash_listener_ready(local_addr);
 
@@ -264,9 +397,9 @@ where
         "TCP accept loop started"
     );
 
-    loop {
-        if *shutdown.borrow() {
-            break;
+    let mut result = 'admission: loop {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            break Ok(());
         }
 
         // Reap completed tasks and acquire capacity before accepting.
@@ -275,15 +408,15 @@ where
 
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    break;
+                    break Ok(());
                 }
 
                 continue;
             }
 
             completed = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(join_error)) = completed {
-                    warn!(panicked = join_error.is_panic(), "connection task failed");
+                if let Err(error) = check_join(completed) {
+                    break Err(error);
                 }
 
                 continue;
@@ -293,8 +426,7 @@ where
                 match permit {
                     Ok(permit) => permit,
                     Err(_) => {
-                        error!("connection semaphore unexpectedly closed");
-                        break;
+                        break Err(io::Error::other("connection semaphore unexpectedly closed"));
                     }
                 }
             }
@@ -308,17 +440,28 @@ where
                 drop(permit);
 
                 if changed.is_err() || *shutdown.borrow() {
-                    break;
+                    break Ok(());
                 }
 
                 continue;
             }
 
-            result = listener.accept() => result,
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = check_join(completed) {
+                    break Err(error);
+                }
+                continue;
+            }
+
+            result = std::future::poll_fn(|cx| accept(&listener, cx)) => result,
         };
 
         match accepted {
             Ok((stream, peer_addr)) => {
+                accept_errors.unclassified = 0;
+                if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                    break Ok(());
+                }
                 let accepted_at = Instant::now();
                 if !stream
                     .local_addr()
@@ -349,32 +492,53 @@ where
                 // Release connection capacity before backing off.
                 drop(permit);
 
-                warn!(%accept_error, "TCP accept failed; retrying");
-
-                tokio::select! {
-                    _ = sleep(Duration::from_millis(100)) => {}
-
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
+                if !accept_errors.retry(&accept_error) {
+                    break Err(accept_error);
+                }
+                let delay = sleep(Duration::from_millis(100));
+                tokio::pin!(delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break 'admission Ok(());
+                            }
                         }
+                        completed = connections.join_next(), if !connections.is_empty() => {
+                            if let Err(error) = check_join(completed) {
+                                break 'admission Err(error);
+                            }
+                        }
+                        () = &mut delay => break,
                     }
                 }
             }
         }
-    }
+    };
 
     drop(listener);
-    info!("TCP listener stopping; waiting for active connections");
 
+    // Stop active sessions before joining them. A persistent service failure
+    // cuts off insertion while preserving the healthy owner's obligations.
+    if result.is_err() {
+        if let Some(stop) = on_failure {
+            stop();
+        } else {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+            return result.map_err(Into::into);
+        }
+    }
+
+    info!("TCP listener stopping; waiting for active connections");
     // Give active connection handlers the configured grace period.
     let graceful_result = timeout(config.shutdown_grace_period, async {
-        while let Some(result) = connections.join_next().await {
-            if let Err(join_error) = result {
-                warn!(
-                    panicked = join_error.is_panic(),
-                    "connection task failed during shutdown"
-                );
+        while let Some(completed) = connections.join_next().await {
+            if let Err(error) = check_join(Some(completed))
+                && result.is_ok()
+            {
+                result = Err(error);
             }
         }
     })
@@ -390,21 +554,21 @@ where
         connections.abort_all();
 
         // Drain the JoinSet so cancellation is fully observed.
-        while let Some(result) = connections.join_next().await {
-            if let Err(join_error) = result
+        while let Some(completed) = connections.join_next().await {
+            if let Err(join_error) = completed
                 && !join_error.is_cancelled()
+                && result.is_ok()
             {
-                warn!(
-                    panicked = join_error.is_panic(),
-                    "connection task failed during forced shutdown"
-                );
+                result = Err(io::Error::other(
+                    "connection task failed during forced shutdown",
+                ));
             }
         }
     }
 
     info!("TCP listener stopped");
 
-    Ok(())
+    result.map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -420,6 +584,203 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             ..ServerConfig::default()
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn linux_accept_error_classification_matches_accept4_and_registration() {
+        use nix::errno::Errno::*;
+        for errno in [EBADF, ENOTSOCK, EINVAL] {
+            assert_eq!(
+                classify_accept(&io::Error::from_raw_os_error(errno as i32)),
+                AcceptFailure::Permanent
+            );
+        }
+        for errno in [
+            EINTR,
+            EAGAIN,
+            ECONNABORTED,
+            EMFILE,
+            ENFILE,
+            ENOBUFS,
+            ENOMEM,
+            ENETDOWN,
+            EPROTO,
+            ENOPROTOOPT,
+            EHOSTDOWN,
+            ENONET,
+            EHOSTUNREACH,
+            EOPNOTSUPP,
+            ENETUNREACH,
+            EPERM,
+        ] {
+            assert_eq!(
+                classify_accept(&io::Error::from_raw_os_error(errno as i32)),
+                AcceptFailure::Transient
+            );
+        }
+        assert_eq!(
+            classify_accept(&io::Error::other("unknown")),
+            AcceptFailure::Unclassified
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_budget_backs_off_and_resets_after_real_accept() {
+        use std::task::Poll;
+        let config = test_config();
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        // Queue one real stream before injecting the two failure sequences.
+        let _client = TcpStream::connect(address).await.unwrap();
+        let mut phase = 0;
+        let mut failures = 0;
+        let start = Instant::now();
+        let result = accept_loop(
+            listener,
+            config,
+            shutdown,
+            address,
+            Some(|| {
+                stop.send_replace(true);
+            }),
+            |listener, cx| {
+                if phase == 0 && failures == 9 {
+                    let result = listener.poll_accept(cx);
+                    if let Poll::Ready(Ok(_)) = &result {
+                        phase = 1;
+                        failures = 0;
+                    }
+                    return result;
+                }
+                failures += 1;
+                Poll::Ready(Err(io::Error::other("injected accept error")))
+            },
+            |_, _, _| async {},
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(*stop.borrow());
+        assert_eq!(phase, 1);
+        assert_eq!(failures, 10);
+        assert_eq!(Instant::now() - start, Duration::from_millis(1800));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test(start_paused = true)]
+    async fn invalid_listener_is_immediately_fatal_after_transient_pressure() {
+        use std::task::Poll;
+        let config = test_config();
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let mut calls = 0;
+        let start = Instant::now();
+        let result = accept_loop(
+            listener,
+            config,
+            shutdown,
+            address,
+            Some(|| {
+                stop.send_replace(true);
+            }),
+            |_, _| {
+                calls += 1;
+                let error = if calls <= 12 {
+                    nix::errno::Errno::EMFILE
+                } else {
+                    nix::errno::Errno::EBADF
+                };
+                Poll::Ready(Err(io::Error::from_raw_os_error(error as i32)))
+            },
+            |_, _, _| async {
+                panic!("no connection should be admitted");
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(FerriteError::Io(error)) if error.raw_os_error() == Some(nix::errno::Errno::EBADF as i32))
+        );
+        assert!(*stop.borrow());
+        assert_eq!(calls, 13);
+        assert_eq!(Instant::now() - start, Duration::from_millis(1200));
+    }
+
+    #[tokio::test]
+    async fn handler_panic_is_observed_while_accept_waits_and_stops_other_sessions() {
+        let config = ServerConfig {
+            max_connections: 3,
+            ..test_config()
+        };
+        let listener = bind(&config).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let session_shutdown = shutdown.clone();
+        let (started, mut entered) = mpsc::channel(2);
+        let (waiting, accept_waiting) = tokio::sync::oneshot::channel();
+        let mut waiting = Some(waiting);
+        let gate = Arc::new(Semaphore::new(0));
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_gate = gate.clone();
+        let handler_count = count.clone();
+        let mut accept_count = 0;
+        let server = accept_loop(
+            listener,
+            config,
+            shutdown,
+            address,
+            Some(|| {
+                stop.send_replace(true);
+            }),
+            |listener, cx| {
+                let result = listener.poll_accept(cx);
+                if result.is_ready() {
+                    accept_count += 1;
+                } else if accept_count == 2
+                    && let Some(waiting) = waiting.take()
+                {
+                    waiting.send(()).unwrap();
+                }
+                result
+            },
+            move |stream, _, _| {
+                let first = handler_count.fetch_add(1, Ordering::Relaxed) == 0;
+                let started = started.clone();
+                let gate = handler_gate.clone();
+                let mut shutdown = session_shutdown.clone();
+                async move {
+                    started.send(first).await.unwrap();
+                    if first {
+                        let _permit = gate.acquire().await.unwrap();
+                        panic!("injected shared handler panic");
+                    }
+                    shutdown.wait_for(|stop| *stop).await.unwrap();
+                    drop(stream);
+                }
+            },
+        );
+        let client = async {
+            let first = TcpStream::connect(address).await.unwrap();
+            assert_eq!(entered.recv().await, Some(true));
+            let mut second = TcpStream::connect(address).await.unwrap();
+            assert_eq!(entered.recv().await, Some(false));
+            accept_waiting.await.unwrap();
+            gate.add_permits(1);
+            let mut byte = [0];
+            use tokio::io::AsyncReadExt;
+            assert_eq!(second.read(&mut byte).await.unwrap(), 0);
+            drop(first);
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(FerriteError::Io(_))));
+        assert!(*stop.borrow());
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert!(TcpStream::connect(address).await.is_err());
     }
 
     #[tokio::test]
