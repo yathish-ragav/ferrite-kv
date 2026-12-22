@@ -57,6 +57,8 @@ jobs:
           cd "$M7C_STAGE/evidence"
           printf '%s  %s\n' e15874264041153c6cb27ca39aa6c9f3bb957c418c4dc46ccf3594850208f083 decoder_streaming-seeds.tsv | sha256sum -c
           printf '%s  %s\n' d2a8eb090633e053bcb34b1d5d6977d5109c9169ffabbb101f6bc89674cfdd99 structured_encoder-seeds.tsv | sha256sum -c
+      - name: Verify bounded diagnostic capture
+        run: python3 -B -m unittest fuzz.ci.test_diagnostic_capture -v
       - name: Qualify the supervisor with benign fixtures only
         run: bash fuzz/ci/qualify-supervisor.sh
       - name: Execute approved protocol robustness verification

@@ -49,12 +49,12 @@ for target in decoder_streaming structured_encoder; do
     mv "$encrypted.partial" "$encrypted"
     # Emit only reviewed, non-sensitive numerical summary fields.
     summary_rc=0
-    sudo -n /usr/bin/python3 - "$report" "$target" "$rc" <<'PY' >> "$M7C_STAGE/evidence/coverage-summary.tsv" || summary_rc=$?
+    sudo -n /usr/bin/python3 -B - "$report" "$target" "$rc" <<'PY' >> "$M7C_STAGE/evidence/coverage-summary.tsv" || summary_rc=$?
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
+from fuzz.ci.diagnostic_capture import completion_counters
 
 report, target, rc = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 try:
@@ -66,14 +66,11 @@ try:
     for row in result["after"]["files"]:
         retained = report / "retained" / row["path"]
         assert hashlib.sha256(retained.read_bytes()).hexdigest() == row["sha256"]
-    data = (report / "stderr.log").read_bytes()
-    done = re.findall(rb"(?m)^#(\d+)\s+DONE\s+cov:\s*(\d+)\s+ft:\s*(\d+)", data)
     assert rc == 0 and result["returncode"] == 0
     assert result["service_result"] in ("", "success")
     assert not result["quota_low"] and not result["truncated"]
     assert not result["terminated"] and not result["killed"]
-    assert len(done) == 1
-    count, coverage, features = map(int, done[0])
+    count, coverage, features = completion_counters(report, result["stderr"])
     assert 0 < count <= 100000 and coverage > 0 and features > 0
     assert not any(row["path"].startswith("artifacts/") for row in result["after"]["files"])
 except Exception:

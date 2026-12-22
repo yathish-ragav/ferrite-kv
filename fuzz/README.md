@@ -46,6 +46,15 @@ retains the independent monotonic termination deadlines. The parent verifies
 service cleanup before retaining bounded files under `evidence/retained/`.
 Preserve the original mount if verification or retention fails.
 
+The retained log ceiling remains 64 KiB per stream. For stderr with routine
+libFuzzer NEW/REDUCE progress beyond the raw ceiling, the supervisor may retain
+a single lossless gzip log within the same ceiling. Ordinary diagnostic bytes
+remain capped at 64 KiB, and compression overflow remains a failed run. The
+summary checks the complete decoded stream against its byte count and SHA-256
+before accepting exactly one valid DONE record. Raw campaign logs remain in
+the encrypted evidence archive. The original oversized-log failure fixture
+and a synthetic progress-heavy success fixture exercise both paths.
+
 ## Hosted CI build and supervisor qualification
 
 The [manual build workflow](../.github/workflows/m7c-build.yml) is prepared for

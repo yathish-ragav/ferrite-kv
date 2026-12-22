@@ -24,7 +24,6 @@ import uuid
 MEMORY = 512 * 1024 * 1024
 DISK = 64 * 1024 * 1024
 FILES = 4096
-LOG = 64 * 1024
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -170,6 +169,8 @@ def populated(group):
 
 
 def run(root, binary, evidence):
+    from ci.diagnostic_capture import LOG, StderrCapture
+
     require(os.getuid() == 0 and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "require privileged setup on the approved disposable hosted runner")
     nobody = pwd.getpwnam("nobody")
@@ -192,10 +193,11 @@ def run(root, binary, evidence):
     command = service_command(root, binary, jail, unit, nobody.pw_uid, nobody.pw_gid)
     (evidence / "launch.json").write_text(json.dumps({"unit": unit, "command": command,
         "binary_sha256": digest_file(binary), "argv": target_argv(Path("/campaign"), Path("/target"))}, indent=2) + "\n")
+    stderr = StderrCapture()
     start = time.monotonic()
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
-    logs = {"stdout": bytearray(), "stderr": bytearray()}
+    logs = {"stdout": bytearray()}
     truncated = set()
     stopped = killed = deadline_hit = False
     status = None
@@ -230,6 +232,9 @@ def run(root, binary, evidence):
                     if not data:
                         selector.unregister(key.fileobj)
                         continue
+                    if key.data == "stderr":
+                        stderr.feed(data)
+                        continue
                     buffer = logs[key.data]
                     retained = min(len(data), LOG - len(buffer))
                     buffer.extend(data[:retained])
@@ -255,6 +260,9 @@ def run(root, binary, evidence):
         finally:
             for name, data in logs.items():
                 (evidence / f"{name}.log").write_bytes(data)
+            stderr_truncated, stderr_metadata = stderr.finish(evidence)
+            if stderr_truncated:
+                truncated.add("stderr")
     remaining = 90 - (time.monotonic() - start)
     require(remaining > 0, "service cleanup was not verified by the deadline")
     state = subprocess.run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "ControlGroup", "-p", "Result", "-p", "Job"],
@@ -290,13 +298,14 @@ def run(root, binary, evidence):
     result = {"unit": unit, "command": command, "binary_sha256": digest_file(binary),
               "elapsed_seconds": elapsed, "returncode": status, "terminated": stopped, "killed": killed,
               "deadline_hit": deadline_hit, "quota_low": quota_low, "truncated": sorted(truncated),
+              "stderr": stderr_metadata,
               "mount": mount, "service": service, "service_result": service_result, "service_state": properties, "cgroup_empty": True,
               "before": before, "after": after}
     (evidence / "campaign.json").write_text(json.dumps(result, indent=2) + "\n")
     require(verified and status == 0 and properties["ActiveState"] == "inactive"
             and service_result in ("", "success") and not stopped and not killed and not deadline_hit and elapsed < 90
-            and not quota_low and not truncated and b"DONE" in logs["stderr"]
-            and b"No space left on device" not in logs["stderr"],
+            and not quota_low and not truncated and b"DONE" in stderr.markers
+            and b"No space left on device" not in stderr.markers,
             "campaign failed/incomplete; inspect retained evidence")
 
 

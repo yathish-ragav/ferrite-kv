@@ -36,6 +36,11 @@ elif mode == "log":
     for stream in (sys.stdout, sys.stderr):
         stream.write("x" * (65536 + 4096) + "\n")
         stream.flush()
+elif mode == "progress":
+    for index in range(1000):
+        print(f"#{index + 1}\tNEW    cov: 10 ft: 20 corp: 1/8b lim: 8 "
+              "exec/s: 100 rss: 10Mb L: 8/8 MS: 1 ChangeByte-", file=sys.stderr)
+    print("#1000\tDONE   cov: 10 ft: 20", file=sys.stderr)
 elif mode == "oom":
     blocks = []
     for _ in range(600):
