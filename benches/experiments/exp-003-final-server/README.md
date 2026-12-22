@@ -78,3 +78,15 @@ flagged using the original within-window and relative-range thresholds.
 A failed group is not a completed comparison; preserve its evidence.
 The original primary campaign and its aggregate gates remain unchanged.
 This study is descriptive, not formal qualification.
+
+### Final-server shard scaling (descriptive)
+
+Use `campaign.py --shard-scaling --output NEW_DIRECTORY` (add `--plan-only`
+for a dry run). This is a separate Ferrite-only study: three repetitions of
+GET-only and 95/5 mixed at 1, 4, 16 and 64 shards, 16 clients, pipeline 1.
+Fresh 16-shard controls are included. Configuration order rotates and workload
+order alternates; three repetitions do not fully balance order effects.
+The same safety, affinity, correctness and per-trial late gates apply, with
+an additional study-wide 0.05% late gate. Variability is descriptive, not a
+reason to discard trials. Startup logs must confirm the configured shard count.
+No Redis container is required. This does not qualify historical EXP-002.

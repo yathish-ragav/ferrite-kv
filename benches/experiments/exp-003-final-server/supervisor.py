@@ -146,7 +146,9 @@ def verify_affinity(pid, expected):
     return sorted(actual)
 
 
-def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False, campaign_baseline=None, controlled=False):
+def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False, campaign_baseline=None, controlled=False, shards=16):
+    if type(shards) is not int or shards not in (1, 4, 16, 64) or (engine != "ferrite" and shards != 16):
+        raise ValueError("invalid benchmark shard configuration")
     if controlled:
         affinity_preflight()
     out.mkdir()
@@ -166,11 +168,11 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
     try:
         with (out/'server.log').open('w') as log, (out/'driver.json').open('w') as raw, (out/'driver.stderr').open('w') as err, (out/'resources.jsonl').open('w') as samples:
             if engine == 'ferrite':
-                env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], FERRITE_BIND_ADDR='127.0.0.1:0', FERRITE_SHARD_COUNT='16', TOKIO_WORKER_THREADS='4', RUST_LOG='info', NO_COLOR='1')
+                env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], FERRITE_BIND_ADDR='127.0.0.1:0', FERRITE_SHARD_COUNT=str(shards), TOKIO_WORKER_THREADS='4', RUST_LOG='info', NO_COLOR='1')
                 server = subprocess.Popen(launch_args([root/'target/release/ferrite-kv'], SERVER_CPUS if controlled else None), cwd=out, env=env, stdout=log, stderr=log)
                 for _ in range(100):
                     match = re.search(r'TCP listener bound.*address=127\.0\.0\.1:(\d+)', (out/'server.log').read_text())
-                    if match:
+                    if match and re.search(r'\bstorage_shards=' + str(shards) + r'\b', (out/'server.log').read_text()):
                         port = match[1]
                         break
                     if server.poll() is not None:
