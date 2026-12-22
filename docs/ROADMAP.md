@@ -58,7 +58,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
-| M7 — Reliability | M7A–M7F functional increments accepted; M7G deterministic acceptance complete; coverage-guided M7C and historical dispositions outstanding | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
+| M7 — Reliability | [Functionally accepted on the verified revision](milestones/M7-ACCEPTANCE.md); integration CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
@@ -77,7 +77,7 @@ not wait for the numbered final review.
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
 | Slow all-shard DBSIZE and maintenance starvation | Documented limitation | Preserve correctness, measure contention and latency in M8; optimize only with evidence |
 | Compatibility, security and reliability | Remaining v1 scope | Close at relevant implementation and final acceptance gates |
-| M6F intermittent observations | Open historical schedules (Busy on reopen, WouldBlock in crash-test reader) | [Evidence-driven investigation](RELIABILITY.md#retained-m6f-intermittent-observations), deterministic regressions for findings and independent disposition |
+| M6F intermittent observations | Historical causes unresolved; residual uncertainty explicitly accepted within the tested functional scope | [Evidence-driven investigation](RELIABILITY.md#retained-m6f-intermittent-observations), deterministic regressions for findings and independent disposition |
 | Final performance and release | Not established | Reproducible measurements and complete release evidence; no unsupported performance claims |
 
 ### M4 entry gate — persistence architecture
@@ -255,9 +255,7 @@ focused regressions, all 36 common configuration tuples, 44 invalid-startup
 rejections, 60 common persistent reopens and an exact 478-test inventory
 retaining all 473 entry names. Independent M7G review is complete.
 [CI #77](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50908700254) passed all 478 default Rust tests,
-Clippy and release compilation. M7C
-coverage-guided verification and the historical observation dispositions
-remain required for integrated M7 acceptance.
+Clippy and release compilation. The remaining M7C verification and residual-uncertainty disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md). Final integration CI remains required.
 
 #### Deterministic M7 acceptance matrix
 
@@ -266,7 +264,7 @@ Record per-row case identifiers, source revision, existing/new test names,
 configuration, actual outcomes, any unexercised combination and evidence
 identity. R1 is accepted. Implementation rows require independent review and
 revision-specific CI. The [M7B review record](milestones/M7B-REVIEW.md)
-records accepted R2–R4 implementation, successful supported-host verification and preserved historical failure evidence. The [M7C review record](milestones/M7C-REVIEW.md) records deterministic R5–R7 evidence; the coverage-guided gate remains outstanding.
+records accepted R2–R4 implementation, successful supported-host verification and preserved historical failure evidence. The [M7C review record](milestones/M7C-REVIEW.md) records deterministic R5–R7 evidence; the final hosted verification and disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md).
 
 | ID | Required deterministic verification | Acceptance oracle |
 | --- | --- | --- |

@@ -209,3 +209,9 @@ Coverage-guided M7C verification, historical residual-uncertainty
 dispositions and final integrated M7 acceptance remain outstanding.
 No host qualification, hardware durability or performance guarantee
 follows from this acceptance.
+
+## Subsequent integrated disposition
+
+The outstanding M7C verification and historical residual-uncertainty disposition
+are recorded in [M7 acceptance](M7-ACCEPTANCE.md). The original deterministic
+review and first-failure observations above remain historical evidence.

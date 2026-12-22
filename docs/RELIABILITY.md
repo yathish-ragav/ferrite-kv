@@ -744,8 +744,7 @@ evidence. Full ordinary-parallel candidate tests and release compilation are
 deferred to independent GitHub Actions verification under the resource-aware
 local verification authorization. M7G deterministic verification is
 independently accepted after [CI #77](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50908700254) passed all 478 default Rust
-tests, Clippy and release compilation. Coverage-guided M7C acceptance and explicit
-disposition of the retained observations remain outstanding.
+tests, Clippy and release compilation. The subsequent hosted verification and explicit disposition of retained observations are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md). Final integration CI remains required.
 
 ## Integrated matrix and regression ownership
 
@@ -880,3 +879,11 @@ sampled LRU), without timed workload or research qualification.
   host qualification and arbitrary process stalls require separate evidence.
   Automatic restart, repair and client mutation retry remain outside the proposed
   contract, as does hardware power-loss qualification.
+
+## Integrated M7 disposition
+
+The final [M7 acceptance record](milestones/M7-ACCEPTANCE.md) supersedes the
+historical pending statuses in the individual checkpoint descriptions.
+Acceptance is limited to the exercised contracts and the verified revision.
+Historical failures and their unresolved causes remain tracked. No local host
+qualification, power-loss, performance or release guarantee is implied.

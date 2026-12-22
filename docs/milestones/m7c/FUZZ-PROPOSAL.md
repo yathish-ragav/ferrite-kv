@@ -378,7 +378,7 @@ that artifact, SHA-256
 `cdb72cbd4d65c1dbca7f1e07492c62670059f92dae0072f2edea5f6073a2bbd3`.
 The harness lock, targets and seed generator retain their qualified bytes.
 
-The [build workflow](../../../.github/workflows/m7c-build.yml) is manual,
+The [build workflow](m7c-build-executed.yml) is manual,
 limited to `m7/reliability`, and retains the 20-minute job ceiling. Activation
 requires independent approval and an available dispatch definition on the
 default branch. It fetches the two frozen graphs, verifies the archives and
@@ -419,3 +419,9 @@ separate approval decisions.
 Actual hosted locked builds and supervisor qualification are pending. No local
 tooling installation or compilation, dependency update, campaign or workflow
 activation was performed.
+
+## Subsequent disposition
+
+The proposal above is historical. See [M7 acceptance](../M7-ACCEPTANCE.md)
+for the final hosted verification and disposition. The executed review
+workflow is archived and no longer active on the release branch.

@@ -258,3 +258,9 @@ This checkpoint contains deterministic verification only.
 Separate tooling preparation is excluded from the commit.
 Coverage-guided verification, revision-specific CI and overall M7C
 acceptance remain pending. M7D is not authorized by this checkpoint.
+
+## Subsequent final hosted verification
+
+The outstanding final verification passed in hosted verification #3, with
+standard CI #84 also green on the same revision. See [M7 acceptance](M7-ACCEPTANCE.md)
+for the evidence identity, earlier incomplete verification and its disposition.

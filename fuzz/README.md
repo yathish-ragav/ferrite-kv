@@ -57,17 +57,9 @@ and a synthetic progress-heavy success fixture exercise both paths.
 
 ## Hosted CI build and supervisor qualification
 
-The [manual build workflow](../.github/workflows/m7c-build.yml) is prepared for
-independent approval on the disposable GitHub-hosted runner. It verifies the
-frozen locks and approved sources, collects and verifies the packaged notices
-including LLVM attribution, installs the pinned CLI with locked/offline Cargo,
-and builds the two sanitizer targets separately. It records build commands,
-instrumentation and executable identities. A separate benign executable
-exercises the campaign supervisor through success, quota exhaustion, log
-truncation, OOM and forced timeout. The earlier metadata qualification remains
-recorded in the [historical workflow draft](../docs/milestones/m7c/m7c-tooling-proposed.yml).
-
-Workflow dispatch requires explicit activation on the approved ref. Real
-campaign execution requires a separate approval after review of the build and
-supervisor evidence and agreement on private artifact retention. The build
-workflow does not execute either fuzz target.
+The [executed workflow](../docs/milestones/m7c/m7c-build-executed.yml)
+is archived outside the active GitHub Actions directory. Its prior
+qualification and final successful verification are recorded in
+[M7 acceptance](../docs/milestones/M7-ACCEPTANCE.md). Ordinary Rust CI
+remains unchanged. The review workflow is not active on the release branch.
+The retained diagnostic tooling is development-only.
