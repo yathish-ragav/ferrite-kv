@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import shutil
 import time
-from supervisor import command, sample, guard, qualification_guard, cooldown, trial, validate
+from supervisor import command, sample, guard, qualification_guard, cooldown, trial, validate, affinity_preflight
 
 ROWS = ((1, 1, 0), (1, 1, 100), (16, 1, 0), (16, 1, 100), (16, 1, 5), (16, 16, 5))
 SECONDS = 10
@@ -115,19 +115,20 @@ def resources(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--screen', action='store_true', help='one pair per workload, not primary evidence')
     parser.add_argument('--plan-only', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    plan = list(schedule())
+    plan = [spec for spec in schedule() if not args.screen or spec['rep'] == 0]
     (out/'schedule.json').write_text(json.dumps(plan, indent=2))
     if args.plan_only:
         print(f'{len(plan)} trials planned; no servers launched')
         return
     result = dict(status="failed", trials=[])
     try:
-        run(root, out, plan, result)
+        run(root, out, plan, result, screen=args.screen)
     except BaseException as exc:
         result["error"] = str(exc)
         raise
@@ -135,7 +136,8 @@ def main():
         (out/"result.json").write_text(json.dumps(result, indent=2))
 
 
-def run(root, out, plan, result):
+def run(root, out, plan, result, screen=False):
+    affinity_preflight()
     if root.stat().st_dev != out.stat().st_dev:
         raise RuntimeError("evidence and repository must share monitored filesystem")
     if command('git','-C',str(root),'status','--porcelain'):
@@ -152,7 +154,7 @@ def run(root, out, plan, result):
     manifest = dict(revision=command('git','-C',str(root),'rev-parse','HEAD'), hashes=source,
                     image=image, kernel=command('uname','-sr'), rustc=command('rustc','--version'),
                     cpu=command('lscpu'), affinity=sorted(os.sched_getaffinity(0)),
-                    seconds=SECONDS, repetitions=REPS, resource_scope='driver lifetime sampled',
+                    seconds=SECONDS, repetitions=1 if screen else REPS, kind='screening-only' if screen else 'primary', server_affinity=[0,1,2,3], driver_affinity=[4,5,6,7], resource_scope='driver lifetime sampled',
                     network='Ferrite native loopback; Redis Docker published loopback port')
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
     baseline = sample(root)
@@ -162,7 +164,7 @@ def run(root, out, plan, result):
         name = f'{i:02d}-{spec["engine"]}'
         cooldown(root,baseline,out/f'{name}-cooldown.jsonl')
         admission(root,baseline,out/f'{name}-admission.json')
-        rate = trial(root,out/name,image=image,seconds=SECONDS,qualification=True, campaign_baseline=baseline,
+        rate = trial(root,out/name,image=image,seconds=SECONDS,qualification=True, campaign_baseline=baseline, controlled=True,
                      **{k:spec[k] for k in ('engine','clients','pipeline','percent','seed')})
         row = json.loads((out/name/'driver.json').read_text())
         validate(row,spec['clients'],spec['pipeline'],spec['percent'],SECONDS,spec['seed'])
@@ -173,6 +175,9 @@ def run(root, out, plan, result):
     cooldown(root,baseline,out/'final-cooldown.jsonl')
     if hashes(root) != source or command('git','-C',str(root),'status','--porcelain'):
         raise RuntimeError('source or binaries changed during campaign')
+    if screen:
+        result.update(status='passed-screening')
+        return
     summary = aggregate(result['trials'])
     result.update(status='passed-throughput-gates',summary=summary)
 

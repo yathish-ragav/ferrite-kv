@@ -197,3 +197,9 @@ Non-goals: architecture rewrite, Redis feature parity, additional networking
 exposure, production-readiness claims, universal performance superiority,
 or changing thresholds to produce preferred scores. Keep one M8 branch;
 do not create additional review branches without a demonstrated need.
+
+### Controlled placement revision
+
+The original unrestricted primary attempt failed. The paired diagnostic supports
+server CPUs 0–3 and driver CPUs 4–7 for both engines. Screen all six rows before
+one revised primary attempt; preserve historical failures and unchanged gates.

@@ -115,7 +115,40 @@ def cooldown(root, baseline, output):
             time.sleep(1)
 
 
-def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False, campaign_baseline=None):
+SERVER_CPUS = frozenset(range(4))
+DRIVER_CPUS = frozenset(range(4, 8))
+
+
+def affinity_preflight():
+    if not SERVER_CPUS | DRIVER_CPUS <= os.sched_getaffinity(0):
+        raise RuntimeError('required CPU masks unavailable')
+    cores = []
+    for cpu in range(8):
+        base = Path(f'/sys/devices/system/cpu/cpu{cpu}')
+        if int((base/'cpufreq/cpuinfo_max_freq').read_text()) != 4700000:
+            raise RuntimeError('unexpected performance-core frequency')
+        cores.append(tuple((base/'topology'/key).read_text().strip()
+                           for key in ('physical_package_id', 'core_id')))
+    if any(cores[i] != cores[i+1] for i in range(0, 8, 2)) or len(set(cores)) != 4:
+        raise RuntimeError('unexpected physical CPU topology')
+    if Path('/sys/class/power_supply/AC0/online').read_text().strip() != '1':
+        raise RuntimeError('AC power required')
+
+
+def launch_args(args, cpus):
+    return ['taskset', '-c', ','.join(map(str, sorted(cpus))), *args] if cpus else args
+
+
+def verify_affinity(pid, expected):
+    actual = os.sched_getaffinity(pid)
+    if actual != expected:
+        raise RuntimeError(f'CPU affinity mismatch for PID {pid}: {sorted(actual)}')
+    return sorted(actual)
+
+
+def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False, campaign_baseline=None, controlled=False):
+    if controlled:
+        affinity_preflight()
     out.mkdir()
     server = driver = None
     name = 'ferrite-exp003-' + out.parent.name + '-' + out.name
@@ -134,7 +167,7 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
         with (out/'server.log').open('w') as log, (out/'driver.json').open('w') as raw, (out/'driver.stderr').open('w') as err, (out/'resources.jsonl').open('w') as samples:
             if engine == 'ferrite':
                 env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], FERRITE_BIND_ADDR='127.0.0.1:0', FERRITE_SHARD_COUNT='16', TOKIO_WORKER_THREADS='4', RUST_LOG='info', NO_COLOR='1')
-                server = subprocess.Popen([root/'target/release/ferrite-kv'], cwd=out, env=env, stdout=log, stderr=log)
+                server = subprocess.Popen(launch_args([root/'target/release/ferrite-kv'], SERVER_CPUS if controlled else None), cwd=out, env=env, stdout=log, stderr=log)
                 for _ in range(100):
                     match = re.search(r'TCP listener bound.*address=127\.0\.0\.1:(\d+)', (out/'server.log').read_text())
                     if match:
@@ -146,7 +179,7 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
                 else:
                     raise RuntimeError('startup timeout')
             else:
-                command('docker','run','--pull','never','-d','--name',name,'-p','127.0.0.1::6379',image,'redis-server','--save','','--appendonly','no')
+                command('docker','run','--pull','never','-d','--name',name,*(['--cpuset-cpus','0-3'] if controlled else []),'-p','127.0.0.1::6379',image,'redis-server','--save','','--appendonly','no')
                 created = True
                 port = re.fullmatch(r'127\.0\.0\.1:(\d+)', command('docker','port',name,'6379/tcp'))[1]
                 for _ in range(100):
@@ -165,12 +198,23 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
             if engine == 'redis' and (Path('/proc') / str(server_pid) / 'comm').read_text().strip() != 'redis-server':
                 raise RuntimeError('Redis host PID does not identify redis-server')
             identities = {'server': process_sample(server_pid)}
-            driver = subprocess.Popen([root/'target/release/examples/exp003', '127.0.0.1:'+port, str(clients),str(pipeline),str(percent),str(seconds),str(seed),'--fresh-private-server'], stdout=raw, stderr=err)
+            server_mask = verify_affinity(server_pid, SERVER_CPUS) if controlled else None
+            driver = subprocess.Popen(launch_args([root/'target/release/examples/exp003', '127.0.0.1:'+port, str(clients),str(pipeline),str(percent),str(seconds),str(seed),'--fresh-private-server'], DRIVER_CPUS if controlled else None), stdout=raw, stderr=err)
+            if controlled:
+                for _ in range(100):
+                    if driver.poll() is not None:
+                        raise RuntimeError('driver exited before affinity verification')
+                    if os.sched_getaffinity(driver.pid) == DRIVER_CPUS:
+                        break
+                    time.sleep(.01)
+                driver_mask = verify_affinity(driver.pid, DRIVER_CPUS)
+            else:
+                driver_mask = None
             process_previous = {}
             (out/'process-metadata.json').write_text(json.dumps(dict(
                 clock_ticks_per_second=os.sysconf('SC_CLK_TCK'),
                 page_size=os.sysconf('SC_PAGE_SIZE'), server_pid=server_pid,
-                driver_pid=driver.pid, scope='driver-lifetime sampled; not measurement-window isolated')))
+                driver_pid=driver.pid, server_affinity=server_mask, driver_affinity=driver_mask, scope='driver-lifetime sampled; not measurement-window isolated')))
             deadline = time.monotonic()+90
             while True:
                 s = sample(root)
@@ -191,6 +235,8 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
                             s['processes'][role] = {'status': 'exited', 'returncode': driver.returncode}
                             continue
                         raise RuntimeError(f'{role} unexpectedly exited')
+                    if controlled:
+                        current['affinity'] = verify_affinity(pid, SERVER_CPUS if role == 'server' else DRIVER_CPUS)
                     initial = identities.setdefault(role, current)
                     if (initial['pid'], initial['start_ticks']) != (current['pid'], current['start_ticks']):
                         raise RuntimeError(f'{role} process identity changed')

@@ -45,3 +45,14 @@ class SupervisorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'throttle counters changed'):
                 trial(Path(directory), Path(directory)/'trial', 'ferrite', 1, 1, 0, 42, 10, 'image', qualification=True, campaign_baseline=baseline)
             launch.assert_not_called()
+
+    def test_controlled_affinity(self):
+        from unittest.mock import patch
+        from supervisor import launch_args, verify_affinity, SERVER_CPUS, DRIVER_CPUS
+        self.assertFalse(SERVER_CPUS & DRIVER_CPUS)
+        self.assertEqual(launch_args(['server'], SERVER_CPUS), ['taskset','-c','0,1,2,3','server'])
+        self.assertEqual(launch_args(['server'], None), ['server'])
+        with patch('supervisor.os.sched_getaffinity', return_value={4,5,6,7}):
+            self.assertEqual(verify_affinity(123, DRIVER_CPUS), [4,5,6,7])
+            with self.assertRaisesRegex(RuntimeError, 'affinity mismatch'):
+                verify_affinity(123, SERVER_CPUS)

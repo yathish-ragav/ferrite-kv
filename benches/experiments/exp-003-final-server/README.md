@@ -46,3 +46,16 @@ This is a compact primary matrix, not full M8 acceptance. Shard scaling,
 TTL/maintenance, DBSIZE, persistence, idle memory and historical EXP-002
 remain separate obligations. EXP-002 failed qualification; no primary run
 was performed and these results cannot retroactively qualify it.
+
+### Controlled placement revision
+
+The unrestricted primary attempt failed stability qualification. A subsequent
+paired SET-only diagnostic at revision 2ac0522 produced zero stable unrestricted
+trials and three stable pinned trials (median 74613.8 versus 84168.4 ops/s).
+This supports controlled placement, not a claim of isolated migration causality.
+The revised campaign uses native taskset for Ferrite and the driver, Docker
+cpuset for Redis, server CPUs 0–3 and driver CPUs 4–7, two physical P-cores each
+on the recorded host. These are not exclusive reservations. The network paths
+and statistical thresholds remain unchanged. Historical pilots remain unrestricted.
+Run campaign.py --screen --output PATH for one pair per row (12 trials) before
+primary execution. Screening is not primary evidence or repeatability proof.
