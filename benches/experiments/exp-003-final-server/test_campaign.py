@@ -70,3 +70,15 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(run(lambda t: 56000 if t else 50000, 'recovery timeout'), 120)
         self.assertEqual(run(lambda t: 85000 if t == 3 else 50000, 'thermal ceiling'), 3)
         self.assertEqual(run(lambda t: 50000, 'throttle counters changed', 3), 3)
+
+    def test_practical(self):
+        from campaign import practical_schedule, practical_summary
+        for row in range(6):
+            plan = practical_schedule(row)
+            self.assertEqual(len(plan), 6)
+            self.assertEqual({x['row'] for x in plan}, {row})
+            self.assertEqual({x['seed'] for x in plan}, {42,43,44})
+            trials = [dict(x, rate=100, stability=stability([100]*10), latency={'p99': 10}) for x in plan]
+            self.assertFalse(any(x['variable'] for x in practical_summary(trials)))
+            trials[0]['stability'] = stability([100]*5+[150]*5, strict=False)
+            self.assertTrue(any(x['variable'] for x in practical_summary(trials)))

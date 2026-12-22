@@ -66,3 +66,15 @@ with no intervening sampled recovery violation and at least 75% host CPU idle.
 Every sample is preserved in the admission JSONL. Hard guard failures and
 excess background CPU load abort; measured workloads are never retried.
 Final cooldown is unchanged.
+
+### Practical descriptive study
+
+Run `campaign.py --practical-row N --output PATH` for N=0 through 5,
+with a fresh output directory per group. Three paired repetitions per row
+use seeds 42–44; order alternates, with one extra first position per row.
+Safety, correctness, per-trial late and identity gates remain mandatory.
+Statistical instability is recorded, not discarded; variable groups are
+flagged using the original within-window and relative-range thresholds.
+A failed group is not a completed comparison; preserve its evidence.
+The original primary campaign and its aggregate gates remain unchanged.
+This study is descriptive, not formal qualification.

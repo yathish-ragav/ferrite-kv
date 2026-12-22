@@ -26,7 +26,7 @@ def schedule():
                            clients=ROWS[row][0], pipeline=ROWS[row][1], percent=ROWS[row][2])
 
 
-def stability(bins):
+def stability(bins, strict=True):
     if len(bins) != SECONDS or any(type(x) is not int or x <= 0 for x in bins):
         raise ValueError('invalid stability bins')
     mean = statistics.mean(bins)
@@ -34,7 +34,7 @@ def stability(bins):
     result = dict(iqr_fraction=(q[2]-q[0])/mean,
                   half_drift=abs(sum(bins[:5])-sum(bins[5:]))/(5*mean),
                   max_deviation=max(abs(x-mean) for x in bins)/mean)
-    if any(result[k] > limit for k, limit in (('iqr_fraction', .10), ('half_drift', .10), ('max_deviation', .25))):
+    if strict and any(result[k] > limit for k, limit in (('iqr_fraction', .10), ('half_drift', .10), ('max_deviation', .25))):
         raise RuntimeError(f'within-window instability: {result}')
     return result
 
@@ -129,23 +129,48 @@ def resources(path):
     return result
 
 
+def practical_schedule(row):
+    return [spec for spec in schedule() if spec['row'] == row and spec['rep'] < 3]
+
+
+def practical_summary(trials):
+    summary = []
+    for engine in ('ferrite', 'redis'):
+        group = [t for t in trials if t['engine'] == engine]
+        rates = [t['rate'] for t in group]
+        median = statistics.median(rates)
+        spread = (max(rates)-min(rates))/median
+        stable = all(t['stability'][k] <= limit for t in group for k, limit in
+                     (('iqr_fraction', .10), ('half_drift', .10), ('max_deviation', .25)))
+        summary.append(dict(engine=engine, rates=rates, median=median, minimum=min(rates),
+                            maximum=max(rates), relative_range=spread,
+                            variable=not stable or spread > .15,
+                            median_trial_latency={k: statistics.median(t['latency'][k] for t in group)
+                                for k in group[0]['latency']}))
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--screen', action='store_true', help='one pair per workload, not primary evidence')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--practical-row', type=int, choices=range(len(ROWS)), help='independent descriptive study, zero-based row')
+    mode.add_argument('--screen', action='store_true', help='one pair per workload, not primary evidence')
     parser.add_argument('--plan-only', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     plan = [spec for spec in schedule() if not args.screen or spec['rep'] == 0]
+    if args.practical_row is not None:
+        plan = practical_schedule(args.practical_row)
     (out/'schedule.json').write_text(json.dumps(plan, indent=2))
     if args.plan_only:
         print(f'{len(plan)} trials planned; no servers launched')
         return
     result = dict(status="failed", trials=[])
     try:
-        run(root, out, plan, result, screen=args.screen)
+        run(root, out, plan, result, screen=args.screen, practical=args.practical_row is not None)
     except BaseException as exc:
         result["error"] = str(exc)
         raise
@@ -153,7 +178,7 @@ def main():
         (out/"result.json").write_text(json.dumps(result, indent=2))
 
 
-def run(root, out, plan, result, screen=False):
+def run(root, out, plan, result, screen=False, practical=False):
     affinity_preflight()
     if root.stat().st_dev != out.stat().st_dev:
         raise RuntimeError("evidence and repository must share monitored filesystem")
@@ -171,10 +196,11 @@ def run(root, out, plan, result, screen=False):
     manifest = dict(revision=command('git','-C',str(root),'rev-parse','HEAD'), hashes=source,
                     image=image, kernel=command('uname','-sr'), rustc=command('rustc','--version'),
                     cpu=command('lscpu'), affinity=sorted(os.sched_getaffinity(0)),
-                    seconds=SECONDS, repetitions=1 if screen else REPS, kind='screening-only' if screen else 'primary', server_affinity=[0,1,2,3], driver_affinity=[4,5,6,7], resource_scope='driver lifetime sampled',
+                    seconds=SECONDS, repetitions=3 if practical else 1 if screen else REPS, kind='practical-descriptive' if practical else 'screening-only' if screen else 'primary', server_affinity=[0,1,2,3], driver_affinity=[4,5,6,7], resource_scope='driver lifetime sampled',
                     network='Ferrite native loopback; Redis Docker published loopback port')
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
     baseline = sample(root)
+    (out/'campaign-baseline.json').write_text(json.dumps(baseline, indent=2))
     guard(baseline)
     qualification_guard(baseline,baseline)
     for i, spec in enumerate(plan):
@@ -184,13 +210,16 @@ def run(root, out, plan, result, screen=False):
                      **{k:spec[k] for k in ('engine','clients','pipeline','percent','seed')})
         row = json.loads((out/name/'driver.json').read_text())
         validate(row,spec['clients'],spec['pipeline'],spec['percent'],SECONDS,spec['seed'])
-        result['trials'].append(dict(spec,rate=rate,late=row["late_batch_operations"], operations=row["gets"]+row["sets"],stability=stability(row['completion_bins']),
+        result['trials'].append(dict(spec,rate=rate,late=row["late_batch_operations"], operations=row["gets"]+row["sets"],stability=stability(row['completion_bins'], strict=not practical),
                                      latency={k:row[k] for k in ('batch_p50_upper_ns','batch_p95_upper_ns','batch_p99_upper_ns')},
                                      resources=resources(out/name/'resources.jsonl')))
         print(name,rate,flush=True)
     cooldown(root,baseline,out/'final-cooldown.jsonl')
     if hashes(root) != source or command('git','-C',str(root),'status','--porcelain'):
         raise RuntimeError('source or binaries changed during campaign')
+    if practical:
+        result.update(status='completed-practical', summary=practical_summary(result['trials']))
+        return
     if screen:
         result.update(status='passed-screening')
         return
