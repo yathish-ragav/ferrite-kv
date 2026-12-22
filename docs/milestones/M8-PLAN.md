@@ -40,7 +40,10 @@ persistence and idle memory remain separate evaluation obligations.
 Historical EXP-002 retains its original failed qualification and open
 research disposition.
 
-No primary measurements have yet been collected under this protocol.
+The formal 48-trial campaign remains incomplete. A separate practical
+study completed six independent groups of three paired repetitions at
+revision `efa428a2e3afde43a1e77b45caa8fbb9d9a93909`. See the completion
+ledger below; this is not formal qualification.
 
 ## Two distinct studies
 
@@ -203,3 +206,45 @@ do not create additional review branches without a demonstrated need.
 The original unrestricted primary attempt failed. The paired diagnostic supports
 server CPUs 0–3 and driver CPUs 4–7 for both engines. Screen all six rows before
 one revised primary attempt; preserve historical failures and unchanged gates.
+
+
+## M8C completion ledger
+
+The practical study contains 36 completed trials and 112,114,878 measured
+operations. The interrupted B06 attempt contains four additional trials
+and is excluded from those totals. B05 contains one variable FerriteKV
+trial; retain it. Evidence archive SHA-256:
+`a2c6cfe72c5a3754fe89b0132b460346a03e3e0c894aceb9e94019f93ba8a7c6`.
+Source archive SHA-256:
+`be7cbfc86baa1a7b37a42ea37c147a7b4edca3e7f29ead46543ac08ab1f57109`.
+These totals are reconciled from the archived result records; they do not
+constitute independent reproduction or formal qualification.
+
+| Obligation | Disposition |
+| --- | --- |
+| A: GET and SET, 1 and 16 clients; mixed, 16 clients | Practical B01-B05 collected |
+| A: mixed, 1 client | Unmeasured; explicit disposition required |
+| B: mixed, pipeline 16 | Practical B06 collected |
+| B: pure GET and SET, pipeline 16 | Unmeasured; explicit disposition required |
+| C: 1, 4, 16, 64 shards, GET and mixed | Pending final-server study |
+| D: TTL workload | Pending |
+| E: disabled, everysec, always, 1 and 16 clients | Disabled collected; persistent rows pending |
+| E: never policy | Additional policy coverage proposed |
+| F: empty/populated RSS, DBSIZE, maintenance | Pending |
+| EXP-001 | Historical only; not final-server performance |
+| EXP-002 | Historical FAIL; primary disabled; release disposition pending |
+| EXP-003 formal | Incomplete; release disposition pending |
+| CI and release regression | Pending verification |
+
+Preserve `m2/command-storage` and accepted revision
+`0e6d5e2806be757d7288cc1ae6f7df31086f86d7`; verify remote references
+and accepted tags without changing them. Final-server shard scaling cannot
+qualify the frozen M2 study. Keep the original policies and artifacts.
+
+Secondary execution requires a reviewed exact schedule, correctness oracle,
+resource budgets and admission checks. In particular, enforce a finite AOF
+write budget including preload, warmup, in-flight writes and framing.
+No timed execution is authorized by this ledger. Do not change production
+semantics or historical experiment thresholds. Before release reconcile all
+rows, verify CI, document explicit operator-approved exceptions, and review
+public artifacts for private paths and sensitive data.
