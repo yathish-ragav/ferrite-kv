@@ -1,5 +1,5 @@
-# Independent build and benign supervisor qualification. Dispatch after review.
-name: M7C locked build and supervisor qualification
+# One explicitly authorized hosted protocol verification on the existing review ref.
+name: M7C final hosted protocol verification
 on:
   push:
     branches:
@@ -59,6 +59,8 @@ jobs:
           printf '%s  %s\n' d2a8eb090633e053bcb34b1d5d6977d5109c9169ffabbb101f6bc89674cfdd99 structured_encoder-seeds.tsv | sha256sum -c
       - name: Qualify the supervisor with benign fixtures only
         run: bash fuzz/ci/qualify-supervisor.sh
+      - name: Execute approved protocol robustness verification
+        run: bash fuzz/ci/verify-coverage.sh
       - name: Verify source and hash collected evidence
         if: ${{ !cancelled() && steps.initialize.outcome == 'success' }}
         shell: bash
@@ -69,11 +71,11 @@ jobs:
           sha256sum -c "$M7C_STAGE/evidence/source.sha256"
           (cd "$M7C_STAGE/evidence" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$M7C_STAGE/evidence.sha256"
           mv "$M7C_STAGE/evidence.sha256" "$M7C_STAGE/evidence/manifest.sha256"
-      - name: Preserve build and benign fixture evidence
+      - name: Preserve qualification and encrypted verification evidence
         if: always() && env.M7C_STAGE != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: m7c-build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: m7c-verification-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.M7C_STAGE }}/evidence/
           if-no-files-found: error
           retention-days: 14
