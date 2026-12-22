@@ -38,3 +38,35 @@ class CampaignTests(unittest.TestCase):
         trials[0]['rate'] = 200
         with self.assertRaises(RuntimeError):
             aggregate(trials)
+
+    def test_admission_recovery(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from campaign import admission
+        def run(temps, expected=None, throttle_at=None):
+            clock = [0]
+            def sample(root):
+                t = clock[0]
+                return dict(time=t, memory=5*1024**3, disk=11*1024**3,
+                            throttle={'cpu': int(t == throttle_at)},
+                            temperatures={'sensor': temps(t)},
+                            cpu=f'cpu 0 0 0 {100*t} 0 0 0 0')
+            baseline = sample(None)
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch('campaign.sample', side_effect=sample), \
+                 patch('campaign.time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('campaign.time.sleep', side_effect=lambda n: clock.__setitem__(0, clock[0]+n)):
+                path = Path(directory)/'admission.jsonl'
+                if expected:
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        admission(Path(directory), baseline, path)
+                else:
+                    admission(Path(directory), baseline, path)
+                self.assertEqual(len(path.read_text().splitlines()), clock[0]+1)
+                return clock[0]
+        self.assertEqual(run(lambda t: 50000), 7)
+        self.assertEqual(run(lambda t: 56000 if t == 6 else 50000), 9)
+        self.assertEqual(run(lambda t: 56000 if t else 50000, 'recovery timeout'), 120)
+        self.assertEqual(run(lambda t: 85000 if t == 3 else 50000, 'thermal ceiling'), 3)
+        self.assertEqual(run(lambda t: 50000, 'throttle counters changed', 3), 3)

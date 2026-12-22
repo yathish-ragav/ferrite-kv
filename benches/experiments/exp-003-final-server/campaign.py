@@ -49,18 +49,35 @@ def idle_fraction(a, b):
 
 
 def admission(root, baseline, path):
-    a = sample(root)
-    time.sleep(2)
-    b = sample(root)
-    path.write_text(json.dumps([a,b], indent=2))
-    for s in (a,b):
-        guard(s, baseline)
-        guard(s)
-        qualification_guard(s,a)
-        if s['temperatures'].keys() != baseline['temperatures'].keys() or any(v > baseline['temperatures'][k]+5000 for k,v in s['temperatures'].items()):
-            raise RuntimeError('host not thermally recovered')
-    if idle_fraction(a,b) < .75:
-        raise RuntimeError('background CPU load exceeds 25%')
+    """One bounded recovery window; never retry a measured workload."""
+    start = time.monotonic()
+    previous = None
+    candidate = None
+    with path.open('x') as log:
+        while True:
+            current = sample(root)
+            log.write(json.dumps(current) + '\n'); log.flush()
+            guard(current, baseline)
+            guard(current)
+            qualification_guard(current, previous if previous is not None else current)
+            previous = current
+            if current['temperatures'].keys() != baseline['temperatures'].keys():
+                raise RuntimeError('thermal sensor set changed')
+            elapsed = time.monotonic() - start
+            if elapsed >= 120:
+                raise RuntimeError('admission recovery timeout')
+            recovered = all(v <= baseline['temperatures'][k] + 5000
+                            for k, v in current['temperatures'].items())
+            if not recovered:
+                candidate = None
+            elif elapsed >= 5:
+                if candidate is None:
+                    candidate = current
+                elif current['time'] - candidate['time'] >= 2:
+                    if idle_fraction(candidate, current) < .75:
+                        raise RuntimeError('background CPU load exceeds 25%')
+                    return
+            time.sleep(1)
 
 
 def hashes(root):
@@ -162,8 +179,7 @@ def run(root, out, plan, result, screen=False):
     qualification_guard(baseline,baseline)
     for i, spec in enumerate(plan):
         name = f'{i:02d}-{spec["engine"]}'
-        cooldown(root,baseline,out/f'{name}-cooldown.jsonl')
-        admission(root,baseline,out/f'{name}-admission.json')
+        admission(root,baseline,out/f'{name}-admission.jsonl')
         rate = trial(root,out/name,image=image,seconds=SECONDS,qualification=True, campaign_baseline=baseline, controlled=True,
                      **{k:spec[k] for k in ('engine','clients','pipeline','percent','seed')})
         row = json.loads((out/name/'driver.json').read_text())

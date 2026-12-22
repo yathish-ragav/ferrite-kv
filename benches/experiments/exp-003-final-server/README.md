@@ -59,3 +59,10 @@ on the recorded host. These are not exclusive reservations. The network paths
 and statistical thresholds remain unchanged. Historical pilots remain unrestricted.
 Run campaign.py --screen --output PATH for one pair per row (12 trials) before
 primary execution. Screening is not primary evidence or repeatability proof.
+
+Pre-trial recovery and admission share one 120-second budget. After at least
+five seconds, recovered samples spanning at least two seconds are required,
+with no intervening sampled recovery violation and at least 75% host CPU idle.
+Every sample is preserved in the admission JSONL. Hard guard failures and
+excess background CPU load abort; measured workloads are never retried.
+Final cooldown is unchanged.
