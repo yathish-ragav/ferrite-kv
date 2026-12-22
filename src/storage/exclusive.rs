@@ -11,7 +11,7 @@ use crate::persistence::{CodecError, Effect, MAX_BULK, validate_del_bounds};
 pub(crate) mod composite;
 mod recovery;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 pub(crate) struct Exclusive {
     store: Store,
@@ -68,6 +68,7 @@ pub(crate) struct Prepared<'s, 'a> {
     next: Accounting,
     effect: Option<Effect<'a>>,
     result: usize,
+    expired: usize,
 }
 
 impl Prepared<'_, '_> {
@@ -126,6 +127,13 @@ impl Prepared<'_, '_> {
             "injected application interruption"
         );
         *self.store.accounting.get_mut() = self.next;
+        if let Some(m) = &self.store.metrics {
+            m.accounting(self.next.entries, self.next.payload_bytes);
+            m.add(
+                crate::metrics::Field::ExpiredRemovedTotal,
+                self.expired as u128,
+            );
+        }
         self.result
     }
 }
@@ -150,8 +158,22 @@ impl Exclusive {
         max_memory_bytes: Option<usize>,
     ) -> Result<Self, StorageError> {
         Ok(Self {
-            store: Store::with_clock_and_memory(limits, shards, clock, max_memory_bytes)?,
+            store: Store::with_metrics(
+                limits,
+                shards,
+                clock,
+                super::MemoryPolicy::noeviction(max_memory_bytes)?,
+                true,
+                None,
+            )?,
         })
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn attach_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::Metrics>) {
+        let usage = *self.store.accounting.get_mut();
+        metrics.accounting(usage.entries, usage.payload_bytes);
+        self.store.metrics = Some(metrics);
     }
 
     pub(crate) fn totals(&mut self) -> (usize, usize, usize) {
@@ -205,6 +227,7 @@ impl Exclusive {
             next,
             effect: Some(effect),
             result: 1,
+            expired: 0,
         })
     }
 
@@ -260,6 +283,7 @@ impl Exclusive {
             });
         }
         let result = live.len();
+        let expired = targets.len() - result;
         let effect = (result != 0).then_some(Effect::Del(live));
         if let Some(effect) = &effect {
             effect
@@ -272,6 +296,7 @@ impl Exclusive {
             edit: Edit::Delete(targets),
             effect,
             result,
+            expired,
         })
     }
 
@@ -343,6 +368,7 @@ impl Exclusive {
             edit,
             effect: Some(effect),
             result: 1,
+            expired: 0,
         })
     }
 }
@@ -419,6 +445,7 @@ impl Exclusive {
     ) -> Result<usize, E> {
         use super::maintenance::{CANDIDATES_PER_SHARD, SHARDS_PER_CYCLE};
         let mut removed = 0;
+        let mut inspected = 0;
         let count = self.store.shards.len();
         for _ in 0..count.min(SHARDS_PER_CYCLE) {
             let state = self.store.shards[*cursor].state.get_mut();
@@ -429,10 +456,21 @@ impl Exclusive {
             let Some(now) = self.store.clock.sample() else {
                 continue;
             };
-            removed += state
-                .sweep(self.store.accounting.get_mut(), now, CANDIDATES_PER_SHARD)
-                .1;
+            let usage = self.store.accounting.get_mut();
+            let (visited, reclaimed) = state.sweep(usage, now, CANDIDATES_PER_SHARD);
+            inspected += visited;
+            removed += reclaimed;
             publish(now)?;
+            if let Some(m) = &self.store.metrics {
+                m.accounting(usage.entries, usage.payload_bytes);
+                m.add(
+                    crate::metrics::Field::ExpiredRemovedTotal,
+                    reclaimed as u128,
+                );
+            }
+        }
+        if let Some(m) = &self.store.metrics {
+            m.maintenance(inspected, removed);
         }
         Ok(removed)
     }

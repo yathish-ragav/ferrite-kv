@@ -20,6 +20,7 @@ pub(super) struct Plan {
     pub(super) next: Accounting,
     pub(super) nonce: Option<u64>,
     pub(super) time: Option<u64>,
+    pub(super) target_expired: bool,
 }
 
 impl Plan {
@@ -29,6 +30,7 @@ impl Plan {
             next,
             nonce: None,
             time,
+            target_expired: false,
         }
     }
 
@@ -47,13 +49,21 @@ impl Plan {
         current: &mut Accounting,
         key: &[u8],
         set: PreparedSet,
-    ) {
+    ) -> (usize, usize) {
+        let mut live = 0;
+        let mut expired = usize::from(self.target_expired);
         for victim in self.victims.iter().flatten() {
             shard
                 .remove_resident(&victim.key, current, |_| ())
                 .expect("planned resident");
+            if victim.live {
+                live += 1;
+            } else {
+                expired += 1;
+            }
         }
         self.install_target(shard, current, key, set);
+        (live, expired)
     }
 
     pub(super) fn install_target(
@@ -256,6 +266,10 @@ impl Store {
         }
         plan.next = admission?;
         plan.time = now;
+        // The pressure decision already sampled time for a volatile candidate.
+        // Classify replacement at that same time without another sample or lookup.
+        plan.target_expired =
+            now.is_some_and(|time| old.is_some_and(|entry| !entry.is_live(|| time)));
         let mut keys = [&[][..]; MAX_REMOVALS];
         let count = plan.live_keys(&mut keys);
         check_effect_size(&keys[..count], key, value_len)?;

@@ -646,6 +646,14 @@ the OS page cache available. Neither method qualifies hardware durability.
 
 ## Supervision and shutdown
 
+M7E distinguishes fatal service failure from actual owner failure. Listener
+or handler invariant failure cuts off insertion and signals all sessions
+before joining handlers. A healthy owner retains its FIFO obligations and
+checked close under the existing absolute drain deadline even when the
+executable returns failure. Owner failure still discards unstarted turns
+and requires recovery. See the [runtime lifecycle contract](RELIABILITY.md#runtime-lifecycle-contract).
+
+
 Register shutdown signals before recovery. The executable must supervise
 owner readiness, progress, failure and exit alongside signals and the
 listener. A stop during recovery prevents bind and discards private state

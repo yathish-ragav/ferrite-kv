@@ -1,0 +1,24 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+     Running unittests src/lib.rs (target/debug/build/ferrite-kv/074cc8cef5b46354/out/ferrite_kv-074cc8cef5b46354)
+
+running 4 tests
+R8 V1 composite=false Always
+
+thread 'persistence::owner::tests::m7d::owner_fault_matrix' (103617) panicked at src/persistence/owner/tests/m7d.rs:139:17:
+assertion `left == right` failed
+  left: [70, 75, 65, 49, 138, 204, 71, 217, 68, 209, 193, 117, 67, 42, 134, 12, 152, 195, 64, 169, 228, 15, 214, 78, 70, 75, 82, 49, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 27, 228, 15, 214, 78, 62, 140, 76, 242, 42, 51, 13, 10, 36, 51, 13, 10, 83, 69, 84, 13, 10, 36, 49, 13, 10, 97, 13, 10, 36, 49, 13, 10, 120, 13, 10, 5, 221, 230, 27, 70, 75, 82, 49, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 36, 5, 221, 230, 27, 131, 73, 213, 248, 42, 51, 13, 10, 36, 57, 13, 10, 80, 69, 88, 80, 73, 82, 69, 65, 84, 13, 10, 36, 49, 13, 10, 97, 13, 10, 36, 52, 13, 10, 49, 49, 48, 48, 13, 10, 186, 183, 193, 182, 70, 75, 82, 49, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 28, 186, 183, 193, 182, 71, 127, 165, 32, 42, 51, 13, 10, 36, 51, 13, 10, 83, 69, 84, 13, 10, 36, 49, 13, 10, 98, 13, 10, 36, 50, 13, 10, 0, 255, 13, 10, 142, 219, 118, 15]
+ right: [70, 75, 65, 49, 138, 204, 71, 217, 68, 209, 193, 117, 67, 42, 134, 12, 152, 195, 64, 169, 228, 15, 214, 78, 70, 75, 82, 49, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 27, 228, 15, 214, 78, 62, 140, 76, 242, 42, 51, 13, 10, 36, 51, 13, 10, 83, 69, 84, 13, 10, 36, 49, 13, 10, 97, 13, 10, 36, 49, 13, 10, 120, 13, 10, 5, 221, 230, 27, 70, 75, 82, 49, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 36, 5, 221, 230, 27, 131, 73, 213, 248, 42, 51, 13, 10, 36, 57, 13, 10, 80, 69, 88, 80, 73, 82, 69, 65, 84, 13, 10, 36, 49, 13, 10, 97, 13, 10, 36, 52, 13, 10, 49, 49, 48, 48, 13, 10, 186, 183, 193, 182]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test persistence::owner::tests::m7d::owner_fault_matrix ... FAILED
+test persistence::owner::tests::m7d::offline_damage_and_restart_matrix ... ok
+test persistence::owner::tests::m7d::scripted_write_matrix ... ok
+test persistence::owner::tests::m7d::recovery_and_repair_fault_matrix ... ok
+
+failures:
+
+failures:
+    persistence::owner::tests::m7d::owner_fault_matrix
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 356 filtered out; finished in 45.76s
+
+error: test failed, to rerun pass `--lib`

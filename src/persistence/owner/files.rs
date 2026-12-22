@@ -22,6 +22,8 @@ use nix::{
 };
 
 use super::{Error, Result, Stage, point, write_all};
+#[cfg(test)]
+use super::{StartupStage, readiness};
 use crate::persistence::{Format, METADATA_BYTES, Metadata, Prologue};
 
 pub(super) const AOF: &str = "data.aof";
@@ -93,10 +95,20 @@ fn directory(path: &Path) -> Result<File> {
             return Err(Error::UnsafePath);
         }
         let child = File::from(openat(&parent, name, flags, Mode::empty())?);
+        #[cfg(test)]
+        assert_ne!(
+            nix::fcntl::fcntl(&child, nix::fcntl::FcntlArg::F_GETFD).unwrap()
+                & nix::libc::FD_CLOEXEC,
+            0
+        );
         if parts.peek().is_none() {
             private_dir(&child)?;
             filesystem(&child)?;
+            #[cfg(test)]
+            readiness::start(StartupStage::ParentDirectorySync);
             parent.sync_all()?;
+            #[cfg(test)]
+            readiness::end(StartupStage::ParentDirectorySync);
         }
         parent = child;
     }
@@ -144,6 +156,11 @@ fn regular(dir: &File, name: &str, flags: OFlag, create: bool) -> Result<File> {
         flags |= OFlag::O_CREAT | OFlag::O_EXCL;
     }
     let file = File::from(openat(dir, name, flags, Mode::S_IRUSR | Mode::S_IWUSR)?);
+    #[cfg(test)]
+    assert_ne!(
+        nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFD).unwrap() & nix::libc::FD_CLOEXEC,
+        0
+    );
     verify(dir, name, &file)?;
     if mount_id(dir)? != mount_id(&file)?
         || before.is_some_and(|ino| file.metadata().map_or(true, |m| m.ino() != ino))
@@ -163,7 +180,19 @@ struct Ownership {
 
 impl Ownership {
     fn acquire(file: File) -> Result<Self> {
-        file.try_lock().map_err(|e| match e {
+        let acquired = file.try_lock();
+        #[cfg(test)]
+        {
+            tests::trace_lock(&file, &format!("acquire {acquired:?}"));
+            if matches!(acquired, Err(TryLockError::WouldBlock))
+                && (std::thread::current().name().is_some_and(|name| {
+                    name.ends_with("composite_is_one_record_and_recovers_under_both_policies")
+                }) || std::env::var_os("FERRITE_TEST_CRASH_POINT").is_some())
+            {
+                tests::snapshot_lock(&file);
+            }
+        }
+        acquired.map_err(|e| match e {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Error(e) => Error::from(e),
         })?;
@@ -189,7 +218,10 @@ impl Ownership {
         let file = self.file.take().expect("ownership descriptor");
         // On unlock failure, close the descriptor and report the error.
         // A surviving inherited descriptor may retain the lock.
-        file.unlock()?;
+        let unlocked = file.unlock();
+        #[cfg(test)]
+        tests::trace_lock(&file, &format!("checked unlock {unlocked:?}"));
+        unlocked?;
         close(file)?;
         Ok(())
     }
@@ -203,7 +235,9 @@ impl Drop for Ownership {
             // Drop cannot report unlock errors. Closing the descriptor still
             // allows the kernel to release the lock when its last reference
             // disappears. Never unlock from an inheriting process.
-            let _ = file.unlock();
+            let _unlocked = file.unlock();
+            #[cfg(test)]
+            tests::trace_lock(file, &format!("drop unlock {_unlocked:?}"));
         }
     }
 }
@@ -219,7 +253,9 @@ pub(super) struct Directory {
 impl Directory {
     #[cfg(test)]
     pub(super) fn clone_lock(&self) -> File {
-        self.lock.file().try_clone().unwrap()
+        let clone = self.lock.file().try_clone().unwrap();
+        tests::trace_lock(&clone, "clone");
+        clone
     }
 
     pub(super) fn progress(&self) -> bool {
@@ -227,11 +263,22 @@ impl Directory {
     }
 
     pub(super) fn acquire(path: &Path, initialize: bool, format: Format) -> Result<Self> {
+        #[cfg(test)]
+        readiness::start(StartupStage::DirectoryTraversal);
         let dir = directory(path)?;
+        #[cfg(test)]
+        readiness::end(StartupStage::DirectoryTraversal);
+        #[cfg(test)]
+        readiness::start(StartupStage::LockValidation);
         let lock = match regular(&dir, LOCK, OFlag::O_RDWR, false) {
             Err(Error::UnexpectedFiles) if initialize => regular(&dir, LOCK, OFlag::O_RDWR, true)?,
             result => result?,
         };
+        #[cfg(test)]
+        {
+            readiness::end(StartupStage::LockValidation);
+            readiness::start(StartupStage::LockAcquisition);
+        }
         let lock = Ownership::acquire(lock)?;
         let this = Self {
             progress: None,
@@ -240,7 +287,11 @@ impl Directory {
             lock,
         };
         this.check()?;
+        #[cfg(test)]
+        readiness::end(StartupStage::LockAcquisition);
         if initialize {
+            #[cfg(test)]
+            readiness::start(StartupStage::LockContentsValidation);
             let mut entries = Dir::openat(
                 &this.dir,
                 ".",
@@ -254,8 +305,19 @@ impl Directory {
                     return Err(Error::UnexpectedFiles);
                 }
             }
+            #[cfg(test)]
+            {
+                readiness::end(StartupStage::LockContentsValidation);
+                readiness::start(StartupStage::LockFileSync);
+            }
             this.lock.file().sync_all()?;
+            #[cfg(test)]
+            readiness::end(StartupStage::LockFileSync);
+            #[cfg(test)]
+            readiness::start(StartupStage::LockDirectorySync);
             this.dir.sync_all()?;
+            #[cfg(test)]
+            readiness::end(StartupStage::LockDirectorySync);
         }
         Ok(this)
     }
@@ -267,7 +329,14 @@ impl Directory {
     }
 
     pub(super) fn open_aof(&self, create: bool) -> Result<File> {
-        regular(&self.dir, AOF, OFlag::O_RDWR | OFlag::O_APPEND, create)
+        #[cfg(test)]
+        readiness::start(StartupStage::AofValidation);
+        let result = regular(&self.dir, AOF, OFlag::O_RDWR | OFlag::O_APPEND, create);
+        #[cfg(test)]
+        if result.is_ok() {
+            readiness::end(StartupStage::AofValidation);
+        }
+        result
     }
 
     pub(super) fn check_aof(&self, file: &File, end: u64) -> Result<()> {
@@ -305,21 +374,40 @@ impl Directory {
     pub(super) fn remove_stale(&self) -> Result<()> {
         if self.check_stale()? {
             unlinkat(&self.dir, TEMP, UnlinkatFlags::NoRemoveDir)?;
+            #[cfg(test)]
+            readiness::start(StartupStage::StaleDirectorySync);
             self.dir.sync_all()?;
+            #[cfg(test)]
+            readiness::end(StartupStage::StaleDirectorySync);
         }
         Ok(())
     }
 
     pub(super) fn publish(&self, prior: Option<Metadata>, next: Metadata) -> Result<()> {
+        #[cfg(test)]
+        readiness::start(StartupStage::MetadataValidation);
         self.check()?;
         let encoded = next.encode_versioned(self.format)?;
         let mut temp = regular(&self.dir, TEMP, OFlag::O_WRONLY, true)?;
+        #[cfg(test)]
+        {
+            readiness::end(StartupStage::MetadataValidation);
+            readiness::start(StartupStage::MetadataWrite);
+        }
         point(Stage::MetadataWrite)?;
         write_all(&mut temp, &encoded)?;
+        #[cfg(test)]
+        readiness::end(StartupStage::MetadataWrite);
         self.progress();
+        #[cfg(test)]
+        readiness::start(StartupStage::MetadataSync);
         point(Stage::MetadataSync)?;
         temp.sync_all()?;
+        #[cfg(test)]
+        readiness::end(StartupStage::MetadataSync);
         self.progress();
+        #[cfg(test)]
+        readiness::start(StartupStage::MetadataVerification);
         verify(&self.dir, TEMP, &temp)?;
         close(temp)?;
         let flags = if let Some(old) = prior {
@@ -330,12 +418,23 @@ impl Directory {
         } else {
             RenameFlags::RENAME_NOREPLACE
         };
+        #[cfg(test)]
+        {
+            readiness::end(StartupStage::MetadataVerification);
+            readiness::start(StartupStage::MetadataReplace);
+        }
         point(Stage::Replace)?;
         renameat2(&self.dir, TEMP, &self.dir, META, flags)?;
+        #[cfg(test)]
+        readiness::end(StartupStage::MetadataReplace);
         self.progress();
+        #[cfg(test)]
+        readiness::start(StartupStage::MetadataDirectorySync);
         point(Stage::DirectorySync)?;
         self.dir.sync_all()?;
         self.progress();
+        #[cfg(test)]
+        readiness::end(StartupStage::MetadataDirectorySync);
         Ok(())
     }
 
@@ -380,26 +479,318 @@ pub(super) fn random_id() -> Result<[u8; 16]> {
     Ok(database_id)
 }
 
-pub(super) fn initialize(dir: &Directory, aof: &mut File) -> Result<Metadata> {
+pub(super) fn initialize_observed(
+    dir: &Directory,
+    aof: &mut File,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Result<Metadata> {
     let prologue = Prologue {
         database_id: random_id()?,
     };
     point(Stage::PrologueWrite)?;
     write_all(aof, &prologue.encode_versioned(dir.format))?;
     dir.progress();
+    #[cfg(test)]
+    readiness::start(StartupStage::PrologueSync);
+    let observation = super::BarrierObservation::new(metrics);
     point(Stage::PrologueSync)?;
     aof.sync_all()?;
+    #[cfg(test)]
+    readiness::end(StartupStage::PrologueSync);
     dir.progress();
+    #[cfg(test)]
+    readiness::start(StartupStage::PrologueDirectorySync);
     point(Stage::PrologueDirectory)?;
     dir.sync()?;
+    #[cfg(test)]
+    readiness::end(StartupStage::PrologueDirectorySync);
     let metadata = Metadata::initial_versioned(dir.format, prologue);
     dir.publish(None, metadata)?;
+    observation.success();
     Ok(metadata)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    const PROC_LIMIT: usize = 64 * 1024;
+
+    fn bounded_proc(path: &Path, limit: usize) -> std::io::Result<(String, bool)> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > limit;
+        bytes.truncate(limit);
+        if truncated {
+            // Discard the partial last record, including a partial PID.
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|b| b.is_ascii_whitespace())
+                    .map_or(0, |i| i + 1),
+            );
+        }
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    }
+
+    fn lock_identity(field: &str, dev: u64, inode: u64) -> bool {
+        let mut fields = field.split(':');
+        let major = fields.next().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let minor = fields.next().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let ino = fields.next().and_then(|s| s.parse::<u64>().ok());
+        major == Some(nix::sys::stat::major(dev))
+            && minor == Some(nix::sys::stat::minor(dev))
+            && ino == Some(inode)
+            && fields.next().is_none()
+    }
+
+    // Snapshot matching identities only. Procfs changes while we inspect it;
+    // report caps, read failures and raced descriptors as incomplete evidence.
+    pub(super) fn snapshot_lock(file: &File) {
+        let target = file.metadata().unwrap();
+        let mut pids = std::collections::BTreeSet::from([process::id()]);
+        let mut incomplete = false;
+        match std::fs::read_dir("/proc/self/task") {
+            Ok(tasks) => {
+                for (index, task) in tasks.enumerate() {
+                    if index == 256 {
+                        incomplete = true;
+                        break;
+                    }
+                    let Ok(task) = task else {
+                        incomplete = true;
+                        continue;
+                    };
+                    match bounded_proc(&task.path().join("children"), 4096) {
+                        Ok((children, truncated)) => {
+                            incomplete |= truncated;
+                            for pid in children.split_whitespace() {
+                                match pid.parse::<u32>() {
+                                    Ok(pid) if pids.len() < 128 => {
+                                        pids.insert(pid);
+                                    }
+                                    Ok(pid) if pids.contains(&pid) => (),
+                                    _ => incomplete = true,
+                                }
+                            }
+                        }
+                        Err(_) => incomplete = true,
+                    }
+                }
+            }
+            Err(_) => incomplete = true,
+        }
+        let mut matches = 0;
+        for pid in pids {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+                incomplete = true;
+                continue;
+            };
+            for (index, entry) in fds.enumerate() {
+                if index == 1024 {
+                    incomplete = true;
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    incomplete = true;
+                    continue;
+                };
+                let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                    incomplete = true;
+                    continue;
+                };
+                if metadata.dev() == target.dev() && metadata.ino() == target.ino() {
+                    if matches == 32 {
+                        incomplete = true;
+                        break;
+                    }
+                    matches += 1;
+                    let fd = entry.file_name();
+                    let info = bounded_proc(
+                        Path::new(&format!("/proc/{pid}/fdinfo/{}", fd.to_string_lossy())),
+                        4096,
+                    );
+                    incomplete |= !matches!(info, Ok((_, false)));
+                    // The descriptor may have been replaced while reading fdinfo.
+                    if !std::fs::metadata(entry.path())
+                        .is_ok_and(|m| m.dev() == target.dev() && m.ino() == target.ino())
+                    {
+                        incomplete = true;
+                        continue;
+                    }
+                    eprintln!("matching lock pid={pid} fd={fd:?} info={info:?}");
+                }
+            }
+        }
+        match bounded_proc(Path::new("/proc/locks"), PROC_LIMIT) {
+            Ok((locks, truncated)) => {
+                incomplete |= truncated;
+                // Ignore an incomplete final line if the byte cap was hit.
+                let locks = if truncated {
+                    locks.rsplit_once('\n').map_or("", |(complete, _)| complete)
+                } else {
+                    &locks
+                };
+                for (index, line) in locks
+                    .lines()
+                    .filter(|line| {
+                        line.split_whitespace()
+                            .any(|field| lock_identity(field, target.dev(), target.ino()))
+                    })
+                    .enumerate()
+                {
+                    if index == 32 {
+                        incomplete = true;
+                        break;
+                    }
+                    eprintln!("matching lock entry {line}");
+                }
+                eprintln!("/proc/locks truncated={truncated}");
+            }
+            Err(error) => {
+                incomplete = true;
+                eprintln!("/proc/locks unavailable: {error}");
+            }
+        }
+        eprintln!(
+            "lock snapshot dev={} inode={} incomplete={incomplete}",
+            target.dev(),
+            target.ino()
+        );
+    }
+
+    #[test]
+    fn lock_snapshot_caps_reads_and_matches_device_and_inode() {
+        let tmp = super::super::tests::Temp::new();
+        let path = tmp.0.join("proc-fixture");
+        std::fs::write(&path, b"123 456 789").unwrap();
+        assert_eq!(bounded_proc(&path, 6).unwrap(), ("123 ".into(), true));
+        assert_eq!(
+            bounded_proc(&path, 11).unwrap(),
+            ("123 456 789".into(), false)
+        );
+        let dev = nix::sys::stat::makedev(0xab, 0x1fe);
+        assert!(lock_identity("ab:1fe:123", dev, 123));
+        assert!(!lock_identity("ac:1fe:123", dev, 123));
+        assert!(!lock_identity("ab:1ff:123", dev, 123));
+        assert!(!lock_identity("ab:1fe:124", dev, 123));
+        assert!(!lock_identity("ab:1fe:123:4", dev, 123));
+    }
+
+    pub(in crate::persistence) fn trace_lock(file: &File, event: &str) {
+        if std::env::var_os("FERRITE_TEST_LOCK_TRACE").is_none() {
+            return;
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let fd = file.as_raw_fd();
+        let metadata = file.metadata().unwrap();
+        let flags = nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_GETFD);
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"));
+        eprintln!(
+            "lock offset={:?} pid={} case={:?} event={event} path={path:?} dev={} inode={} fd={fd} fd_flags={flags:?}",
+            START.get_or_init(std::time::Instant::now).elapsed(),
+            process::id(),
+            std::thread::current().name(),
+            metadata.dev(),
+            metadata.ino()
+        );
+    }
+
+    #[test]
+    fn inherited_lock_real_child_retention_and_death() {
+        use super::super::{Durability, FileOwner, OpenMode};
+        use crate::persistence::owner::tests::{memory, process as harness};
+        use std::{io::stdin, os::fd::AsFd, os::unix::process::ExitStatusExt};
+        const MODE: &str = "FERRITE_TEST_INHERIT_MODE";
+        if let Ok(mode) = std::env::var(MODE) {
+            harness::connect_child();
+            let retained = File::from(stdin().as_fd().try_clone_to_owned().unwrap());
+            trace_lock(&retained, "child inherited stdin");
+            if mode == "death" {
+                let owner = Ownership::acquire(retained).unwrap();
+                harness::announce("held", "acquired");
+                harness::seal_child();
+                harness::await_permit();
+                owner.close().unwrap();
+            } else {
+                let owner = Ownership {
+                    file: Some(retained),
+                    pid: std::env::var("FERRITE_TEST_ACQUIRING_PID")
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                };
+                if mode == "close" {
+                    assert_eq!(owner.close(), Err(Error::Stopped));
+                } else {
+                    drop(owner);
+                }
+                // stdin itself still retains the same open file description.
+                harness::announce("held", "foreign-guard");
+                harness::await_permit();
+            }
+            return;
+        }
+        for format in [Format::V1, Format::V2] {
+            let tmp = Temp::new();
+            let options = memory::options(format, false);
+            let open = |mode| FileOwner::open_versioned(&tmp.0, mode, Durability::Never, options);
+            open(OpenMode::Initialize).unwrap().close().unwrap();
+            for mode in ["close", "drop"] {
+                let owner = Directory::acquire(&tmp.0, false, format).unwrap();
+                let inherited = owner.clone_lock();
+                assert_eq!(
+                    nix::fcntl::fcntl(&inherited, nix::fcntl::FcntlArg::F_GETFD).unwrap()
+                        & nix::libc::FD_CLOEXEC,
+                    nix::libc::FD_CLOEXEC
+                );
+                let mut child = harness::Process::launch(&tmp, mode, |command| {
+                    command
+                        .env(MODE, mode)
+                        .env("FERRITE_TEST_ACQUIRING_PID", process::id().to_string())
+                        .stdin(inherited);
+                });
+                assert_eq!(child.expect("held").unwrap(), "foreign-guard");
+                let retained = std::fs::metadata(format!("/proc/{}/fd/0", child.pid())).unwrap();
+                let lock = owner.lock.file().metadata().unwrap();
+                assert_eq!((retained.dev(), retained.ino()), (lock.dev(), lock.ino()));
+                assert!(matches!(open(OpenMode::Reopen), Err(Error::Busy)));
+                if mode == "close" {
+                    owner.close().unwrap();
+                } else {
+                    drop(owner);
+                }
+                let reopened = open(OpenMode::Reopen).unwrap();
+                assert!(matches!(open(OpenMode::Reopen), Err(Error::Busy)));
+                child.permit();
+                assert!(child.finish(false).unwrap().success());
+                assert!(matches!(open(OpenMode::Reopen), Err(Error::Busy)));
+                reopened.close().unwrap();
+            }
+            let retained = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(tmp.0.join(LOCK))
+                .unwrap();
+            let mut child = harness::Process::launch(&tmp, "death", |command| {
+                command
+                    .env(MODE, "death")
+                    .stdin(retained.try_clone().unwrap());
+            });
+            assert_eq!(child.expect_terminal("held").unwrap(), "acquired");
+            assert!(matches!(open(OpenMode::Reopen), Err(Error::Busy)));
+            assert_eq!(
+                child.finish(true).unwrap().signal(),
+                Some(nix::libc::SIGKILL)
+            );
+            assert!(matches!(open(OpenMode::Reopen), Err(Error::Busy)));
+            drop(retained);
+            open(OpenMode::Reopen).unwrap().close().unwrap();
+        }
+    }
+
     use crate::persistence::owner::tests::Temp;
     use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 

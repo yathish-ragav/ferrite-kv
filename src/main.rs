@@ -1,5 +1,6 @@
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use ferrite_kv::error::FerriteError;
 use ferrite_kv::server::listener::BoundListener;
 use ferrite_kv::storage::Store;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -59,6 +60,7 @@ async fn run_server() -> Result<(), FerriteError> {
     let literal_password = std::env::var_os("FERRITE_PASSWORD");
     tokio::pin!(signal);
     let requires_file_io = password_file.is_some() && literal_password.is_none();
+    let grace = config.shutdown_grace_period;
     let max_memory = std::env::var_os("FERRITE_MAX_MEMORY_BYTES");
     let eviction = std::env::var_os("FERRITE_EVICTION_POLICY");
     let format = std::env::var_os("FERRITE_AOF_FORMAT");
@@ -78,22 +80,10 @@ async fn run_server() -> Result<(), FerriteError> {
         )?;
         Ok::<_, ConfigError>((config, persistence, policy, memory))
     };
-    let load = async move {
-        if requires_file_io {
-            tokio::task::spawn_blocking(load)
-                .await
-                .map_err(|_| ConfigError::InvalidSecurity)?
-        } else {
-            load()
-        }
-    };
-    let (config, persistence, policy, memory) = tokio::select! {
-        biased;
-        signal = &mut signal => {
-            info!(signal, "FerriteKV shutdown initiated");
-            return Ok(());
-        }
-        result = load => result?,
+    let Some((config, persistence, policy, memory)) =
+        preflight(load, requires_file_io, grace, signal.as_mut()).await?
+    else {
+        return Ok(());
     };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if let Some(settings) = persistence {
@@ -120,20 +110,92 @@ async fn run_server() -> Result<(), FerriteError> {
 
     let (shutdown, receiver) = watch::channel(false);
     let maintenance = maintain(Arc::clone(&store), receiver.clone());
-    let server = socket.run_memory(store, receiver);
-    supervise(signal, server, maintenance, shutdown).await
+    let server = socket.run_memory_supervised(store.clone(), shutdown.clone());
+    let result = supervise_observed(signal, server, maintenance, shutdown, Some(&store)).await;
+    if result.is_ok() {
+        store.reliability_stopped();
+    } else {
+        store.reliability_failed();
+    }
+    result
 }
 
+// A blocking credential load cannot be cancelled by dropping its waiter.
+async fn preflight<T: Send + 'static>(
+    load: impl FnOnce() -> Result<T, ConfigError> + Send + 'static,
+    blocking: bool,
+    grace: Duration,
+    mut signal: std::pin::Pin<&mut impl Future<Output = &'static str>>,
+) -> Result<Option<T>, FerriteError> {
+    // Do not submit blocking work if shutdown is already observable.
+    tokio::select! {
+        biased;
+        signal = &mut signal => {
+            info!(signal, "FerriteKV shutdown initiated");
+            return Ok(None);
+        }
+        () = std::future::ready(()) => {}
+    }
+    let result = if blocking {
+        let mut loader = tokio::task::spawn_blocking(load);
+        tokio::select! {
+            biased;
+            signal = &mut signal => {
+                let deadline = Instant::now() + grace;
+                info!(signal, "FerriteKV shutdown initiated");
+                // Keep ownership through disposal, including a completed
+                // credential result. Runtime teardown would otherwise wait
+                // indefinitely for a blocked syscall.
+                match timeout_at(deadline, &mut loader).await {
+                    Ok(result) if Instant::now() < deadline => {
+                        drop(result.map_err(|_| ConfigError::InvalidSecurity)?);
+                        return Ok(None);
+                    }
+                    _ => std::process::exit(1),
+                }
+            }
+            result = &mut loader => result.map_err(|_| ConfigError::InvalidSecurity)?,
+        }
+    } else {
+        load()
+    };
+    // A signal may become ready while the loader's result is being polled.
+    tokio::select! {
+        biased;
+        signal = &mut signal => {
+            info!(signal, "FerriteKV shutdown initiated");
+            Ok(None)
+        }
+        () = std::future::ready(()) => Ok(Some(result?)),
+    }
+}
+
+#[cfg(test)]
 async fn supervise(
     signal: impl Future<Output = &'static str>,
     server: impl Future<Output = Result<(), FerriteError>>,
     maintenance: impl Future<Output = ()>,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), FerriteError> {
+    supervise_observed(signal, server, maintenance, shutdown, None).await
+}
+
+async fn supervise_observed(
+    signal: impl Future<Output = &'static str>,
+    server: impl Future<Output = Result<(), FerriteError>>,
+    maintenance: impl Future<Output = ()>,
+    shutdown: watch::Sender<bool>,
+    store: Option<&Store>,
+) -> Result<(), FerriteError> {
     tokio::pin!(server);
     // Only the listener survives selection. Drop the pinned maintenance
     // future and its store handle before polling the listener for drain.
-    {
+    let failure = {
+        tokio::pin!(maintenance);
+        let maintenance = poll_fn(|cx| {
+            catch_unwind(AssertUnwindSafe(|| maintenance.as_mut().poll(cx)))
+                .map_or_else(|_| std::task::Poll::Ready(Err(())), |poll| poll.map(Ok))
+        });
         tokio::pin!(maintenance);
         tokio::select! {
             biased;
@@ -141,12 +203,29 @@ async fn supervise(
             signal = signal => {
                 info!(signal, "FerriteKV shutdown initiated");
                 shutdown.send_replace(true);
+                None
             }
-            result = &mut server => return result,
-            () = &mut maintenance => {}
+            result = &mut server => {
+                if result.is_err() && let Some(store) = store { store.reliability_failed(); }
+                shutdown.send_replace(true);
+                return result;
+            }
+            result = &mut maintenance => {
+                let failed = result.is_err() || !*shutdown.borrow();
+                if failed && let Some(store) = store { store.reliability_failed(); }
+                shutdown.send_replace(true);
+                failed.then(|| io::Error::other("expiration maintenance failed"))
+            }
         }
+    };
+    let result = server.await;
+    if let Some(error) = failure {
+        if let Err(error) = result {
+            warn!(%error, "listener cleanup failed");
+        }
+        return Err(error.into());
     }
-    server.await?;
+    result?;
     info!("FerriteKV shutdown complete");
     Ok(())
 }
@@ -158,6 +237,7 @@ async fn maintain(store: Arc<Store>, shutdown: watch::Receiver<bool>) {
         driver.cycle();
         let now = Instant::now();
         if warning_due(last_warning, now) && driver.take_clock_failure() {
+            store.reliability_clock_report();
             warn!("expiration clock unavailable since previous check");
             last_warning = Some(now);
         }

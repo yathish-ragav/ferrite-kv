@@ -1,0 +1,83 @@
+# One explicitly authorized hosted protocol verification on the existing review ref.
+name: M7C final hosted protocol verification
+on:
+  push:
+    branches:
+      - 'review/m7c-build-20261222-121509'
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/review/m7c-build-20261222-121509'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TOOLCHAIN: nightly-2026-06-10-x86_64-unknown-linux-gnu
+      BASELINE: 91e2e5739c41de89ad37eb214406232240f85d0f
+      CARGO_BUILD_JOBS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify accepted inputs and initialize private staging
+        id: initialize
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$BASELINE" HEAD
+          git diff --exit-code "$BASELINE" HEAD -- src tests Cargo.toml Cargo.lock .github/workflows/ci.yml
+          sha256sum -c fuzz/ci/approved-inputs.sha256
+          printf '%s  %s\n' cdb72cbd4d65c1dbca7f1e07492c62670059f92dae0072f2edea5f6073a2bbd3 fuzz/ci/cargo-fuzz.lock | sha256sum -c
+          printf '%s  %s\n' 7898392a4726de645a93a007f8c30c86e1182dbb8bd4ec08a56c45a968750a9a fuzz/Cargo.lock | sha256sum -c
+          stage=$(mktemp -d "$RUNNER_TEMP/m7c-build.XXXXXX")
+          mkdir "$stage/evidence"
+          printf 'M7C_STAGE=%s\nCARGO_HOME=%s/cargo\nRUSTUP_HOME=%s/rustup\nCARGO_TARGET_DIR=%s/target\n' "$stage" "$stage" "$stage" "$stage" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$stage/evidence/source-commit.txt"
+          printf '%s\n' 88893223a89f25cc68e39bcb33b81526ae9b5625 > "$stage/evidence/qualified-revision.txt"
+          git ls-files -z src tests fuzz docs/milestones/m7c .github/workflows Cargo.toml Cargo.lock | xargs -0 sha256sum > "$stage/evidence/source.sha256"
+      - name: Verify host isolation on this runner
+        run: bash fuzz/ci/preflight.sh
+      - name: Build pinned CLI and both sanitizer targets
+        run: bash fuzz/ci/build-tooling.sh
+      - name: Check synthetic seed identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for target in decoder_streaming structured_encoder; do
+            mkdir "$M7C_STAGE/$target-seeds"
+            python3 -B fuzz/prepare_seeds.py "$target" "$M7C_STAGE/$target-seeds" > "$M7C_STAGE/evidence/$target-seeds.tsv"
+          done
+          cd "$M7C_STAGE/evidence"
+          printf '%s  %s\n' e15874264041153c6cb27ca39aa6c9f3bb957c418c4dc46ccf3594850208f083 decoder_streaming-seeds.tsv | sha256sum -c
+          printf '%s  %s\n' d2a8eb090633e053bcb34b1d5d6977d5109c9169ffabbb101f6bc89674cfdd99 structured_encoder-seeds.tsv | sha256sum -c
+      - name: Verify bounded diagnostic capture
+        run: python3 -B -m unittest fuzz.ci.test_diagnostic_capture -v
+      - name: Qualify the supervisor with benign fixtures only
+        run: bash fuzz/ci/qualify-supervisor.sh
+      - name: Execute approved protocol robustness verification
+        run: bash fuzz/ci/verify-coverage.sh
+      - name: Verify source and hash collected evidence
+        if: ${{ !cancelled() && steps.initialize.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum -c "$M7C_STAGE/evidence/source.sha256"
+          (cd "$M7C_STAGE/evidence" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$M7C_STAGE/evidence.sha256"
+          mv "$M7C_STAGE/evidence.sha256" "$M7C_STAGE/evidence/manifest.sha256"
+      - name: Preserve qualification and encrypted verification evidence
+        if: always() && env.M7C_STAGE != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: m7c-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.M7C_STAGE }}/evidence/
+          if-no-files-found: error
+          retention-days: 14

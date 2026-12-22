@@ -40,7 +40,12 @@ not an error and is retained for a later decode attempt.
 
 Malformed framing returns a controlled protocol error. The connection layer
 must close the connection rather than attempt to resynchronize within an
-untrusted byte stream.
+untrusted byte stream. Competing malformed-header violations can yield
+different terminal `DecodeError` variants depending on the bytes supplied in
+each call (for example, `InvalidTerminator` versus `HeaderTooLong`). Both
+classifications terminate the session and preserve the accepted network error
+and closure contract. The `competing-header-errors` synthetic corpus seed
+retains this independently reviewed distinction.
 
 Unsupported commands are command-level errors and are handled above the
 protocol decoder.
@@ -148,8 +153,11 @@ library command parser remains unchanged. See the
 [security contract](SECURITY.md#authorization-and-reply-precedence) for
 exact replies, state transitions and smaller pre-authentication limits,
 and the [metadata contract](SECURITY.md#operational-metadata) for exact
-arrays, sections, selectors and static errors. Metadata is connection-local
-and reports only fixed fields and the configured AOF-enabled bit.
+arrays, sections, selectors and static errors. Metadata is connection-local.
+M7F additionally implements explicit `INFO reliability`
+on the policy-bound runtime path, with the fixed schema in
+[RELIABILITY.md](RELIABILITY.md#metric-schema-and-event-semantics). Legacy
+sections and descriptors retain their original bytes.
 
 Eviction remains planned.
 
@@ -178,8 +186,9 @@ even for signed `i64`. Null and `+OK` take five bytes each, `+PONG` seven,
 and every current static error fits within 46 bytes including framing.
 The longest is `-ERR value is not an integer or out of range\r\n`.
 EXPIRE and TTL arity errors and the clock error also fit that budget.
-The maximum encoded INFO reply is 73 bytes, CONFIG GET 30 bytes and
+The maximum encoded legacy INFO reply is 73 bytes, CONFIG GET 30 bytes and
 COMMAND 638 bytes (three array levels and at most 14 elements per array).
+The explicit M7F reliability bulk has a hard 8192-byte response limit.
 All metadata errors fit the existing 46-byte static error budget.
 All mutation replies therefore fit independently of the stored data.
 Configuration validation has no codec override to reconcile with these
@@ -216,3 +225,11 @@ Redis 6.0.16. Positive TTL replies are checked against per-server monotonic
 observation brackets. See the [differential guide](../tests/differential/README.md#m3-expiration-correctness)
 and [M3 acceptance record](milestones/M3-ACCEPTANCE.md) for the cases,
 intentional compatibility differences and results.
+
+## Deterministic robustness verification
+
+The [M7C review record](milestones/M7C-REVIEW.md) documents independent request
+and response oracles, generated and golden boundaries, resource assertions,
+synthetic corpus replay and terminal pipeline isolation. The existing wire
+contract and limit values remain authoritative. Coverage-guided verification
+requires the separately reviewed tooling gate.

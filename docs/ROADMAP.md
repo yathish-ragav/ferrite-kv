@@ -58,13 +58,13 @@ are defined and reviewed before implementation, not preapproved here.
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
-| M7 — Reliability | Planned | Crash/fault injection, corruption handling, malformed-input testing, parser fuzzing where practical and integrated failure/shutdown review |
+| M7 — Reliability | [Functionally accepted on the verified revision](milestones/M7-ACCEPTANCE.md); integration CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
 | M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
-Basic logging already exists; metrics and observability needed for
-diagnosis and verification remain to be designed. Security-sensitive design
-and fault tests must begin when their affected subsystem is introduced,
+Basic logging already exists. M7A proposes bounded operational metrics
+for diagnosis and verification, subject to independent review.
+Security-sensitive design and fault tests must begin when their affected subsystem is introduced,
 not wait for the numbered final review.
 
 ## Engineering obligations
@@ -77,6 +77,7 @@ not wait for the numbered final review.
 | Logical payload versus actual memory | Current admission deliberately not RSS enforcement | M6 accounting/eviction contract, tests, and measured overhead under controlled conditions |
 | Slow all-shard DBSIZE and maintenance starvation | Documented limitation | Preserve correctness, measure contention and latency in M8; optimize only with evidence |
 | Compatibility, security and reliability | Remaining v1 scope | Close at relevant implementation and final acceptance gates |
+| M6F intermittent observations | Historical causes unresolved; residual uncertainty explicitly accepted within the tested functional scope | [Evidence-driven investigation](RELIABILITY.md#retained-m6f-intermittent-observations), deterministic regressions for findings and independent disposition |
 | Final performance and release | Not established | Reproducible measurements and complete release evidence; no unsupported performance claims |
 
 ### M4 entry gate — persistence architecture
@@ -200,6 +201,98 @@ M6 keeps ENG-001 closed within M4 and extends its future-eviction contract
 through a separately reviewed format. EXP-002 historical FAIL and outstanding
 host qualification remain unchanged. No timed benchmarks, readiness
 rehearsals, primary experiment execution or M7 work belongs to these gates.
+
+### M7 reliability gates
+
+M7A starts on `m7/reliability` at the M6 merge into `main`,
+`384f25003adcfd3dbe704e2469a9069956c682ad`.
+[CI #68](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50629131646)
+passed on that exact main push, with 413 default Rust test passes. The M6
+functional tag (`89883ad1078beccf5d47a49a334bb5b6cb4e186d`) is its ancestor.
+The [accepted ADR-009](adr/009-reliability-and-observability.md) and
+[reliability contract](RELIABILITY.md) passed independent M7A review at
+`90cdd44ea6428bac5f6262c0ca933874a91f7e3a` with exact-commit
+[CI #69](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50632942264).
+M7B–M7G each require separate authorization after the preceding gate, a
+scoped diff, appropriate regression tests, all repository checks, exact
+revision evidence, independent engineering review and green CI. Preserve
+all 413 baseline test names and assertions, or document a reviewed stronger
+replacement with an explicit mapping. No retries or expanded timeout merely
+to turn a failure green. Newly exposed defects belong to the owning subsystem
+and must be resolved within separately reviewed scope before dependent gates.
+
+| Increment | Scope and dependency | Acceptance evidence |
+| --- | --- | --- |
+| M7A · Architecture | Design only. Examine the accepted code, tests, ADRs, CI and M6F preserved observations. Review proposed INFO access/semantics, metrics budget, failure/lifecycle policy, fuzz tooling approach and sequencing. | R1. Verify baseline/ref identity and ancestry, source and document links, contract consistency, whitespace, no runtime/test/CI/dependency/tag/experimental changes. No redundant Rust suite execution. Stop for independent review. |
+| M7B · Test infrastructure and historical investigation | First establish causal diagnostics, bounded child handshakes and cleanup, and the evidence plan for Busy and WouldBlock. Preserve genuine SIGKILL tests and exact byte/reply assertions. Correct any proven regression at its originating boundary with review. | R2–R4. Retain original and new failure evidence, bounded diagnostic repetition and normal concurrency. A new unexplained default-suite failure blocks progress. An unresolved historical schedule requires explicit review and remains tracked. |
+| M7C · Parser robustness | Deterministic malformed streams and independent encoder/decoder oracles, loopback integration and separately reviewed development-only coverage-guided targets and corpus. | R5–R7. Preserve accepted limits, ordering, terminal behavior and authentication. Execute bounded corpus/fuzz campaigns with provenance, promote findings to default regressions. Tooling approval precedes any dependency, toolchain or CI addition. |
+| M7D · Fault and recovery boundaries | Extend existing private hooks and test controls only for missing file, process, composite and repair boundaries. Depend on M7B harness. | R8–R10. Both formats, all applicable policies, injected faults, genuine kills and independent offline damage copies. Reconcile exact state, prefix, marker, error and repair evidence. Preserve ENG-001 and ADR-008 ordering. |
+| M7E · Runtime lifecycle | Supervise essential failure paths, cancellation, readiness, admission, owner progress and healthy/fatal drain. Reuse existing watchdog/FIFO. Do not add a replacement owner. | R11–R13. Controlled stage races, real TCP and subprocess exits, persistent reopen, in-memory cancel/commit boundary, bounded failure policy and resource release. |
+| M7F · Observability | Implement the reviewed bounded schema and explicit authorized INFO selector only after lifecycle transitions and fault oracles are established. Update affected protocol/security/operator guidance. | R14–R16. Exact metric event deltas and wire bytes, privacy, saturation, sizing, contention and failure isolation. All existing metadata and backend behavior retained. No new public network endpoint. |
+| M7G · Integrated reliability acceptance | Complete all applicable configuration and failure tuples, preserve accepted suites and bounded client correctness fixtures. Reconcile artifacts, operator documentation, limitations and outstanding observations. | R2–R17 and independent review. Full ordinary-parallel suite, exact inventory and green CI. Recorded coverage and residual risks. No benchmark or host qualification. |
+
+The independent M7D sequencing decision authorizes R8–R10 implementation
+from the accepted 430-test deterministic M7C checkpoint at
+`21b36df1dcd7a752878af7116843afb5450caa92` (green CI #71). The outstanding
+M7C coverage-guided acceptance gate is deferred in sequence and remains
+required for integrated M7 acceptance. M7D received independent acceptance
+at `b72171fa029ba342223c8cb7c19cbb272bd97964` with 438 default tests,
+294 verified process-crash scenarios and
+[CI #72](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50812672151)
+completed successfully. See the [M7D review record](milestones/M7D-REVIEW.md).
+M7E received independent functional acceptance for R11–R13 after
+[CI #73](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50847951463) passed all 452 default Rust tests, including the retained
+M7D crash matrix. Local readiness failures remain preserved and their exact
+cause is unresolved. Independent-host verification is the acceptance basis,
+not local host qualification. See the [M7E review record](milestones/M7E-REVIEW.md).
+M7F received separate authorization at `32caf43be0c4e52f81f77ea694ba065d3c4dc25c`
+(accepted CI #74, `50850630446`, 452 default tests). M7F received independent functional acceptance for R14–R16 after
+[CI #75](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50896072576) passed all 473 default Rust tests.
+M7G entered at `6a6d7eeecd088cd555bc7399cfb8735de1b8b308` with
+accepted [CI #76](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50899195270).
+The [M7G review](milestones/M7G-REVIEW.md) records five locally passing
+focused regressions, all 36 common configuration tuples, 44 invalid-startup
+rejections, 60 common persistent reopens and an exact 478-test inventory
+retaining all 473 entry names. Independent M7G review is complete.
+[CI #77](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50908700254) passed all 478 default Rust tests,
+Clippy and release compilation. The remaining M7C verification and residual-uncertainty disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md). Final integration CI remains required.
+
+#### Deterministic M7 acceptance matrix
+
+Use the exact [configuration tuples and oracles](RELIABILITY.md#integrated-matrix-and-regression-ownership).
+Record per-row case identifiers, source revision, existing/new test names,
+configuration, actual outcomes, any unexercised combination and evidence
+identity. R1 is accepted. Implementation rows require independent review and
+revision-specific CI. The [M7B review record](milestones/M7B-REVIEW.md)
+records accepted R2–R4 implementation, successful supported-host verification and preserved historical failure evidence. The [M7C review record](milestones/M7C-REVIEW.md) records deterministic R5–R7 evidence; the final hosted verification and disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md).
+
+| ID | Required deterministic verification | Acceptance oracle |
+| --- | --- | --- |
+| R1 Entry and architectural contract | Check branch, expected HEAD and main CI, annotated tags and ordered ancestry, M6 acceptance and both preserved observations. Inspect actual call paths and all affected contracts. | Exact identities and scope verified, references resolve, clean index, docs-only diff, whitespace passes. Both historical observations and research obligations retained. |
+| R2 Harness lifecycle | Synthetic child sends ready/control, fragmented or wrong phase, EOF, timeout, excess messages/output or explicit exit. Concurrent children, exceptional parent cleanup, held descriptor, bounded waits. | Exact phase/child status and cause retained, no false readiness or false checkpoint pass. Timeout and cleanup failures fail test, owned children reaped, directories/locks/permits released. Preserve prior crash oracles and internal waits. |
+| R3 Busy investigation | Existing seven ownership regressions plus controlled descriptor inheritance/overlap across both formats, checked close/drop/fatal/repair, acquiring PID, actual death with retained FD. Compare corrected and historical mechanism if needed. | Immediate independent exclusion while live and immediate acquire after corrected disposal with retained description. Preserved first failures and causal trace for any recurrence. Exact historical schedule remains open unless proven. |
+| R4 WouldBlock investigation | Original composite process cases, typed control handshakes, phase/exit/error diagnostics, isolated and normal parallel repetition per investigation bounds. | Distinguish readiness vs checkpoint, child failure vs timeout, no weak assertions or longer internal waits. All executions report outcomes and causal evidence. Exact historical timeout remains open unless proven. |
+| R5 Decoder | Deterministic 10,000 small cases, golden boundary fixtures at each header/argument/bulk/frame edge, binary/truncated/pipelined data and fragmented schedules under normal and pending limits. | Independent oracle, no panic, bounded work/retention, incomplete input retained, exact complete consumption and suffix, terminal errors with no suffix dispatch. |
+| R6 Encoder | Deterministic 10,000 bounded structured cases and golden response vectors, including integer bounds, null/empty/binary, CR/LF, size/depth/count edges and late failure with existing output. | Exact independent RESP2 parsing and bytes, transactional output on failure, per-response bounds, no invalid line or unbounded recursion/allocation. |
+| R7 Streaming and fuzz | Real loopback malformed and valid suffixes, AUTH transition, deadlines and backpressure in shared and persistent modes. Deterministic seed replay and bounded decoder/encoder fuzz campaigns. | Correct ordering, closure, permit reuse, no forbidden backend effects or privacy leaks. Record seed/version/corpus/artifacts/actual coverage and limits. Every finding gets disposition and deterministic regression. |
+| R8 Injected owner/repair faults | For formats 1/2 × always/everysec/never, ordinary effects and v2 composites. Preparation/encode, byte-level write faults, floor/metadata, sync, application, close, repair and recovery-stage faults. | No rejected effect appended, no post-fatal serving or follower, exact surviving prefix/marker/floor, explicit outcomes, checked resource disposal and correct policy barrier. Enforce no v1 composite or never mutation barrier. |
+| R9 Actual subprocess kill | Real TCP, both formats × all policies × both auth modes, ordinary effects and v2 composites. Kill before/partial/full append, apply (including v2 partial apply), barrier/release/delivery, recovery and drain boundaries with applicable policy semantics. | Verified reached checkpoint and SIGKILL, surviving bytes independently checked, valid whole record replay or refusal/approved repair, actual client response boundary recorded. Original image preserved, process death is only process-crash evidence. |
+| R10 Offline damage and replay | Independent copies at/below/above marker, incomplete/complete malformed records, mismatched format/CRC/sequence/floor/victims, backup/revalidation/truncation failures. Changed restart shard/policy/time and ceilings. | Refuse corruption or missing covered history. Apply only valid surviving effects, exact evidence-gated repair, no append behind damage or resurrection contrary to accepted TTL history. Preserve originals. |
+| R11 Recovery before readiness | Invalid preflight, signal at startup/recovery/publication/bind, bad pair, owner allocation/lock failure, post-recovery bind failure, all persistent formats/policies and both backend endpoint checks. | No listener/readiness before completed valid recovery and actual endpoint checks. No invalid-setting side effects. Stop wins observed tie, valid pair reopens after checked disposal. |
+| R12 Cancellation and drain | Saturate connections/FIFO, cancel before/after handoff and shared lock/preparation, partial writes and pending auth, signal, parent loss and simultaneous budget/deadline boundary. | No new insertion after cutoff, pre-commit cancellation releases resources, whole shared commit and healthy handed-off FIFO finish, fatal stop discards unstarted work, bounded handler grace/abort/join and checked owner close. |
+| R13 Essential failure and watchdog | Unexpected memory maintenance/listener/handler exit, injected accept errors, owner error/panic/lost sender, recovery and barrier stalls, progress/idle/late completion and absolute drain expiry. | Propagate essential failure, classify ordinary socket errors, serving ceases, nonzero process status on fatal/watchdog exit, no detached or replacement writer. No arrival-fed watchdog or extended deadlines. |
+| R14 Metric semantics | Deterministic event deltas after quiescence, concurrent independent instances, saturated counters, cancelled guards, rejection/eviction/expiry, handoff/recovery/append/apply/barrier/release/write boundaries. | Exact once-only counters and derived gauges under controlled checkpoints, independent snapshot semantics under concurrency, bounded fixed schema and size/work allocations. No mutation/admission decisions from metrics. |
+| R15 Exposure/privacy | Existing golden metadata fixtures plus `INFO reliability` with case, arity, unsupported selectors, pre-auth, disabled auth, authenticated reuse, shutdown, FIFO full, sentinel search and response size extrema. | Legacy replies unchanged, explicit section only after gate, zero store/clock/FIFO/file effects, bounded output, static failure, no input-derived labels/secrets/identities, no new listener/exposure privilege. |
+| R16 Collection isolation | Contended locks/owner, saturated FIFO, slow/disconnected scrape, injected formatting failure, failing diagnostic sink, healthy/fatal shutdown. Compare exact state and AOF with ordinary controls. | No new storage lock, await, sink dependency, changed recency, clock sample, record/marker or shutdown delay attributable to collection. Existing timeout/encoder behavior and watchdog independence preserved. |
+| R17 Integrated scenario | All 36 valid mode/policy/auth/eviction tuples, invalid combinations, TTL equality and post-expiry, pressure and exact victims, controlled shard contention/restart, pinned Redis correctness/client fixtures and all baseline assertions. | Replies/state/accounting and prefix/marker checked, restarts and fault cases reconcile. Default tests plus reviewed fuzz/corpus results, independent disposition of retained observations, exact-head CI. No performance or hardware durability inference. |
+
+The M7 gates preserve all M1–M6 functional contracts and tags. The proposed
+INFO selector is the sole new RESP command-selector extension, subject to
+the M7A and M7F review gates described above. ENG-001 remains closed. EXP-002 historical FAIL,
+primary execution/reporting restrictions, preserved artifacts and outstanding
+host qualification remain in force. M7 acceptance establishes reliability
+within the exercised contract and leaves performance/release work separately
+authorized.
 
 ### EXP-002 research obligation
 

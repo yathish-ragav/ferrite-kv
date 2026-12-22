@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
 };
 
@@ -78,6 +78,14 @@ pub(in crate::persistence) fn after_apply(hook: impl FnOnce() + 'static) {
     HOOK.set(Some(Box::new(hook)));
 }
 
+pub(in crate::persistence) fn fail_partial_apply_after(hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Stage::PartialApply);
+    HOOK.set(Some(Box::new(move || {
+        hook();
+        FAIL.set(Some(Stage::PartialApply));
+    })));
+}
+
 pub(in crate::persistence) fn before_sync(hook: impl FnOnce() + 'static) {
     PAUSE_AT.set(Stage::AofSync);
     HOOK.set(Some(Box::new(hook)));
@@ -87,7 +95,14 @@ pub(in crate::persistence) fn fail_next_sync() {
     FAIL.set(Some(Stage::AofSync));
 }
 
-pub(in crate::persistence) struct Temp(pub(in crate::persistence) PathBuf);
+#[derive(Clone)]
+pub(in crate::persistence) struct Temp(pub(in crate::persistence) PathBuf, Arc<Fixture>);
+
+struct Fixture {
+    path: PathBuf,
+    preserve: AtomicBool,
+}
+
 impl Temp {
     pub(in crate::persistence) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -103,7 +118,16 @@ impl Temp {
             NEXT.fetch_add(1, SeqCst)
         ));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
+        Self(
+            path.clone(),
+            Arc::new(Fixture {
+                path,
+                preserve: AtomicBool::new(false),
+            }),
+        )
+    }
+    pub(in crate::persistence) fn preserve(&self) {
+        self.1.preserve.store(true, SeqCst);
     }
     pub(in crate::persistence) fn open(
         &self,
@@ -146,16 +170,23 @@ impl Temp {
             .unwrap();
     }
 }
-impl Drop for Temp {
+impl Drop for Fixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        if self.preserve.load(SeqCst) {
+            eprintln!("preserved fixture {}", self.path.display());
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!("fixture cleanup failed {}: {error}", self.path.display());
+            assert!(std::thread::panicking(), "fixture cleanup failed: {error}");
+        }
     }
 }
 
 #[derive(Default)]
-struct Manual(AtomicU64);
+pub(in crate::persistence) struct Manual(AtomicU64);
 impl Manual {
-    fn set(&self, time: u64) {
+    pub(in crate::persistence) fn set(&self, time: u64) {
         self.0.store(time, SeqCst);
     }
 }
@@ -571,28 +602,15 @@ fn independent_process_cannot_enter_locked_database() {
     }
     let tmp = Temp::new();
     let db = tmp.open(Initialize, Always).unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .env(CHILD, &tmp.0)
-        .args([
-            "--exact",
-            "persistence::owner::tests::independent_process_cannot_enter_locked_database",
-        ])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("lock attempt blocked");
-        }
-        std::thread::yield_now();
-    }
+    let mut child = process::Process::launch(&tmp, "independent-lock", |command| {
+        command.env(CHILD, &tmp.0);
+    });
+    assert!(
+        child
+            .finish_until(false, Instant::now() + Duration::from_secs(10))
+            .unwrap()
+            .success()
+    );
     db.close().unwrap();
 }
 
@@ -631,6 +649,20 @@ fn changed_extent_missing_pair_and_corruption_never_auto_repair() {
     assert!(tmp.0.join("data.meta.tmp").exists());
 }
 mod crash;
+pub(in crate::persistence) mod process;
+
+pub(crate) fn crash_response_checkpoint() -> Option<bool> {
+    crash::response_checkpoint()
+}
+
+pub(crate) fn crash_pause_response() -> ! {
+    crash::pause()
+}
+
+pub(crate) fn crash_listener_ready(address: std::net::SocketAddr) {
+    crash::listener_ready(address);
+}
+pub(in crate::persistence) mod m7d;
 pub(in crate::persistence) mod memory;
 mod ownership;
 mod repair;
@@ -745,4 +777,37 @@ fn persistent_maintenance_rotates_with_bounded_work_and_no_delete_records() {
     assert_eq!(db.status().unwrap().0, end);
     assert_eq!(tmp.metadata().floor, 1001);
     db.close().unwrap();
+}
+
+mod reliability;
+
+// R17 uses the existing independent exclusive-state oracle after checked reopen.
+pub(in crate::persistence) fn integrated_snapshot(
+    owner: &mut FileOwner,
+) -> crate::storage::exclusive::tests::Residents {
+    crate::storage::exclusive::tests::snapshot(&mut owner.store)
+}
+
+type CloseState = (
+    crate::storage::exclusive::tests::Residents,
+    Option<(u64, usize)>,
+);
+thread_local! {
+    static INTEGRATED_CLOSE: RefCell<Option<tokio::sync::oneshot::Sender<CloseState>>> = const { RefCell::new(None) };
+}
+
+pub(in crate::persistence) fn integrated_script(
+    owner: &mut FileOwner,
+    closed: tokio::sync::oneshot::Sender<CloseState>,
+) {
+    crate::storage::exclusive::tests::integrated_script(&mut owner.store);
+    assert!(INTEGRATED_CLOSE.replace(Some(closed)).is_none());
+}
+
+pub(super) fn integrated_close(owner: &mut FileOwner) {
+    if let Some(closed) = INTEGRATED_CLOSE.take() {
+        let residents = integrated_snapshot(owner);
+        let sampler = crate::storage::exclusive::tests::integrated_sampler(&mut owner.store);
+        closed.send((residents, sampler)).unwrap();
+    }
 }

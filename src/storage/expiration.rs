@@ -1,6 +1,7 @@
 use bytes::Bytes;
 
 use super::{Accounting, Entry, ShardState, Store, release};
+use crate::metrics::Field;
 
 /// Storage preserves milliseconds, including zero at exact deadline equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +226,13 @@ impl Store {
         let mut shard = self.shards[self.shard_index(key)].state.lock().await;
         let mut usage = self.accounting.lock().await;
         if duration == 0 {
-            return Ok(shard.remove_charged(key, &mut usage, || self.clock.now_or_floor()));
+            let removed =
+                shard.remove_resident(key, &mut usage, |e| e.is_live(|| self.clock.now_or_floor()));
+            if let (Some(false), Some(m)) = (removed, &self.metrics) {
+                m.inc(Field::ExpiredRemovedTotal);
+            }
+            self.publish_accounting(*usage);
+            return Ok(removed == Some(true));
         }
 
         // Validate the absolute time even for missing or already expired keys.
@@ -237,6 +244,10 @@ impl Store {
         if let Some(links) = &mut entry.expiration {
             if links.remaining(now).is_none() {
                 shard.remove_charged(key, &mut usage, || now);
+                if let Some(m) = &self.metrics {
+                    m.inc(Field::ExpiredRemovedTotal);
+                }
+                self.publish_accounting(*usage);
                 return Ok(false);
             }
             links.deadline = deadline;

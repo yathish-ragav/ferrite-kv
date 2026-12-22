@@ -35,6 +35,11 @@ exits with status 1 and a static diagnostic on stderr before allocating the
 store or binding. Security validation uses a blocking read-only loader
 after registering shutdown signals and before constructing a store or owner.
 Signal registration and bind failures also report an error on stderr and exit with status 1.
+A signal observed during credential preflight prevents service publication.
+The executable retains the blocking loader's join until its result is
+disposed, within the existing shutdown grace period. Expiry exits with
+status 1 before Tokio runtime teardown can wait indefinitely for the loader.
+A signal-free startup stall requires an external startup deadline.
 
 With all [AOF overrides](PERSISTENCE.md#m4e-runtime-integration) absent,
 the executable constructs one `Arc<Store>` from
@@ -86,11 +91,15 @@ completes synchronously, including accounting, before cancellation can take effe
 
 The listener allows a default 10-second grace period for handlers to
 exit, then aborts and joins any remaining tasks. Tokio cancellation
-requires handlers to yield. The executable logs shutdown initiation and
-completion and waits for listener cleanup before returning. On signal or
-maintenance stop, the executable drops maintenance and its store handle
-before awaiting the listener. Listener return, including failure, or
-cancellation of the parent drops the maintenance future directly. A cycle
+requires handlers to yield. The executable waits for listener cleanup before reporting shutdown completion.
+On signal or maintenance termination, it drops maintenance and its store
+handle before awaiting the listener. An unexpected maintenance return or
+unwind signals stop and returns failure after listener cleanup. Listener
+failure signals shared shutdown before joining handlers. Completed handler
+joins are polled during capacity acquisition, accept and retry backoff.
+Unexpected joins, permanent accept invalidity and exhausted unclassified
+accept errors are essential failures. See the [listener policy](RELIABILITY.md#m7e-listener-error-policy).
+Cancellation of the parent drops the maintenance future directly. A cycle
 already running finishes synchronously before cancellation can take effect.
 
 The Unix executable shutdown tests require the `kill` utility on `PATH`

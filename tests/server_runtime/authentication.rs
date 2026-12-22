@@ -68,7 +68,7 @@ fn server(
     mode: &str,
     configure: impl FnOnce(&mut Command),
 ) -> TestServer {
-    TestServer::configured("127.0.0.1:0", None, |cmd| {
+    let server = TestServer::configured("127.0.0.1:0", None, |cmd| {
         if let Some(password) = password {
             cmd.env("FERRITE_PASSWORD_FILE", &password.path);
         }
@@ -78,7 +78,11 @@ fn server(
                 .env("FERRITE_AOF_POLICY", policy);
         }
         configure(cmd);
-    })
+    });
+    match backend {
+        Some((db, _)) => server.with_database(db),
+        None => server,
+    }
 }
 
 fn ready(server: &mut TestServer) -> SocketAddr {
@@ -131,26 +135,14 @@ fn check_redacted(server: &TestServer) {
 
 fn stop(mut server: TestServer) {
     server.send_signal("-TERM");
-    let status = server
-        .process
-        .wait_for_exit()
-        .unwrap()
-        .expect("security server shutdown timed out");
+    let status = server.wait_for_exit();
     assert!(status.success(), "security server shutdown failed");
     assert!(server.log.read().contains("FerriteKV shutdown complete"));
     check_redacted(&server);
 }
 
 fn rejected(mut server: TestServer) {
-    assert_eq!(
-        server
-            .process
-            .wait_for_exit()
-            .unwrap()
-            .expect("security failure timed out")
-            .code(),
-        Some(1)
-    );
+    assert_eq!(server.wait_for_exit().code(), Some(1));
     assert!(
         server.stderr.read() == SECURITY_ERROR,
         "unexpected security configuration diagnostic"
@@ -771,10 +763,7 @@ fn valid_security_preserves_recovery_before_bind_and_bind_failure_reopen() {
                 occupied.local_addr().unwrap().to_string(),
             );
         });
-        assert_eq!(
-            blocked.process.wait_for_exit().unwrap().unwrap().code(),
-            Some(1)
-        );
+        assert_eq!(blocked.wait_for_exit().code(), Some(1));
         assert!(blocked.stderr.read().contains("I/O error"));
         assert!(!blocked.log.read().contains("TCP accept loop started"));
         check_redacted(&blocked);
@@ -792,10 +781,7 @@ fn valid_security_preserves_recovery_before_bind_and_bind_failure_reopen() {
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(&aof, &corrupt).unwrap();
         let mut failed = server(Some(&password), Some((&db, policy)), "reopen", |_| {});
-        assert_eq!(
-            failed.process.wait_for_exit().unwrap().unwrap().code(),
-            Some(1)
-        );
+        assert_eq!(failed.wait_for_exit().code(), Some(1));
         assert!(failed.stderr.read().contains("persistence error"));
         assert!(!failed.log.read().contains("TCP listener bound"));
         check_redacted(&failed);
@@ -1111,6 +1097,259 @@ fn invalid_memory_startup_has_no_file_effects_and_security_errors_win() {
                 assert!(error.contains("invalid memory or AOF format configuration"));
             }
             assert_eq!(fs::read_dir(&db.0).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn parser_terminal_suffix_isolates_backends_and_preserves_committed_prefix() {
+    use ferrite_kv::persistence::{Format, VersionedEffect, decode_record_versioned};
+    let password = PasswordFile::new();
+    let key = b"m7c\0\xff";
+    let value = vec![0xfe; 1025];
+    let mutation = request(&[b"SET", key, &value]);
+    let forbidden = request(&[b"SET", key, b"forbidden"]);
+    let get = request(&[b"GET", key]);
+    let bulk = [b"$1025\r\n".as_slice(), &value, b"\r\n"].concat();
+    let malformed = b"*1\r\n$1\r\nx\r!";
+    let login = auth(&SECRET);
+    for backend in [
+        None,
+        Some(("1", "always")),
+        Some(("1", "everysec")),
+        Some(("1", "never")),
+        Some(("2", "always")),
+        Some(("2", "everysec")),
+        Some(("2", "never")),
+    ] {
+        let db = backend.map(|_| Database::new());
+        let binding = db.as_ref().zip(backend.map(|(_, policy)| policy));
+        let configure = |cmd: &mut Command| {
+            if let Some((format, _)) = backend {
+                cmd.env("FERRITE_AOF_FORMAT", format);
+            }
+        };
+        let mut service = server(Some(&password), binding, "initialize", configure);
+        let address = ready(&mut service);
+        let journal = || {
+            db.as_ref()
+                .map(|db| fs::read(db.0.join("data.aof")).unwrap())
+        };
+        let before = journal();
+        let mut observer = connect(address);
+        exchange(&mut observer, &login, OK);
+        for wire in [
+            [forbidden.as_slice(), malformed, &login, &forbidden].concat(),
+            [b"*1\r\n$1025\r\n".as_slice(), &login, &forbidden].concat(),
+        ] {
+            let mut attacker = connect(address);
+            let expected = if wire.starts_with(&forbidden) {
+                [NOAUTH, PROTOCOL].concat()
+            } else {
+                PROTOCOL.to_vec()
+            };
+            exchange(&mut attacker, &wire, &expected);
+            closed(&mut attacker);
+            exchange(&mut observer, &get, b"$-1\r\n");
+            assert_eq!(journal(), before);
+        }
+        let mut writer = connect(address);
+        exchange(
+            &mut writer,
+            &[
+                login.as_slice(),
+                &mutation,
+                &request(&[b"GET"]),
+                &get,
+                malformed,
+                &forbidden,
+            ]
+            .concat(),
+            &[
+                OK,
+                OK,
+                b"-ERR wrong number of arguments for GET\r\n",
+                &bulk,
+                PROTOCOL,
+            ]
+            .concat(),
+        );
+        closed(&mut writer);
+        exchange(&mut observer, &get, &bulk);
+        let committed = journal();
+        if let (Some((format, _)), Some(before), Some(committed)) = (backend, &before, &committed) {
+            assert!(committed.starts_with(before));
+            let format = if format == "1" {
+                Format::V1
+            } else {
+                Format::V2
+            };
+            let record = decode_record_versioned(format, &committed[before.len()..]).unwrap();
+            assert_eq!(record.header.sequence, 1);
+            assert_eq!(
+                record.effect,
+                VersionedEffect::Legacy(Effect::Set { key, value: &value })
+            );
+        }
+        let mut incomplete = connect(address);
+        exchange(&mut incomplete, &login, OK);
+        incomplete
+            .write_all(&forbidden[..forbidden.len() - 1])
+            .unwrap();
+        incomplete.shutdown(std::net::Shutdown::Write).unwrap();
+        closed(&mut incomplete);
+        exchange(
+            &mut observer,
+            &[get.as_slice(), PING].concat(),
+            &[bulk.as_slice(), PONG].concat(),
+        );
+        assert_eq!(journal(), committed);
+        // Successful login followed immediately by malformed framing closes
+        // before the subsequent valid mutation could enter either backend.
+        let mut fresh = connect(address);
+        exchange(
+            &mut fresh,
+            &[login.as_slice(), malformed, &forbidden].concat(),
+            &[OK, PROTOCOL].concat(),
+        );
+        closed(&mut fresh);
+        exchange(&mut observer, &get, &bulk);
+        assert_eq!(journal(), committed);
+        stop(service);
+        if binding.is_some() {
+            let mut reopened = server(Some(&password), binding, "reopen", configure);
+            let mut client = connect(ready(&mut reopened));
+            exchange(
+                &mut client,
+                &[login.as_slice(), &get].concat(),
+                &[OK, &bulk].concat(),
+            );
+            assert_eq!(journal(), committed);
+            stop(reopened);
+        }
+    }
+}
+
+#[test]
+fn m7g_invalid_sampled_lru_preflight_has_no_side_effects() {
+    let password = PasswordFile::new();
+    for backend in [
+        None,
+        Some(("1", "always")),
+        Some(("1", "everysec")),
+        Some(("1", "never")),
+        Some(("2", "always")),
+        Some(("2", "everysec")),
+        Some(("2", "never")),
+    ] {
+        for required in [false, true] {
+            let db = Database::new();
+            let binding = backend.map(|(_, policy)| (&db, policy));
+            let ceilings: &[Option<&str>] = if backend.is_some_and(|(format, _)| format == "1") {
+                &[None, Some("520")]
+            } else {
+                &[None]
+            };
+            for ceiling in ceilings {
+                let error = rejected_startup(server(
+                    required.then_some(&password),
+                    binding,
+                    "initialize",
+                    |cmd| {
+                        cmd.current_dir(&db.0)
+                            .env("FERRITE_EVICTION_POLICY", "sampled-lru");
+                        if let Some((format, _)) = backend {
+                            cmd.env("FERRITE_AOF_FORMAT", format);
+                        }
+                        if let Some(ceiling) = ceiling {
+                            cmd.env("FERRITE_MAX_MEMORY_BYTES", ceiling);
+                        }
+                    },
+                ));
+                assert_eq!(
+                    error,
+                    "FerriteKV: configuration error: invalid memory or AOF format configuration\n"
+                );
+                if !snapshot(&db).is_empty() {
+                    db.preserve();
+                    panic!("invalid startup created files");
+                }
+                eprintln!(
+                    "R17 invalid sampled-lru {backend:?} ceiling={ceiling:?} required={required} PASS"
+                );
+            }
+            let path = db.0.clone();
+            drop(db);
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn m7g_reopen_configuration_rejections_preserve_pair_before_readiness() {
+    let password = PasswordFile::new();
+    for (actual, wrong) in [("1", "2"), ("2", "1")] {
+        for policy in ["always", "everysec", "never"] {
+            for required in [false, true] {
+                let db = Database::new();
+                let backend = Some((&db, policy));
+                let credential = required.then_some(&password);
+                let correct = |cmd: &mut Command| {
+                    cmd.env("FERRITE_AOF_FORMAT", actual);
+                };
+                let mut service = server(credential, backend, "initialize", correct);
+                let mut socket = connect(ready(&mut service));
+                if required {
+                    exchange(&mut socket, &auth(&SECRET), OK);
+                }
+                exchange(&mut socket, &request(&[b"SET", b"k\0", b"\xff"]), OK);
+                drop(socket);
+                stop(service);
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(db.0.join("data.meta.tmp"))
+                    .unwrap()
+                    .write_all(b"stale")
+                    .unwrap();
+                let before = snapshot(&db);
+                for (format, eviction) in [(actual, true), (wrong, false)] {
+                    let error = rejected_startup(server(credential, backend, "reopen", |cmd| {
+                        cmd.env("FERRITE_AOF_FORMAT", format);
+                        if eviction {
+                            cmd.env("FERRITE_EVICTION_POLICY", "sampled-lru");
+                        }
+                    }));
+                    if eviction {
+                        assert_eq!(
+                            error,
+                            "FerriteKV: configuration error: invalid memory or AOF format configuration\n"
+                        );
+                    } else {
+                        assert!(error.contains("persistence error"), "{error}");
+                    }
+                    if snapshot(&db) != before {
+                        db.preserve();
+                        panic!("invalid reopen changed file identity or contents");
+                    }
+                }
+                let mut service = server(credential, backend, "reopen", correct);
+                let mut socket = connect(ready(&mut service));
+                if required {
+                    exchange(&mut socket, &auth(&SECRET), OK);
+                }
+                exchange(&mut socket, &request(&[b"GET", b"k\0"]), b"$1\r\n\xff\r\n");
+                drop(socket);
+                stop(service);
+                assert!(!db.0.join("data.meta.tmp").exists());
+                let path = db.0.clone();
+                drop(db);
+                assert!(!path.exists());
+                eprintln!(
+                    "R17 invalid reopen actual={actual} wrong={wrong} policy={policy} required={required} PASS"
+                );
+            }
         }
     }
 }

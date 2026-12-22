@@ -1,8 +1,10 @@
 //! Bounded, binary-safe storage independent of command parsing and transport.
 
+use crate::metrics::{Field, Metrics, Phase};
 use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::{Mutex, MutexGuard};
@@ -16,7 +18,7 @@ mod memory;
 mod resident_index;
 mod sampling;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use clock::StoreClock;
 pub(crate) use clock::{Clock, SystemClock};
@@ -289,6 +291,7 @@ pub struct Store {
     routing: RandomState,
     shards: Vec<Shard>,
     accounting: Mutex<Accounting>,
+    pub(crate) metrics: Option<Arc<Metrics>>,
 }
 
 impl Store {
@@ -353,6 +356,25 @@ impl Store {
         enable_index: bool,
     ) -> Result<Self, StorageError> {
         limits.validate()?;
+        Self::with_metrics(
+            limits,
+            shard_count,
+            clock,
+            policy,
+            enable_index,
+            Some(Arc::new(Metrics::memory())),
+        )
+    }
+
+    fn with_metrics(
+        limits: StorageLimits,
+        shard_count: ShardCount,
+        clock: impl Clock + 'static,
+        policy: MemoryPolicy,
+        enable_index: bool,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Result<Self, StorageError> {
+        limits.validate()?;
         let mut shards = Vec::new();
         shards
             .try_reserve_exact(shard_count.get())
@@ -370,7 +392,36 @@ impl Store {
             routing: RandomState::new(),
             shards,
             accounting: Mutex::new(Accounting::default()),
+            metrics,
         })
+    }
+
+    /// Publish an executable supervision failure, including maintenance failure.
+    #[doc(hidden)]
+    pub fn reliability_failed(&self) {
+        if let Some(m) = &self.metrics {
+            m.phase(Field::Phase, Phase::Failed);
+        }
+    }
+    /// Record a consumed expiration-clock warning at the executable reporting boundary.
+    #[doc(hidden)]
+    pub fn reliability_clock_report(&self) {
+        if let Some(m) = &self.metrics {
+            m.inc(Field::ClockFailureReportsTotal);
+        }
+    }
+    /// Publish healthy executable shutdown after its supervisor has completed.
+    #[doc(hidden)]
+    pub fn reliability_stopped(&self) {
+        if let Some(m) = &self.metrics {
+            m.phase(Field::Phase, Phase::Stopped);
+        }
+    }
+
+    fn publish_accounting(&self, usage: Accounting) {
+        if let Some(m) = &self.metrics {
+            m.accounting(usage.entries, usage.payload_bytes);
+        }
     }
 
     fn shard_index(&self, key: &[u8]) -> usize {
@@ -401,12 +452,14 @@ impl Store {
     /// Copy only the visible bytes of a new key and each accepted value.
     /// Both checks use physical residency. Only success clears the deadline.
     pub async fn set(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-        self.validate_live_set(key, value)?;
+        self.validate_live_set(key, value)
+            .inspect_err(|error| self.record_storage_rejection(*error))?;
         let mut shard = self.shards[self.shard_index(key)].state.lock().await;
         let old_len = shard.entries.get(key).map(|entry| entry.value.len());
         {
             let current = self.accounting.lock().await;
-            self.plan_set(&shard, *current, key, value.len())?;
+            self.plan_set(&shard, *current, key, value.len())
+                .inspect_err(|error| self.record_storage_rejection(*error))?;
         }
 
         // Keep the key stable while allowing other shards to commit during
@@ -421,6 +474,13 @@ impl Store {
             value.len(),
             prepared,
         )
+        .inspect_err(|error| self.record_storage_rejection(*error))
+    }
+
+    fn record_storage_rejection(&self, error: StorageError) {
+        if let Some(m) = &self.metrics {
+            m.storage_rejection(error);
+        }
     }
 
     fn commit_set(
@@ -438,7 +498,13 @@ impl Store {
         );
         let plan = self.plan_set(shard, *current, key, value_len)?;
         // Admission and effect sizing take precedence over reservation failure.
-        plan.apply_local(shard, current, key, prepared?);
+        let prepared = prepared?;
+        let (live, expired) = plan.apply_local(shard, current, key, prepared);
+        if let Some(m) = &self.metrics {
+            m.add(Field::EvictedLiveTotal, live as u128);
+            m.add(Field::ExpiredRemovedTotal, expired as u128);
+        }
+        self.publish_accounting(*current);
         Ok(())
     }
 
@@ -497,15 +563,22 @@ impl Store {
         // keys are removed first, nothing is visible until publication.
         let now = LazyCell::new(|| self.clock.now_or_floor());
         let mut removed = 0;
+        let mut expired = 0;
         for key in keys {
             let shard = guards[self.shard_index(key)]
                 .as_mut()
                 .expect("shard in DEL mask");
-            if shard.remove_charged(key, &mut next, || *now) {
-                removed += 1;
+            match shard.remove_resident(key, &mut next, |entry| entry.is_live(|| *now)) {
+                Some(true) => removed += 1,
+                Some(false) => expired += 1,
+                None => {}
             }
         }
         *current = next;
+        if let Some(m) = &self.metrics {
+            m.add(Field::ExpiredRemovedTotal, expired);
+        }
+        self.publish_accounting(next);
         removed
     }
 

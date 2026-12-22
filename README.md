@@ -94,6 +94,7 @@ a response in progress can be truncated.
 | `AUTH password` | Authenticate this connection with the configured credential; required mode only |
 | `QUIT` | Reply OK and close this connection |
 | `INFO [server\|persistence]` | Fixed server and AOF configuration sections |
+| `INFO reliability` | Fixed aggregate runtime diagnostics, schema version 1 (M7F, independently verified) |
 | `CONFIG GET save\|appendonly` | Fixed configuration value as a two-bulk array |
 | `COMMAND` | Array of the 14 supported command descriptors |
 
@@ -390,7 +391,7 @@ embedding the library or changing network limits.
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
-| M7 — Reliability | Planned: fault-injection, crash recovery and parser fuzzing where practical |
+| M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); residual historical observations documented, integration CI pending |
 | M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
 

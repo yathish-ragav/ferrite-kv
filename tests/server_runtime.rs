@@ -1,12 +1,19 @@
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(not(unix))]
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+#[path = "support/subprocess_output.rs"]
+mod subprocess_output;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "server_runtime/authentication.rs"]
@@ -24,9 +31,20 @@ const ECHO: &[u8] = b"*2\r\n$4\r\nECHO\r\n$4\r\n\0\xff\r\n\r\n";
 const ECHO_RESPONSE: &[u8] = b"$4\r\n\0\xff\r\n\r\n";
 const SHARD_ERROR: &str = "FerriteKV: configuration error: FERRITE_SHARD_COUNT must be a decimal integer from 1 to 64 without leading zeros";
 
-struct TestProcess(Child);
+struct TestProcess(
+    Child,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))] Option<persistent::Database>,
+);
 
 impl TestProcess {
+    fn new(child: Child) -> Self {
+        Self(
+            child,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            None,
+        )
+    }
+
     fn wait_for_exit(&mut self) -> io::Result<Option<ExitStatus>> {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -39,23 +57,82 @@ impl TestProcess {
     }
 }
 
+impl TestProcess {
+    fn cleanup(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = self.0.kill()
+            && self.0.try_wait()?.is_none()
+        {
+            return Err(error);
+        }
+        self.wait_for_exit()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "test process reap deadline"))?;
+        Ok(())
+    }
+}
+
 impl Drop for TestProcess {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        // The child may exit on its own between try_wait and kill.
-        let _ = self.0.kill();
-        if !matches!(self.wait_for_exit(), Ok(Some(_))) {
-            eprintln!("could not reap test process {}", self.0.id());
+        if let Err(error) = self.cleanup() {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some(database) = &self.1 {
+                database.preserve();
+            }
+            eprintln!("could not reap test process {}: {error}", self.0.id());
+            assert!(thread::panicking(), "test process cleanup failed: {error}");
         }
     }
 }
 
+#[cfg(unix)]
+struct TestLog(
+    subprocess_output::Drain,
+    Option<Box<dyn FnOnce() -> io::Result<()>>>,
+);
+
+#[cfg(unix)]
+impl TestLog {
+    fn create() -> (Self, Stdio) {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (read, write) = UnixStream::pair().unwrap();
+        (
+            Self(subprocess_output::Drain::start(read), None),
+            Stdio::from(OwnedFd::from(write)),
+        )
+    }
+
+    fn read(&self) -> String {
+        let capture = self.0.capture.lock().unwrap();
+        assert!(
+            !capture.truncated && capture.bytes.len() as u64 <= MAX_LOG_BYTES,
+            "test log grew too large: bytes={} truncated={}",
+            capture.bytes.len(),
+            capture.truncated
+        );
+        assert!(
+            capture.error.is_none(),
+            "test log read error: {:?}",
+            capture.error
+        );
+        String::from_utf8_lossy(&capture.bytes).into_owned()
+    }
+
+    fn finish(&mut self, deadline: Instant) -> io::Result<()> {
+        if let Some(release) = self.1.take() {
+            release()?;
+        }
+        self.0.finish(deadline)
+    }
+}
+
+#[cfg(not(unix))]
 struct TestLog(PathBuf);
 
+#[cfg(not(unix))]
 impl TestLog {
-    fn create() -> (Self, File) {
+    fn create() -> (Self, Stdio) {
         static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -69,7 +146,7 @@ impl TestLog {
             .create_new(true)
             .open(&path)
             .unwrap();
-        (Self(path), file)
+        (Self(path), Stdio::from(file))
     }
 
     fn read(&self) -> String {
@@ -85,8 +162,13 @@ impl TestLog {
         );
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    fn finish(&mut self, _deadline: Instant) -> io::Result<()> {
+        Ok(())
+    }
 }
 
+#[cfg(not(unix))]
 impl Drop for TestLog {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -113,7 +195,7 @@ impl TestServer {
         shard_count: Option<&OsStr>,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
-        // Redirect to files so neither stream can block on a full pipe.
+        // Drain both streams concurrently; keep the existing assertion cap.
         let (log, file) = TestLog::create();
         let (stderr, error_file) = TestLog::create();
         let mut command = Command::new(env!("CARGO_BIN_EXE_ferrite-kv"));
@@ -141,11 +223,19 @@ impl TestServer {
             command.env("FERRITE_SHARD_COUNT", count);
         }
         configure(&mut command);
+        let process = TestProcess::new(command.spawn().unwrap());
+        drop(command);
         Self {
-            process: TestProcess(command.spawn().unwrap()),
+            process,
             log,
             stderr,
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn with_database(mut self, database: &persistent::Database) -> Self {
+        self.process.1 = Some(database.clone());
+        self
     }
 
     fn ready_address(&mut self) -> SocketAddr {
@@ -194,18 +284,22 @@ impl TestServer {
     }
 
     fn wait_for_exit(&mut self) -> ExitStatus {
-        self.process.wait_for_exit().unwrap().unwrap_or_else(|| {
+        let status = self.process.wait_for_exit().unwrap().unwrap_or_else(|| {
             panic!(
                 "server exit timed out\n{}{}",
                 self.log.read(),
                 self.stderr.read()
             )
-        })
+        });
+        let deadline = Instant::now() + WAIT;
+        self.log.finish(deadline).unwrap();
+        self.stderr.finish(deadline).unwrap();
+        status
     }
 
     #[cfg(unix)]
     fn send_signal(&self, signal: &str) {
-        let mut utility = TestProcess(
+        let mut utility = TestProcess::new(
             Command::new("kill")
                 .args([signal, &self.process.0.id().to_string()])
                 .spawn()
@@ -216,6 +310,37 @@ impl TestServer {
             .unwrap()
             .expect("kill utility timed out");
         assert!(status.success(), "kill {signal} failed with {status}");
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            #[cfg(unix)]
+            {
+                self.log.0.report("stdout before cleanup");
+                self.stderr.0.report("stderr before cleanup");
+            }
+        }
+        let process = self.process.cleanup();
+        let deadline = Instant::now() + WAIT;
+        let stdout = self.log.finish(deadline);
+        let stderr = self.stderr.finish(deadline);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if (process.is_err() || stdout.is_err() || stderr.is_err())
+            && let Some(database) = &self.process.1
+        {
+            database.preserve();
+        }
+        for result in [process, stdout, stderr] {
+            if let Err(error) = result {
+                eprintln!(
+                    "server subprocess {} cleanup failed: {error}",
+                    self.process.0.id()
+                );
+                assert!(thread::panicking(), "server cleanup failed: {error}");
+            }
+        }
     }
 }
 
@@ -507,4 +632,41 @@ fn check_shared_storage(address: SocketAddr) {
     expect_response(&mut first, b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n", b":1\r\n");
     expect_response(&mut third, get, b"$-1\r\n");
     expect_response(&mut third, b"*1\r\n$6\r\nDBSIZE\r\n", b":0\r\n");
+}
+
+// A child can already be reaped when its final output is still in the
+// diagnostic socket. Waiting through TestServer must drain it through EOF.
+#[cfg(unix)]
+#[test]
+fn runtime_exit_wait_drains_diagnostics_before_returning() {
+    use std::os::unix::net::UnixStream;
+    let (read, mut write) = UnixStream::pair().unwrap();
+    let (stderr, stderr_write) = TestLog::create();
+    let child = Command::new("true")
+        .stderr(stderr_write)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = TestServer {
+        process: TestProcess::new(child),
+        log: TestLog(
+            subprocess_output::Drain::start(read),
+            Some(Box::new(move || {
+                write.write_all(b"final diagnostic\n")?;
+                drop(write);
+                Ok(())
+            })),
+        ),
+        stderr,
+    };
+    assert!(server.process.wait_for_exit().unwrap().unwrap().success());
+    // Keep the writer live until after the process has exited. No exit-status
+    // observation alone can establish completeness of this stream.
+    assert!(!server.log.0.capture.lock().unwrap().eof);
+    // Only entering the drain-aware finish releases the writer. A status-only
+    // wait returns with the writer still held, regardless of drain scheduling.
+    assert!(server.wait_for_exit().success());
+    assert_eq!(server.log.read(), "final diagnostic\n");
+    assert!(server.log.0.capture.lock().unwrap().eof);
+    assert!(server.stderr.0.capture.lock().unwrap().eof);
 }

@@ -1,0 +1,16 @@
+graph	package	version	advisory	patched	unaffected	assessment
+harness	bytes	1.12.2	RUSTSEC-2026-0007	>= 1.11.1	< 1.2.1	patched version
+harness	shlex	2.0.1	RUSTSEC-2024-0006	>= 1.3.0	-	patched version
+cargo-fuzz-published	anstream	1.0.0	RUSTSEC-2024-0404	>= 0.6.8	-	patched version
+cargo-fuzz-published	anyhow	1.0.102	RUSTSEC-2026-0190	>= 1.0.103	-	matches unsound
+cargo-fuzz-published	crossbeam-deque	0.8.6	RUSTSEC-2021-0093	>= 0.7.4, < 0.8.0, >= 0.8.1	-	patched version
+cargo-fuzz-published	crossbeam-epoch	0.9.18	RUSTSEC-2026-0204	>= 0.9.20	< 0.9.0	matches vulnerability
+cargo-fuzz-published	crossbeam-utils	0.8.21	RUSTSEC-2022-0041	>= 0.8.7	-	patched version
+cargo-fuzz-published	hashbrown	0.15.5	RUSTSEC-2024-0402	>= 0.15.1	< 0.15.0	patched version
+cargo-fuzz-published	hashbrown	0.17.1	RUSTSEC-2024-0402	>= 0.15.1	< 0.15.0	patched version
+cargo-fuzz-published	once_cell	1.21.4	RUSTSEC-2019-0017	>= 1.0.1	< 0.2.5	patched version
+cargo-fuzz-published	regex	1.12.3	RUSTSEC-2022-0013	>= 1.5.5	-	patched version
+cargo-fuzz-published	rustix	1.1.4	RUSTSEC-2026-0486	>= 1.1.6	< 1.0.0	matches unsound
+cargo-fuzz-published	serde_json	1.0.150	RUSTSEC-2026-0649	>= 1.0.157	< 1.0.131	matches vulnerability
+cargo-fuzz-published	serde_json	1.0.150	RUSTSEC-2026-0650	>= 1.0.157	< 1.0.29	matches vulnerability
+cargo-fuzz-published	serde_json	1.0.150	RUSTSEC-2026-0659	>= 1.0.156	< 1.0.105	matches vulnerability

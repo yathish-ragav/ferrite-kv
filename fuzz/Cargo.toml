@@ -1,0 +1,31 @@
+[package]
+name = "ferrite-kv-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.98"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+resolver = "3"
+
+[dependencies]
+bytes = "=1.12.2"
+libfuzzer-sys = { version = "=0.4.13", default-features = true }
+
+[[bin]]
+name = "decoder_streaming"
+path = "fuzz_targets/decoder_streaming.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structured_encoder"
+path = "fuzz_targets/structured_encoder.rs"
+test = false
+doc = false
+bench = false

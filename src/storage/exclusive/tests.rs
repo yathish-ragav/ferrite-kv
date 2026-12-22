@@ -24,7 +24,7 @@ thread_local! {
     static FAIL: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-pub(in crate::storage) fn fail_reservation(stage: &'static str) {
+pub(crate) fn fail_reservation(stage: &'static str) {
     FAIL.set(Some(stage));
 }
 
@@ -70,11 +70,11 @@ fn owner(shards: usize, entries: usize, bytes: usize) -> (Exclusive, Arc<Manual>
     (db, clock)
 }
 
-type Residents = BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>;
+pub(crate) type Residents = BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>;
 
 /// Reconstruct the resident map without following links. Then independently
 /// exhaust every ring and check both neighbors against the stored keys.
-fn snapshot(db: &mut Exclusive) -> Residents {
+pub(crate) fn snapshot(db: &mut Exclusive) -> Residents {
     let mut actual = BTreeMap::new();
     let mut charge = 0u128;
     for (index, shard) in db.store.shards.iter().enumerate() {
@@ -393,4 +393,22 @@ fn preparation_reserves_actual_bucket_copies_payload_and_promotes_link_key() {
         stored_ptr
     );
     assert_eq!(db.totals(), (1, 4, 0));
+}
+
+// The common scenario has only two pressure candidates, both sampled in each round.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn integrated_script(db: &mut Exclusive) {
+    if let Some(index) = &mut db.store.shards[0].state.get_mut().index {
+        index.sampler.script = Some([0, u64::MAX, 3, 3, 1]);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn integrated_sampler(db: &mut Exclusive) -> Option<(u64, usize)> {
+    db.store.shards[0]
+        .state
+        .get_mut()
+        .index
+        .as_ref()
+        .map(|index| (index.sampler.nonce, index.sampler.draws.get()))
 }

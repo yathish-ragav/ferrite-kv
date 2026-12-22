@@ -3,7 +3,7 @@
 use std::{future::Future, io, sync::Arc};
 
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::listener::BoundListener;
 use crate::{
@@ -56,18 +56,52 @@ async fn run_after_preflight(
     signal: impl Future<Output = &'static str>,
     bind: impl Future<Output = Result<BoundListener, FerriteError>>,
 ) -> Result<(), FerriteError> {
-    let queue = Queue::new().map_err(failure)?;
+    tokio::pin!(signal);
+    tokio::select! {
+        biased;
+        signal = &mut signal => {
+            info!(signal, "FerriteKV shutdown initiated");
+            return Ok(());
+        }
+        () = std::future::ready(()) => {}
+    }
+    let queue = Queue::observed(&settings).map_err(failure)?;
     let parent = Parent(queue.clone());
     let (ready, recover) = oneshot::channel();
     let owner_config = config.clone();
     let owner = tokio::task::spawn_blocking(move || queue.supervise(owner_config, settings, ready));
 
     let result = serve(&parent.0, recover, signal, bind).await;
+    let metrics = parent.0.metrics.clone();
+    if result.is_err()
+        && let Some(m) = &metrics
+    {
+        m.phase(crate::metrics::Field::Phase, crate::metrics::Phase::Failed);
+    }
     drop(parent);
-    owner
+    let owner_result = owner
         .await
-        .map_err(|_| failure(Error::Stopped))?
-        .map_err(failure)?;
+        .map_err(|_| failure(Error::Stopped))
+        .and_then(|result| result.map_err(failure));
+    if let Err(error) = owner_result {
+        if let Some(m) = &metrics {
+            m.phase(crate::metrics::Field::Phase, crate::metrics::Phase::Failed);
+        }
+        if let Err(service_error) = result {
+            warn!(%service_error, "persistent service stopped before owner cleanup completed");
+        }
+        return Err(error);
+    }
+    if let Some(m) = &metrics {
+        m.phase(
+            crate::metrics::Field::Phase,
+            if result.is_ok() {
+                crate::metrics::Phase::Stopped
+            } else {
+                crate::metrics::Phase::Failed
+            },
+        );
+    }
     result?;
     info!("FerriteKV shutdown complete");
     Ok(())
@@ -146,6 +180,28 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn observed_shutdown_prevents_owner_creation_and_bind() {
+        let directory = PrivateDirectory::new();
+        let settings = PersistenceConfig {
+            directory: directory.0.clone(),
+            mode: OpenMode::Initialize,
+            policy: Durability::Always,
+            format: crate::persistence::Format::V1,
+            memory: Default::default(),
+        };
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let result = run_after_preflight(config, settings, std::future::ready("test"), async {
+            panic!("binding polled after cutoff")
+        })
+        .await;
+        assert!(result.is_ok());
+        assert!(fs::read_dir(&directory.0).unwrap().next().is_none());
     }
 
     #[tokio::test]

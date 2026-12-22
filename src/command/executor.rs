@@ -23,14 +23,18 @@ const COUNT_OUT_OF_RANGE: &str = "ERR count exceeds RESP2 integer range";
 /// waiting for the store leaves it unchanged. An applied mutation is committed
 /// even if the caller discards the response.
 pub async fn execute(command: Command, store: &Store) -> Response {
+    execute_result(command, store).await.0
+}
+
+pub(crate) async fn execute_result(command: Command, store: &Store) -> (Response, bool) {
     #[cfg(test)]
     EXECUTOR_CALLS.with(|calls| calls.set(calls.get() + 1));
-    match command {
+    let response = match command {
         Command::Ping(None) => Response::simple_string("PONG"),
         Command::Ping(Some(message)) | Command::Echo(message) => Response::bulk(message),
         Command::Set { key, value } => match store.set(&key, &value).await {
             Ok(()) => Response::simple_string("OK"),
-            Err(error) => storage_error_response(error),
+            Err(error) => return (storage_error_response(error), true),
         },
         Command::Get(key) => store
             .get(&key)
@@ -38,27 +42,34 @@ pub async fn execute(command: Command, store: &Store) -> Response {
             .map_or_else(Response::null, Response::bulk),
         Command::Del(keys) => {
             if keys.is_empty() {
-                return Response::error(CommandError::WrongDelArity.message());
+                return (
+                    Response::error(CommandError::WrongDelArity.message()),
+                    false,
+                );
             }
             // Removals cannot exceed the number of arguments. Check before mutation.
             if i64::try_from(keys.len()).is_err() {
-                return Response::error(COUNT_OUT_OF_RANGE);
+                return (Response::error(COUNT_OUT_OF_RANGE), false);
             }
             count_response(store.del(&keys).await)
         }
         Command::Exists(keys) => {
             if keys.is_empty() {
-                return Response::error(CommandError::WrongExistsArity.message());
+                return (
+                    Response::error(CommandError::WrongExistsArity.message()),
+                    false,
+                );
             }
             count_response(store.exists(&keys).await)
         }
         Command::DbSize => count_response(store.dbsize().await),
         Command::Expire { key, seconds } => match store.expire(&key, seconds).await {
             Ok(applied) => Response::integer(i64::from(applied)),
-            Err(error) => expiration_error_response(error),
+            Err(error) => return (expiration_error_response(error), true),
         },
         Command::Ttl(key) => ttl_response(store.ttl(&key).await),
-    }
+    };
+    (response, false)
 }
 
 fn expiration_error_response(error: ExpireError) -> Response {
@@ -103,10 +114,19 @@ fn storage_error_response(error: StorageError) -> Response {
 /// Only the bounded TCP path can hand commands to the file owner. Any
 /// unexpected owner error must reach the supervisor without a wire reply.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 pub(crate) fn execute_persistent(
     command: Command,
     store: &mut crate::persistence::owner::FileOwner,
 ) -> Result<Response, crate::persistence::owner::Error> {
+    execute_persistent_result(command, store).map(|(response, _)| response)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn execute_persistent_result(
+    command: Command,
+    store: &mut crate::persistence::owner::FileOwner,
+) -> Result<(Response, bool), crate::persistence::owner::Error> {
     use crate::persistence::owner::{Error, Rejection};
 
     let result = match command {
@@ -129,7 +149,7 @@ pub(crate) fn execute_persistent(
                 } else {
                     CommandError::WrongExistsArity
                 };
-                return Ok(Response::error(error.message()));
+                return Ok((Response::error(error.message()), false));
             }
             // Fixed scratch also bounds the DEL result before any mutation.
             let mut slices = [&[][..]; 63];
@@ -147,10 +167,14 @@ pub(crate) fn execute_persistent(
         Command::Ping(_) | Command::Echo(_) => return Err(Error::Invariant),
     };
     match result {
-        Err(Error::Rejected(Rejection::Storage(error))) => Ok(storage_error_response(error)),
-        Err(Error::Rejected(Rejection::Expire(error))) => Ok(expiration_error_response(error)),
+        Err(Error::Rejected(Rejection::Storage(error))) => {
+            Ok((storage_error_response(error), true))
+        }
+        Err(Error::Rejected(Rejection::Expire(error))) => {
+            Ok((expiration_error_response(error), true))
+        }
         // Decoder and parser already bounded and validated these arguments.
         Err(Error::Rejected(Rejection::Arguments)) => Err(Error::Invariant),
-        other => other,
+        other => other.map(|response| (response, false)),
     }
 }

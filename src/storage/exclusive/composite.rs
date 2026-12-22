@@ -49,12 +49,19 @@ impl PreparedComposite<'_, '_> {
 
     pub(crate) fn apply(self) {
         let current = self.store.accounting.get_mut();
+        let mut live = 0;
+        let mut expired = usize::from(self.plan.target_expired);
         for victim in self.plan.victims.iter().flatten() {
             self.store.shards[victim.shard]
                 .state
                 .get_mut()
                 .remove_resident(&victim.key, current, |_| ())
                 .expect("prepared victim");
+            if victim.live {
+                live += 1;
+            } else {
+                expired += 1;
+            }
         }
         #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
         crate::persistence::owner::composite_victims_removed();
@@ -66,6 +73,11 @@ impl PreparedComposite<'_, '_> {
         let target = self.store.shards[self.index].state.get_mut();
         self.plan
             .install_target(target, current, self.key, self.set);
+        if let Some(m) = &self.store.metrics {
+            m.accounting(current.entries, current.payload_bytes);
+            m.add(crate::metrics::Field::EvictedLiveTotal, live);
+            m.add(crate::metrics::Field::ExpiredRemovedTotal, expired as u128);
+        }
     }
 }
 
@@ -78,7 +90,7 @@ impl Exclusive {
         historical: bool,
     ) -> Result<Self, StorageError> {
         Ok(Self {
-            store: Store::with_clock_and_policy(limits, shards, clock, policy, !historical)?,
+            store: Store::with_metrics(limits, shards, clock, policy, !historical, None)?,
         })
     }
 
