@@ -29,6 +29,12 @@ def validate(row, clients, pipeline, percent, seconds, seed):
         raise ValueError('latency ordering mismatch')
     if (percent == 0 and row['sets']) or (percent == 100 and row['gets']):
         raise ValueError('workload mismatch')
+    bins = row.get("completion_bins")
+    if not isinstance(bins, list) or len(bins) != seconds or any(
+            type(n) is not int or n < 0 or n % pipeline for n in bins):
+        raise ValueError("invalid completion bins")
+    if sum(bins) != total:
+        raise ValueError("completion bin accounting mismatch")
     return total / seconds
 
 
@@ -43,6 +49,30 @@ def sample(root):
     temps = {str(p): int(p.read_text()) for p in Path('/sys/class/thermal').glob('thermal_zone*/temp')}
     return dict(time=time.monotonic(), memory=mem, disk=disk, throttle=counters, temperatures=temps,
                 cpu=Path('/proc/stat').read_text().splitlines()[0])
+
+
+def process_sample(pid, proc_root=Path('/proc')):
+    """Linux process-wide CPU ticks and instantaneous resident bytes."""
+    base = proc_root / str(pid)
+    stat = (base / 'stat').read_text()
+    end = stat.rfind(')')
+    if end < 0 or int(stat.split(' ', 1)[0]) != pid:
+        raise RuntimeError('invalid process stat identity')
+    fields = stat[end + 2:].split()
+    return dict(pid=pid, start_ticks=int(fields[19]),
+                cpu_ticks=int(fields[11]) + int(fields[12]),
+                rss_bytes=int(fields[21]) * os.sysconf('SC_PAGE_SIZE'),
+                time=time.monotonic(), state=fields[0])
+
+
+def process_delta(previous, current):
+    if (previous['pid'], previous['start_ticks']) != (current['pid'], current['start_ticks']):
+        raise RuntimeError('process identity changed')
+    elapsed = current['time'] - previous['time']
+    ticks = current['cpu_ticks'] - previous['cpu_ticks']
+    if elapsed <= 0 or ticks < 0 or current['rss_bytes'] < 0:
+        raise RuntimeError('invalid process counters')
+    return 100 * ticks / os.sysconf('SC_CLK_TCK') / elapsed
 
 
 def guard(s, baseline=None):
@@ -65,12 +95,15 @@ def qualification_guard(current, previous):
 
 def cooldown(root, baseline, output):
     start = time.monotonic()
+    previous = None
     with output.open('w') as log:
         while True:
             current = sample(root)
             log.write(json.dumps(current) + '\n'); log.flush()
             guard(current, baseline)
             guard(current)
+            qualification_guard(current, previous if previous is not None else current)
+            previous = current
             if current['temperatures'].keys() != baseline['temperatures'].keys():
                 raise RuntimeError('thermal sensor set changed')
             elapsed = time.monotonic() - start
@@ -82,13 +115,17 @@ def cooldown(root, baseline, output):
             time.sleep(1)
 
 
-def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False):
+def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False, campaign_baseline=None):
     out.mkdir()
     server = driver = None
     name = 'ferrite-exp003-' + out.parent.name + '-' + out.name
     created = False
     baseline = sample(root)
     guard(baseline)
+    if campaign_baseline is not None:
+        guard(baseline, campaign_baseline)
+        if baseline["temperatures"].keys() != campaign_baseline["temperatures"].keys():
+            raise RuntimeError("thermal sensor set changed")
     if qualification:
         qualification_guard(baseline, baseline)
     (out/'baseline.json').write_text(json.dumps(baseline))
@@ -121,12 +158,48 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, q
                     time.sleep(.1)
                 else:
                     raise RuntimeError('Redis startup timeout')
+            server_pid = server.pid if server is not None else int(command(
+                'docker', 'inspect', '--format', '{{.State.Pid}}', name))
+            if server_pid <= 0:
+                raise RuntimeError('server process unavailable')
+            if engine == 'redis' and (Path('/proc') / str(server_pid) / 'comm').read_text().strip() != 'redis-server':
+                raise RuntimeError('Redis host PID does not identify redis-server')
+            identities = {'server': process_sample(server_pid)}
             driver = subprocess.Popen([root/'target/release/examples/exp003', '127.0.0.1:'+port, str(clients),str(pipeline),str(percent),str(seconds),str(seed),'--fresh-private-server'], stdout=raw, stderr=err)
+            process_previous = {}
+            (out/'process-metadata.json').write_text(json.dumps(dict(
+                clock_ticks_per_second=os.sysconf('SC_CLK_TCK'),
+                page_size=os.sysconf('SC_PAGE_SIZE'), server_pid=server_pid,
+                driver_pid=driver.pid, scope='driver-lifetime sampled; not measurement-window isolated')))
             deadline = time.monotonic()+90
             while True:
                 s = sample(root)
+                s['processes'] = {}
+                for role, pid in (('server', server_pid), ('driver', driver.pid)):
+                    if role == 'driver' and driver.poll() is not None:
+                        s['processes'][role] = {'status': 'exited', 'returncode': driver.returncode}
+                        continue
+                    try:
+                        current = process_sample(pid)
+                    except FileNotFoundError:
+                        if role == 'driver' and driver.poll() is not None:
+                            s['processes'][role] = {'status': 'exited', 'returncode': driver.returncode}
+                            continue
+                        raise
+                    if current['state'] in ('Z', 'X'):
+                        if role == 'driver' and driver.poll() is not None:
+                            s['processes'][role] = {'status': 'exited', 'returncode': driver.returncode}
+                            continue
+                        raise RuntimeError(f'{role} unexpectedly exited')
+                    initial = identities.setdefault(role, current)
+                    if (initial['pid'], initial['start_ticks']) != (current['pid'], current['start_ticks']):
+                        raise RuntimeError(f'{role} process identity changed')
+                    if role in process_previous:
+                        current['cpu_percent_one_core'] = process_delta(process_previous[role], current)
+                    process_previous[role] = current
+                    s['processes'][role] = current
                 samples.write(json.dumps(s)+'\n'); samples.flush()
-                guard(s, baseline)
+                guard(s, campaign_baseline if campaign_baseline is not None else baseline)
                 if qualification:
                     qualification_guard(s, previous if previous is not None else s)
                 previous = s

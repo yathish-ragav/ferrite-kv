@@ -40,7 +40,7 @@ def main():
         qualification_guard(baseline, baseline)
         for rep, engine, seed in schedule():
             cooldown(root, baseline, out/f'{rep}-{engine}-cooldown.jsonl')
-            rate = trial(root, out/f'{rep}-{engine}', engine, 16, 16, 5, seed, 10, image, qualification=True)
+            rate = trial(root, out/f'{rep}-{engine}', engine, 16, 16, 5, seed, 10, image, qualification=True, campaign_baseline=baseline)
             rates[engine].append(rate)
             print(engine, rate, flush=True)
         cooldown(root, baseline, out/'final-cooldown.jsonl')

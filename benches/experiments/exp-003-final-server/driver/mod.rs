@@ -73,6 +73,7 @@ struct Stats {
     sets: u64,
     late: u64,
     hist: Vec<u64>,
+    completion_bins: [u64; 10],
     touched: Vec<bool>,
 }
 impl Stats {
@@ -82,6 +83,7 @@ impl Stats {
             sets: 0,
             late: 0,
             hist: vec![0; BUCKETS],
+            completion_bins: [0; 10],
             touched: vec![false; N],
         }
     }
@@ -152,6 +154,8 @@ async fn worker(
             s.late += cfg.depth as u64;
             break;
         }
+        let bin = done.duration_since(start).as_secs() as usize;
+        s.completion_bins[bin] += cfg.depth as u64;
         for &(_, set) in &ops[..cfg.depth] {
             if set {
                 s.sets += 1;
@@ -219,6 +223,9 @@ async fn run(cfg: Settings) -> Result<(), Fault> {
                 total.gets += s.gets;
                 total.sets += s.sets;
                 total.late += s.late;
+                for (a, b) in total.completion_bins.iter_mut().zip(s.completion_bins) {
+                    *a += b;
+                }
                 for (a, b) in total.hist.iter_mut().zip(s.hist) {
                     *a += b;
                 }
@@ -239,6 +246,10 @@ async fn run(cfg: Settings) -> Result<(), Fault> {
     if batches == 0 || batches * cfg.depth as u64 != total.gets + total.sets {
         return Err(Fault::Error("metric count mismatch"));
     }
+    let bins = &total.completion_bins[..cfg.seconds as usize];
+    if bins.iter().sum::<u64>() != total.gets + total.sets {
+        return Err(Fault::Error("completion bin count mismatch"));
+    }
     let percentile = |p: u64| {
         let rank = (batches * p).div_ceil(100);
         let mut n = 0;
@@ -251,7 +262,7 @@ async fn run(cfg: Settings) -> Result<(), Fault> {
         unreachable!()
     };
     println!(
-        "{{\"kind\":\"unqualified-memory-only\",\"clients\":{},\"pipeline\":{},\"set_percent\":{},\"seed\":{},\"seconds\":{},\"gets\":{},\"sets\":{},\"late_batch_operations\":{},\"batches\":{},\"batch_p50_upper_ns\":{},\"batch_p95_upper_ns\":{},\"batch_p99_upper_ns\":{},\"keys_verified\":{}}}",
+        "{{\"kind\":\"unqualified-memory-only\",\"clients\":{},\"pipeline\":{},\"set_percent\":{},\"seed\":{},\"seconds\":{},\"gets\":{},\"sets\":{},\"late_batch_operations\":{},\"batches\":{},\"batch_p50_upper_ns\":{},\"batch_p95_upper_ns\":{},\"batch_p99_upper_ns\":{},\"keys_verified\":{},\"completion_bins\":{:?}}}",
         cfg.clients,
         cfg.depth,
         cfg.mix,
@@ -264,7 +275,8 @@ async fn run(cfg: Settings) -> Result<(), Fault> {
         percentile(50),
         percentile(95),
         percentile(99),
-        N
+        N,
+        bins
     );
     Ok(())
 }

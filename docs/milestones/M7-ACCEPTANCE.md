@@ -6,7 +6,7 @@ Functional acceptance within the exercised reliability contract is supported
 by the accepted M7A–M7G checkpoints and final independent-host verification.
 This records the acceptance of the tested revision, not qualification of
 the developer laptop or an unconditional guarantee for every deployment.
-Consolidation and main-branch CI are required before integration is complete.
+Consolidation and main-branch CI are recorded below.
 
 ## Exact verification evidence
 
@@ -63,6 +63,35 @@ functional milestone. Do not weaken assertions, retry away failures,
 qualify the laptop on this evidence, or claim the unresolved schedules are
 fixed. A new unexplained recurrence remains a failed run requiring
 disposition. The historical records are retained.
+
+## Main integration and post-merge verification
+
+Pull request [#7](https://github.com/yathish-ragav/ferrite-kv/pull/7) merged
+consolidated revision `42058d9041b395b79f836ec6cf72533ba9c633a4` into
+`main` at `29fb7192b312383b793185ede780b4dbf9646f4a`. GitHub's commit comparison
+reported no changed files between the consolidated and merged revisions.
+
+- [CI #85](https://github.com/yathish-ragav/ferrite-kv/actions/runs/51038689738)
+  passed on the consolidated revision.
+- [CI #87](https://github.com/yathish-ragav/ferrite-kv/actions/runs/51043966695)
+  attempt 1 failed during the library test suite. Formatting and compilation
+  passed; the harness exited abnormally with status 1 and no consolidated
+  test summary. Clippy and release compilation did not run. The zero-budget
+  readiness diagnostic also appears in successful runs and does not by
+  itself identify the failing test or its cause.
+- One controlled rerun, attempt 2, passed all 478 default Rust tests
+  (396 library, 12 executable, 42 runtime, 28 TCP), formatting, compilation,
+  Clippy, release compilation and benchmark script syntax checks.
+  Both outcomes are retained under the same run ID. The later success
+  is bounded functional evidence, not a causal fix for attempt 1.
+
+The merge and required CI rerun are complete. The initial CI #87 recurrence
+remains an open reliability observation requiring disposition; it cannot
+be attributed solely to the developer laptop, or classified as a test-only
+or production defect on this evidence. Do not repeat unexplained failures
+until green or weaken assertions to avoid them. Preserve the record in the
+release risk review and investigate any actionable finding within its
+owning subsystem.
 
 ## Integration and remaining project work
 

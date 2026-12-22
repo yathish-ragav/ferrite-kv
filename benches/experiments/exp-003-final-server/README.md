@@ -12,3 +12,37 @@ new, empty, loopback-only server. It writes 10,000 binary-safe keys and leaves
 them in the disposable instance. Never point it at a shared server. It checks
 all final values, reply types, and cardinality, with pipeline depths 1 and 16.
 It does not establish concurrent correctness, TTL, durability or performance.
+
+## Primary memory-only protocol (prospective)
+
+The scheduler supersedes the initial fixture-only status above. Four paired
+repetitions of six rows (48 trials): GET and SET at 1 and 16 clients, mixed
+95/5 at 16 clients, and mixed 95/5 at 16 clients with pipeline 16. Other rows
+use pipeline 1. Fresh instances, 10,000 keys, 16-byte keys, 256-byte values,
+5-second warmup and 10-second measurement; disjoint client key ranges.
+Engine order is balanced within each row. No automatic retries.
+
+Retain the existing screened network configuration: native Ferrite loopback
+versus Redis 7.4.2 Alpine Docker published loopback port. This is an
+end-to-end configuration comparison, not an isolated engine comparison.
+Do not infer engine-only overhead or extrapolate to shared hot keys.
+Host networking is not qualified and is not part of this protocol.
+
+Entry RAM/disk floors 4/10 GiB; running floors 2/8 GiB. Evidence must share
+the monitored filesystem. Zero throttle-counter change, temperature below
+85 C, sampling gap at most 2.5 s within monitored phases, cooldown 5–120 s
+within 5 C of baseline, admission idle fraction at least 75%. Within-window
+IQR/mean and half drift at most 10%, maximum deviation 25%; per-engine row
+range/median at most 15%. Late operations at most 0.1% per trial and 0.05%
+across campaign, relative to counted operations. Fail closed; retain evidence.
+
+Report individual rates, median, relative range, median of trial batch
+latency percentile upper bounds (not pooled or per-command percentiles),
+and sampled driver-lifetime CPU/RSS. Locked release build and hashes are
+recorded, not a hermetic build attestation. Startup and phase boundaries
+are not continuously sampled. Hybrid CPU scheduling is uncontrolled.
+
+This is a compact primary matrix, not full M8 acceptance. Shard scaling,
+TTL/maintenance, DBSIZE, persistence, idle memory and historical EXP-002
+remain separate obligations. EXP-002 failed qualification; no primary run
+was performed and these results cannot retroactively qualify it.
