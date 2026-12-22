@@ -54,13 +54,45 @@ def guard(s, baseline=None):
         raise RuntimeError('thermal throttle counters changed')
 
 
-def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image):
+def qualification_guard(current, previous):
+    if current['time'] - previous['time'] > 2.5:
+        raise RuntimeError('resource sampling gap exceeds 2.5 seconds')
+    if current['temperatures'].keys() != previous['temperatures'].keys():
+        raise RuntimeError('thermal sensor set changed')
+    if max(current['temperatures'].values()) >= 85000:
+        raise RuntimeError('thermal ceiling reached')
+
+
+def cooldown(root, baseline, output):
+    start = time.monotonic()
+    with output.open('w') as log:
+        while True:
+            current = sample(root)
+            log.write(json.dumps(current) + '\n'); log.flush()
+            guard(current, baseline)
+            guard(current)
+            if current['temperatures'].keys() != baseline['temperatures'].keys():
+                raise RuntimeError('thermal sensor set changed')
+            elapsed = time.monotonic() - start
+            if elapsed >= 5 and all(v <= baseline['temperatures'][k] + 5000
+                                    for k, v in current['temperatures'].items()):
+                return
+            if elapsed >= 120:
+                raise RuntimeError('cooldown recovery timeout')
+            time.sleep(1)
+
+
+def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image, qualification=False):
     out.mkdir()
     server = driver = None
     name = 'ferrite-exp003-' + out.parent.name + '-' + out.name
     created = False
     baseline = sample(root)
     guard(baseline)
+    if qualification:
+        qualification_guard(baseline, baseline)
+    (out/'baseline.json').write_text(json.dumps(baseline))
+    previous = None
     try:
         with (out/'server.log').open('w') as log, (out/'driver.json').open('w') as raw, (out/'driver.stderr').open('w') as err, (out/'resources.jsonl').open('w') as samples:
             if engine == 'ferrite':
@@ -95,6 +127,9 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image):
                 s = sample(root)
                 samples.write(json.dumps(s)+'\n'); samples.flush()
                 guard(s, baseline)
+                if qualification:
+                    qualification_guard(s, previous if previous is not None else s)
+                previous = s
                 if driver.poll() is not None:
                     break
                 if time.monotonic() > deadline:
@@ -103,7 +138,10 @@ def trial(root, out, engine, clients, pipeline, percent, seed, seconds, image):
             if driver.returncode:
                 raise RuntimeError('driver failed')
         row = json.loads((out/'driver.json').read_text())
-        return validate(row,clients,pipeline,percent,seconds,seed)
+        rate = validate(row,clients,pipeline,percent,seconds,seed)
+        if qualification and row['late_batch_operations'] * 1000 > row['gets'] + row['sets']:
+            raise RuntimeError('late completion fraction exceeds 0.1%')
+        return rate
     finally:
         for proc in (driver, server):
             if proc is not None and proc.poll() is None:
