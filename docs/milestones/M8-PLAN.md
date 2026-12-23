@@ -223,18 +223,18 @@ constitute independent reproduction or formal qualification.
 | Obligation | Disposition |
 | --- | --- |
 | A: GET and SET, 1 and 16 clients; mixed, 16 clients | Practical B01-B05 collected |
-| A: mixed, 1 client | Unmeasured; explicit disposition required |
+| A: mixed, 1 client | Unmeasured; deferred by owner (see acceptance record) |
 | B: mixed, pipeline 16 | Practical B06 collected |
-| B: pure GET and SET, pipeline 16 | Unmeasured; explicit disposition required |
+| B: pure GET and SET, pipeline 16 | Unmeasured; deferred by owner (see acceptance record) |
 | C: 1, 4, 16, 64 shards, GET and mixed | Descriptive study collected at dcece42; 24 trials, 90,144,940 operations, 384 late; one variable trial retained |
 | D: TTL workload | Descriptive study collected; 16 clients, three repetitions per configuration |
 | E: disabled, everysec, always, 1 and 16 clients | Descriptive study collected; three repetitions per configuration |
 | E: never policy | Additional descriptive coverage collected |
 | F: empty/populated RSS, DBSIZE, maintenance | Descriptive study collected; three repetitions per configuration |
 | EXP-001 | Historical only; not final-server performance |
-| EXP-002 | Historical FAIL; primary disabled; release disposition pending |
-| EXP-003 formal | Incomplete; release disposition pending |
-| CI and release regression | Pending verification |
+| EXP-002 | Historical FAIL; primary disabled; research deferred by owner |
+| EXP-003 formal | Incomplete; research deferred by owner |
+| CI and release regression | Local regression passed; CI green reported by owner; see [acceptance record](M8-ACCEPTANCE.md) |
 
 Preserve `m2/command-storage` and accepted revision
 `0e6d5e2806be757d7288cc1ae6f7df31086f86d7`; verify remote references

@@ -1,33 +1,45 @@
-# FerriteKV
+<div align="center">
+  <img src="docs/assets/ferrite-mark.svg" alt="FerriteKV logo" width="96" />
+  <h1>FerriteKV</h1>
+  <p><strong>A concurrent, Redis-compatible key-value server written in Rust.</strong></p>
+  <p>
+    <a href="https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml"><img src="https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml/badge.svg?branch=main" alt="Main branch CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license" /></a>
+    <img src="https://img.shields.io/badge/language-Rust-934521?logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/runtime-Tokio-475569" alt="Tokio runtime" />
+    <img src="https://img.shields.io/badge/protocol-RESP2-475569" alt="RESP2 protocol" />
+  </p>
+  <p><a href="#quick-start">Quickstart</a> · <a href="#architecture">Architecture</a> · <a href="#performance-experiments">Benchmarks</a> · <a href="#engineering-documentation">Documentation</a> · <a href="https://github.com/yathish-ragav/ferrite-kv/releases">Releases</a></p>
+</div>
 
-**A concurrent, Redis-compatible in-memory key-value server written in Rust.**
+## Overview
 
-[![CI](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+FerriteKV is a single-node database server built around explicit concurrency,
+resource limits and failure contracts. Use standard RESP2 clients to explore
+sharded storage, expiration, eviction and configurable append-only durability.
 
-FerriteKV explores how to build a small database server with explicit concurrency,
-resource-admission, protocol and failure contracts. It combines Tokio TCP
-networking, binary-safe RESP2, fixed-shard storage and per-key expiration.
-Engineering decisions and reproducible experiments are maintained alongside the code.
+| 798 regression tests | 108 benchmark trials | 435K GET ops/s | 18/18 recoveries |
+| ---: | ---: | ---: | ---: |
+| Passed on the accepted test revision | Completed descriptive trials | Median, 16 clients, pipeline 1 | Verified graceful restarts |
 
-**Current status**
+The measured throughput is from one Linux laptop, with persistence disabled.
+See the [performance report](docs/FINAL-PERFORMANCE.md) for exact workloads,
+comparison limitations and negative results. Redis was faster in the measured
+pipelined mixed workload; these experiments do not establish general superiority.
 
-M0–M7 are functionally accepted within their documented contracts.
-The final-server descriptive performance study contains 108 completed
-trials, including 18 verified persistent recoveries.
+**Release status:** M0–M7 functionally accepted; M8 descriptively accepted;
+v1.0.0 release preparation in progress. Formal research qualification remains
+open under the [approved release exception](docs/milestones/M8-ACCEPTANCE.md).
+This is an engineering portfolio project, not a production-ready Redis replacement.
+The default server is loopback-only and in-memory; data is lost on exit unless
+persistence is explicitly configured.
 
-Formal benchmark qualification and external deployment qualification
-remain incomplete. FerriteKV is an engineering portfolio project,
-not a production-ready Redis replacement.
+## Highlights
 
-The server defaults to loopback and in-memory operation.
-Data is lost on exit unless persistence is explicitly configured.
-
-[Final-server performance report](docs/FINAL-PERFORMANCE.md) ·
-[Persistence benchmarks](docs/PERSISTENCE-BENCHMARKS.md)
-
-[Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
-[Roadmap](docs/ROADMAP.md) · [Security](docs/SECURITY.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
+- **Concurrent execution:** Tokio TCP networking, ordered pipelining and fixed-shard storage.
+- **Bounded resources:** connection admission, protocol limits, logical memory accounting and optional sampled LRU eviction.
+- **Data lifecycle:** per-key expiration, bounded reclamation and configurable append-only persistence.
+- **Engineering evidence:** deterministic tests, real TCP regressions, documented failure contracts and reproducible benchmark tooling.
 
 ## Quick start
 
@@ -285,6 +297,11 @@ socket access) are run explicitly:
 
 ```sh
 cargo test --locked --example exp002
+cargo test --locked --example exp003
+python3 -B -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+python3 -OB -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+python3 -B -m unittest discover -s benches/experiments/exp-003-final-server -v
+python3 -OB -m unittest discover -s benches/experiments/exp-003-final-server -v
 python3 -B -m unittest discover -s tests/differential -v
 python3 -OB -m unittest discover -s tests/differential -v
 ```
@@ -376,6 +393,8 @@ Selected primary throughput medians:
 | Mixed 95/5 | 16 | 1 | 428,283 | 190,106 |
 | Mixed 95/5 | 16 | 16 | 605,690 | 1,227,307 |
 
+![Selected throughput medians for FerriteKV and Redis](docs/assets/throughput.svg)
+
 Measurements use native FerriteKV and Docker-published Redis on one
 Intel Core i5-13500H laptop. Persistence is disabled in this comparison.
 The results are workload-specific and do not establish general
@@ -423,8 +442,8 @@ embedding the library or changing network limits.
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
 | M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); merged into main; residual historical observations documented |
-| M8 — Performance | [Descriptive study collected](docs/FINAL-PERFORMANCE.md); formal qualification open |
-| M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
+| M8 — Performance | [Descriptive acceptance](docs/milestones/M8-ACCEPTANCE.md); formal qualification open |
+| M9 — Documentation and release | In progress: packaging, demo and release acceptance |
 
 See [the engineering roadmap](docs/ROADMAP.md) for dependencies, open
 obligations and v1 release gates. Functional acceptance of M2 and M3 is
