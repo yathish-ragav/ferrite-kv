@@ -230,3 +230,14 @@ No benchmark results may be fabricated or presented without
 reproducible evidence.
 
 Performance optimization must be guided by measurements.
+
+
+## Final-server descriptive characterization
+
+See the [consolidated performance report](FINAL-PERFORMANCE.md)
+for the 108 completed descriptive EXP-003 trials and the
+[persistence characterization](PERSISTENCE-BENCHMARKS.md)
+for detailed persistence results.
+
+These studies do not supersede historical experiment decisions
+or establish formal qualification.

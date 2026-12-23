@@ -63,3 +63,8 @@ jobs:
 
       - name: Check benchmark script syntax
         run: bash -n benches/experiments/exp-001-tcp-nodelay/reproduce.sh
+
+      - name: Check EXP-003 benchmark tooling
+        run: |
+          python3 -B -m unittest discover -s benches/experiments/exp-003-final-server -v
+          python3 -OB -m unittest discover -s benches/experiments/exp-003-final-server -v

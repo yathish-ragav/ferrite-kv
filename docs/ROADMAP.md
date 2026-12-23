@@ -58,9 +58,9 @@ are defined and reviewed before implementation, not preapproved here.
 | M4 — Persistence | Functionally accepted | Canonical AOF, mutation ordering, durability modes, safe recovery and recovery tests |
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
-| M7 — Reliability | [Functionally accepted on the verified revision](milestones/M7-ACCEPTANCE.md); integration CI pending | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
-| M8 — Performance | Planned, EXP-002 deferred | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
-| M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
+| M7 — Reliability | [Functionally accepted and merged](milestones/M7-ACCEPTANCE.md); main CI passed on attempt 2, first failure remains open | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
+| M8 — Performance | [Descriptive acceptance](milestones/M8-ACCEPTANCE.md); formal qualification open | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
+| M9 — Documentation/release | In progress | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
 Basic logging already exists. M7A proposes bounded operational metrics
 for diagnosis and verification, subject to independent review.
@@ -255,7 +255,7 @@ focused regressions, all 36 common configuration tuples, 44 invalid-startup
 rejections, 60 common persistent reopens and an exact 478-test inventory
 retaining all 473 entry names. Independent M7G review is complete.
 [CI #77](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50908700254) passed all 478 default Rust tests,
-Clippy and release compilation. The remaining M7C verification and residual-uncertainty disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md). Final integration CI remains required.
+Clippy and release compilation. The remaining M7C verification and residual-uncertainty disposition are recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md). Integration into `main` and CI #87 attempt 2 are complete; the initial abnormal exit remains an unresolved observation, as recorded in [M7 acceptance](milestones/M7-ACCEPTANCE.md).
 
 #### Deterministic M7 acceptance matrix
 
@@ -345,6 +345,10 @@ without the required evidence. A functional release may not silently be
 presented as having fulfilled the frozen v1 measurement objectives.
 
 ## Performance and release gates
+
+See the [proposed M8 measurement plan](milestones/M8-PLAN.md) for the entry
+baseline, host feasibility gates, separate historical and final-server study
+scopes, measurement matrix, and evidence requirements.
 
 M8 needs documented baseline and treatment revisions, comparable Redis
 configurations, actual software/hardware identity, balanced and repeated

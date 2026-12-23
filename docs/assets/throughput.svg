@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" role="img" aria-label="Median operations per second, 16 clients, persistence disabled">
+<rect width="760" height="380" rx="12" fill="#f8fafc"/>
+<g font-family="Arial,sans-serif" fill="#182431">
+<text x="24" y="32" font-size="19" font-weight="bold">Throughput comparison</text>
+<text x="24" y="53" font-size="12">16 clients · persistence disabled · median ops/s</text>
+<rect x="24" y="68" width="12" height="12" fill="#365e91"/><text x="42" y="78" font-size="12">FerriteKV</text><rect x="130" y="68" width="12" height="12" fill="#b74d43"/><text x="148" y="78" font-size="12">Redis 7.4.2</text>
+<text x="24" y="118" font-size="13">GET / P1</text>
+<rect x="130" y="100" width="170.20" height="16" rx="2" fill="#365e91"/><text x="308.20" y="112" font-size="12">435,175</text>
+<rect x="130" y="121" width="72.80" height="16" rx="2" fill="#b74d43"/><text x="210.80" y="133" font-size="12">186,151</text>
+<text x="24" y="177" font-size="13">SET / P1</text>
+<rect x="130" y="159" width="87.68" height="16" rx="2" fill="#365e91"/><text x="225.68" y="171" font-size="12">224,177</text>
+<rect x="130" y="180" width="72.99" height="16" rx="2" fill="#b74d43"/><text x="210.99" y="192" font-size="12">186,634</text>
+<text x="24" y="236" font-size="13">Mixed / P1</text>
+<rect x="130" y="218" width="167.50" height="16" rx="2" fill="#365e91"/><text x="305.50" y="230" font-size="12">428,283</text>
+<rect x="130" y="239" width="74.35" height="16" rx="2" fill="#b74d43"/><text x="212.35" y="251" font-size="12">190,106</text>
+<text x="24" y="295" font-size="13">Mixed / P16</text>
+<rect x="130" y="277" width="236.89" height="16" rx="2" fill="#365e91"/><text x="374.89" y="289" font-size="12">605,690</text>
+<rect x="130" y="298" width="480.00" height="16" rx="2" fill="#b74d43"/><text x="618.00" y="310" font-size="12">1,227,307</text>
+<text x="24" y="356" font-size="11">Native FerriteKV vs Docker-published Redis · one Linux laptop · descriptive results</text>
+</g></svg>

@@ -1,31 +1,58 @@
-# FerriteKV
+<div align="center">
+  <img src="docs/assets/ferrite-mark.svg" alt="FerriteKV logo" width="96" />
+  <h1>FerriteKV</h1>
+  <p><strong>A concurrent, Redis-compatible key-value server written in Rust.</strong></p>
+  <p>
+    <a href="https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml"><img src="https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml/badge.svg?branch=main" alt="Main branch CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license" /></a>
+    <img src="https://img.shields.io/badge/language-Rust-934521?logo=rust" alt="Rust" />
+    <img src="https://img.shields.io/badge/runtime-Tokio-475569" alt="Tokio runtime" />
+    <img src="https://img.shields.io/badge/protocol-RESP2-475569" alt="RESP2 protocol" />
+  </p>
+  <p><a href="#quick-start">Quickstart</a> · <a href="docs/INSTALL.md">Install</a> · <a href="#architecture">Architecture</a> · <a href="#performance-experiments">Benchmarks</a> · <a href="#engineering-documentation">Documentation</a> · <a href="https://github.com/yathish-ragav/ferrite-kv/releases">Releases</a></p>
+</div>
 
-**A concurrent, Redis-compatible in-memory key-value server written in Rust.**
+## Overview
 
-[![CI](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yathish-ragav/ferrite-kv/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+FerriteKV is a single-node database server built around explicit concurrency,
+resource limits and failure contracts. Use standard RESP2 clients to explore
+sharded storage, expiration, eviction and configurable append-only durability.
 
-FerriteKV explores how to build a small database server with explicit concurrency,
-resource-admission, protocol and failure contracts. It combines Tokio TCP
-networking, binary-safe RESP2, fixed-shard storage and per-key expiration.
-Engineering decisions and reproducible experiments are maintained alongside the code.
+| 798 regression tests | 108 benchmark trials | 435K GET ops/s | 18/18 recoveries |
+| ---: | ---: | ---: | ---: |
+| Passed on the accepted test revision | Completed descriptive trials | Median, 16 clients, pipeline 1 | Verified graceful restarts |
 
-**Current status**
+The measured throughput is from one Linux laptop, with persistence disabled.
+See the [performance report](docs/FINAL-PERFORMANCE.md) for exact workloads,
+comparison limitations and negative results. Redis was faster in the measured
+pipelined mixed workload; these experiments do not establish general superiority.
 
-M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
-accepted. ENG-001 is closed within the accepted persistence contract.
-M5A through M5D are accepted (CI #55, 342 default Rust tests at
-`7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
-[M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
-M5E passed independent engineering review and CI #56 with 344 default Rust tests.
-[M6 is functionally accepted](docs/milestones/M6-ACCEPTANCE.md) with
-413 default Rust tests and [green CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826).
-The server defaults to loopback with optional per-connection authentication
-on GNU/Linux. It defaults to in-memory operation and loses all data on exit
-unless explicitly configured for persistence.
+**Release status:** v1.0.0 release candidate verified.
+See the [changelog](CHANGELOG.md) and
+[installation guide](docs/INSTALL.md).
+Formal performance qualification remains deferred under the
+[documented release exception](docs/milestones/M8-ACCEPTANCE.md).
 
-[Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
-[Roadmap](docs/ROADMAP.md) · [Security](docs/SECURITY.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
+This is an engineering portfolio project, not a production-ready Redis replacement.
+The default server is loopback-only and in-memory; data is lost on exit unless
+persistence is explicitly configured.
+
+## Demonstration
+
+<div align="center">
+  <img src="docs/assets/demo.gif" alt="FerriteKV demonstrating Redis CLI compatibility, key expiration and persistent recovery" width="800" />
+</div>
+
+Recorded using the FerriteKV v1.0.0 release candidate and standard
+Redis CLI. Demonstrates live command execution, automatic key
+expiration and append-only recovery after a graceful restart.
+
+## Highlights
+
+- **Concurrent execution:** Tokio TCP networking, ordered pipelining and fixed-shard storage.
+- **Bounded resources:** connection admission, protocol limits, logical memory accounting and optional sampled LRU eviction.
+- **Data lifecycle:** per-key expiration, bounded reclamation and configurable append-only persistence.
+- **Engineering evidence:** deterministic tests, real TCP regressions, documented failure contracts and reproducible benchmark tooling.
 
 ## Quick start
 
@@ -283,6 +310,11 @@ socket access) are run explicitly:
 
 ```sh
 cargo test --locked --example exp002
+cargo test --locked --example exp003
+python3 -B -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+python3 -OB -m unittest discover -s benches/experiments/exp-002-sharding/tests -v
+python3 -B -m unittest discover -s benches/experiments/exp-003-final-server -v
+python3 -OB -m unittest discover -s benches/experiments/exp-003-final-server -v
 python3 -B -m unittest discover -s tests/differential -v
 python3 -OB -m unittest discover -s tests/differential -v
 ```
@@ -353,11 +385,42 @@ work improved evidence collection and admission checks, not the qualification
 result. Host feasibility remains unresolved. The 300-run primary design is
 frozen; primary execution and public primary reporting are disabled.
 
-No shard-count performance ranking, sustained workload feasibility or
-FerriteKV-versus-Redis throughput advantage has been established.
+The frozen EXP-002 experiment establishes no shard-count ranking
+or sustained workload feasibility. Separate final-server descriptive
+results are reported below and do not qualify EXP-002.
 See [EXP-002](benches/experiments/exp-002-sharding/README.md),
 the [methodology](benches/experiments/exp-002-sharding/METHODOLOGY.md)
 and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligation).
+
+### EXP-003 — Final-server characterization
+
+The descriptive study contains 108 completed trials across primary
+Redis comparisons, shard scaling, secondary workloads and persistence.
+
+Selected primary throughput medians:
+
+| Workload | Clients | Pipeline | FerriteKV ops/s | Redis ops/s |
+| --- | ---: | ---: | ---: | ---: |
+| GET | 16 | 1 | 435,175 | 186,151 |
+| SET | 16 | 1 | 224,177 | 186,634 |
+| Mixed 95/5 | 16 | 1 | 428,283 | 190,106 |
+| Mixed 95/5 | 16 | 16 | 605,690 | 1,227,307 |
+
+![Selected throughput medians for FerriteKV and Redis](docs/assets/throughput.svg)
+
+Measurements use native FerriteKV and Docker-published Redis on one
+Intel Core i5-13500H laptop. Persistence is disabled in this comparison.
+The results are workload-specific and do not establish general
+performance superiority.
+
+All 18 persistent recovery trials passed exact dataset verification
+after graceful restart. Synchronous persistence showed substantial
+latency and variability.
+
+See the [complete results and limitations](docs/FINAL-PERFORMANCE.md)
+and [persistence characterization](docs/PERSISTENCE-BENCHMARKS.md).
+
+Formal EXP-003 qualification remains incomplete.
 
 ## Security and limitations
 
@@ -391,9 +454,9 @@ embedding the library or changing network limits.
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
-| M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); residual historical observations documented, integration CI pending |
-| M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
-| M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
+| M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); merged into main; residual historical observations documented |
+| M8 — Performance | [Descriptive acceptance](docs/milestones/M8-ACCEPTANCE.md); formal qualification open |
+| M9 — Documentation and release | In progress: packaging, demo and release acceptance |
 
 See [the engineering roadmap](docs/ROADMAP.md) for dependencies, open
 obligations and v1 release gates. Functional acceptance of M2 and M3 is
