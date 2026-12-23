@@ -122,7 +122,7 @@ driver features belong to the new study.
 | A | GET-only, SET-only, 95/5 GET/SET | 1, 16 clients / 1 | FerriteKV default 16 shards vs Redis; no persistence |
 | B | GET-only, SET-only, 95/5 GET/SET | 16 clients / 16 | Same comparison, pipelining isolated |
 | C | GET-only and 95/5 GET/SET | 16 clients / 1 | FerriteKV 1, 4, 16, 64 shards with one build; preserve randomized routing |
-| D | 95/5 GET/SET with SET expiry (no-expiry group-A control) | 16 clients / 1 | Fresh stores; record TTL settings, actual hits/expiry; compare common supported semantics |
+| D | 95/5 GET/logical-write with SET followed by EXPIRE (matched no-expiry control) | 16 clients / 1 | Fresh stores; record TTL settings, actual hits/expiry; compare common supported semantics |
 | E | SET-only (overwrite) | 1 and 16 clients / 1 | Persistence disabled, everysec, always; separate RDB/AOF settings and document guarantees |
 | F | Empty and populated idle, plus bounded maintenance and DBSIZE probes | Fixed dataset/client settings; separate diagnostic rows | Memory overhead, all-shard contention and maintenance progress; compare appropriate FerriteKV shard counts |
 
@@ -226,11 +226,11 @@ constitute independent reproduction or formal qualification.
 | A: mixed, 1 client | Unmeasured; explicit disposition required |
 | B: mixed, pipeline 16 | Practical B06 collected |
 | B: pure GET and SET, pipeline 16 | Unmeasured; explicit disposition required |
-| C: 1, 4, 16, 64 shards, GET and mixed | Pending final-server study |
-| D: TTL workload | Pending |
+| C: 1, 4, 16, 64 shards, GET and mixed | Descriptive study collected at dcece42; 24 trials, 90,144,940 operations, 384 late; one variable trial retained |
+| D: TTL workload | Descriptive study collected; 16 clients, three repetitions per configuration |
 | E: disabled, everysec, always, 1 and 16 clients | Disabled collected; persistent rows pending |
 | E: never policy | Additional policy coverage proposed |
-| F: empty/populated RSS, DBSIZE, maintenance | Pending |
+| F: empty/populated RSS, DBSIZE, maintenance | Descriptive study collected; three repetitions per configuration |
 | EXP-001 | Historical only; not final-server performance |
 | EXP-002 | Historical FAIL; primary disabled; release disposition pending |
 | EXP-003 formal | Incomplete; release disposition pending |
@@ -248,3 +248,75 @@ No timed execution is authorized by this ledger. Do not change production
 semantics or historical experiment thresholds. Before release reconcile all
 rows, verify CI, document explicit operator-approved exceptions, and review
 public artifacts for private paths and sensitive data.
+
+## M8C.3 design constraints (before implementation)
+
+- SET options including EX are deliberately unsupported. Use SET followed by
+  EXPIRE on the same connection, checking both replies. This is not atomic.
+  Report logical actions/s and wire commands/s separately; count GET hits and
+  misses separately. Do not directly compare these rates with B05 as identical
+  workloads. Use disjoint client key ownership and matched no-expiry controls.
+- Use INFO reliability for resident_entries, resident_payload_bytes,
+  resident_charge_bytes, expired_removed_total and maintenance_removed_total.
+  Distinguish physical residency from logical visibility and allocator RSS.
+- For maintenance, use a separate expiring cohort not accessed by load clients.
+  Observe counters without GET, TTL or DBSIZE on that cohort until the cleanup
+  observation ends. Verify exact absence and persistent sentinel values afterward.
+- For DBSIZE, use a fixed-cardinality persistent cohort and a long-lived volatile
+  cohort with no deadline crossing during measurement; verify every count.
+  Compare idle and concurrent overwrite-only load, keeping counts invariant.
+- Record empty and populated RSS with the same executable, fresh stores and
+  fixed dataset; report sampled RSS separately from logical charge and payload.
+- Retain 16 default shards. Keep existing admission, identity, resource and
+  correctness guards; preserve all failed evidence. Exact schedules, time and
+  memory budgets, oracle tests and live smoke validation remain prerequisites
+  to timed execution. This design note does not authorize timed execution.
+
+
+## M8C.3 descriptive execution results
+
+The secondary campaign completed 24 trials across eight configurations,
+with three repetitions per configuration. Timed throughput windows
+were five seconds. RSS and maintenance used their fixed procedures.
+
+The campaign recorded 1,899,473 timed logical actions and 1,003,258
+background writes. These are distinct accounting categories.
+
+| Workload | Median actions/s | Median p99 (us) |
+| --- | ---: | ---: |
+| Persistent DBSIZE | 60180.6 | 32.764 |
+| Volatile DBSIZE | 2043.8 | 605.481 |
+| Concurrent persistent DBSIZE | 6396.8 | 404.935 |
+| Concurrent volatile DBSIZE | 2046.4 | 698.123 |
+| No TTL, 16 clients | 28395.0 | 1597.072 |
+| TTL, 16 clients | 27755.8 | 1682.440 |
+
+Median empty RSS was 3.75 MiB, populated RSS 9.75 MiB,
+and paired incremental RSS 5.875 MiB for 10,000 keys.
+Logical payload was 2,720,000 bytes and nominal internal charge
+was 5,280,000 bytes.
+
+All 384 targeted expirations were reclaimed during concurrent
+writer activity across three maintenance trials.
+
+Archive verification matched all 288 archived source files.
+Initial and final fingerprint manifests were identical.
+The 279 runtime resource observations recorded a maximum
+temperature of 66 C, zero throttle counters, minimum available
+RAM of 11.48 GiB and minimum available disk of 17.32 GiB.
+
+Source archive SHA-256:
+`90fce3bf7cc588074e7c6e2f46f470b5ed2274e12079eafdf5ae8a93d29f8753`.
+
+Evidence archive SHA-256:
+`912c714dc002dfe0f316a422feccfa6bda13d4d996f9c49481f848f9a1108855`.
+
+Limitations: descriptive Python-driven measurements, three repetitions,
+non-atomic SET followed by EXPIRE, incomplete counterbalancing,
+different achieved background write rates, sampled rather than peak RSS,
+and no independent verification of the compiled binary.
+The concurrent volatile cohort lacks a separate exhaustive TTL check.
+Dedicated supervisor lifecycle tests remain incomplete.
+
+These results do not constitute formal EXP-003 qualification.
+Preserve historical failures and outstanding release dispositions.
