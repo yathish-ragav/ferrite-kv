@@ -351,6 +351,8 @@ impl Queue {
                         m.inc(Field::QueueTurnCompletedTotal);
                     }
                     drop(executing);
+                    // Release admission capacity before the receiver can observe completion.
+                    drop(request._permit);
                     // A receiver can vanish even before the append begins.
                     if request.reply.send(response).is_err()
                         && let Some(m) = &self.metrics
