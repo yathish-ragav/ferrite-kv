@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/runtime-Tokio-475569" alt="Tokio runtime" />
     <img src="https://img.shields.io/badge/protocol-RESP2-475569" alt="RESP2 protocol" />
   </p>
-  <p><a href="#quick-start">Quickstart</a> · <a href="#architecture">Architecture</a> · <a href="#performance-experiments">Benchmarks</a> · <a href="#engineering-documentation">Documentation</a> · <a href="https://github.com/yathish-ragav/ferrite-kv/releases">Releases</a></p>
+  <p><a href="#quick-start">Quickstart</a> · <a href="docs/INSTALL.md">Install</a> · <a href="#architecture">Architecture</a> · <a href="#performance-experiments">Benchmarks</a> · <a href="#engineering-documentation">Documentation</a> · <a href="https://github.com/yathish-ragav/ferrite-kv/releases">Releases</a></p>
 </div>
 
 ## Overview
@@ -27,12 +27,25 @@ See the [performance report](docs/FINAL-PERFORMANCE.md) for exact workloads,
 comparison limitations and negative results. Redis was faster in the measured
 pipelined mixed workload; these experiments do not establish general superiority.
 
-**Release status:** M0–M7 functionally accepted; M8 descriptively accepted;
-v1.0.0 release preparation in progress. Formal research qualification remains
-open under the [approved release exception](docs/milestones/M8-ACCEPTANCE.md).
+**Release status:** v1.0.0 release candidate verified.
+See the [changelog](CHANGELOG.md) and
+[installation guide](docs/INSTALL.md).
+Formal performance qualification remains deferred under the
+[documented release exception](docs/milestones/M8-ACCEPTANCE.md).
+
 This is an engineering portfolio project, not a production-ready Redis replacement.
 The default server is loopback-only and in-memory; data is lost on exit unless
 persistence is explicitly configured.
+
+## Demonstration
+
+<div align="center">
+  <img src="docs/assets/demo.gif" alt="FerriteKV demonstrating Redis CLI compatibility, key expiration and persistent recovery" width="800" />
+</div>
+
+Recorded using the FerriteKV v1.0.0 release candidate and standard
+Redis CLI. Demonstrates live command execution, automatic key
+expiration and append-only recovery after a graceful restart.
 
 ## Highlights
 
