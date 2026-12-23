@@ -59,7 +59,7 @@ are defined and reviewed before implementation, not preapproved here.
 | M5 — Security | [Functionally accepted](milestones/M5-ACCEPTANCE.md) | AUTH, per-connection authorization, restricted binding, safe operational commands, resource and dependency review |
 | M6 — Memory management | [Functionally accepted](milestones/M6-ACCEPTANCE.md) | Configurable approximate memory accounting, per-shard budget policy, sampled LRU eviction with tested bounds |
 | M7 — Reliability | [Functionally accepted and merged](milestones/M7-ACCEPTANCE.md); main CI passed on attempt 2, first failure remains open | [Reliability and observability contract](RELIABILITY.md), malformed-input and parser verification, fault and crash boundaries, supervised lifecycle, bounded diagnostics and integrated acceptance |
-| M8 — Performance | [Proposed measurement plan](milestones/M8-PLAN.md); EXP-002 qualification open | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
+| M8 — Performance | [Descriptive measurement collection complete](FINAL-PERFORMANCE.md); formal qualification open | Qualified, reproducible workload and optimization comparisons; fair Redis comparisons; documented limits and negative results |
 | M9 — Documentation/release | Planned | Complete v1 contract, evidence, usage, license/security, demo and release acceptance |
 
 Basic logging already exists. M7A proposes bounded operational metrics

@@ -12,17 +12,19 @@ Engineering decisions and reproducible experiments are maintained alongside the 
 
 **Current status**
 
-M2, M3 and [M4](docs/milestones/M4-ACCEPTANCE.md) are functionally
-accepted. ENG-001 is closed within the accepted persistence contract.
-M5A through M5D are accepted (CI #55, 342 default Rust tests at
-`7bf3088380cde76dde99f31872c8a5d8f9155bf9`).
-[M5 is functionally accepted](docs/milestones/M5-ACCEPTANCE.md).
-M5E passed independent engineering review and CI #56 with 344 default Rust tests.
-[M6 is functionally accepted](docs/milestones/M6-ACCEPTANCE.md) with
-413 default Rust tests and [green CI #65](https://github.com/yathish-ragav/ferrite-kv/actions/runs/50627831826).
-The server defaults to loopback with optional per-connection authentication
-on GNU/Linux. It defaults to in-memory operation and loses all data on exit
-unless explicitly configured for persistence.
+M0–M7 are functionally accepted within their documented contracts.
+The final-server descriptive performance study contains 108 completed
+trials, including 18 verified persistent recoveries.
+
+Formal benchmark qualification and external deployment qualification
+remain incomplete. FerriteKV is an engineering portfolio project,
+not a production-ready Redis replacement.
+
+The server defaults to loopback and in-memory operation.
+Data is lost on exit unless persistence is explicitly configured.
+
+[Final-server performance report](docs/FINAL-PERFORMANCE.md) ·
+[Persistence benchmarks](docs/PERSISTENCE-BENCHMARKS.md)
 
 [Architecture](docs/ARCHITECTURE.md) · [Protocol](docs/PROTOCOL.md) ·
 [Roadmap](docs/ROADMAP.md) · [Security](docs/SECURITY.md) · [Verification and benchmarks](docs/BENCHMARKS.md)
@@ -353,11 +355,40 @@ work improved evidence collection and admission checks, not the qualification
 result. Host feasibility remains unresolved. The 300-run primary design is
 frozen; primary execution and public primary reporting are disabled.
 
-No shard-count performance ranking, sustained workload feasibility or
-FerriteKV-versus-Redis throughput advantage has been established.
+The frozen EXP-002 experiment establishes no shard-count ranking
+or sustained workload feasibility. Separate final-server descriptive
+results are reported below and do not qualify EXP-002.
 See [EXP-002](benches/experiments/exp-002-sharding/README.md),
 the [methodology](benches/experiments/exp-002-sharding/METHODOLOGY.md)
 and the [deferred research obligations](docs/ROADMAP.md#exp-002-research-obligation).
+
+### EXP-003 — Final-server characterization
+
+The descriptive study contains 108 completed trials across primary
+Redis comparisons, shard scaling, secondary workloads and persistence.
+
+Selected primary throughput medians:
+
+| Workload | Clients | Pipeline | FerriteKV ops/s | Redis ops/s |
+| --- | ---: | ---: | ---: | ---: |
+| GET | 16 | 1 | 435,175 | 186,151 |
+| SET | 16 | 1 | 224,177 | 186,634 |
+| Mixed 95/5 | 16 | 1 | 428,283 | 190,106 |
+| Mixed 95/5 | 16 | 16 | 605,690 | 1,227,307 |
+
+Measurements use native FerriteKV and Docker-published Redis on one
+Intel Core i5-13500H laptop. Persistence is disabled in this comparison.
+The results are workload-specific and do not establish general
+performance superiority.
+
+All 18 persistent recovery trials passed exact dataset verification
+after graceful restart. Synchronous persistence showed substantial
+latency and variability.
+
+See the [complete results and limitations](docs/FINAL-PERFORMANCE.md)
+and [persistence characterization](docs/PERSISTENCE-BENCHMARKS.md).
+
+Formal EXP-003 qualification remains incomplete.
 
 ## Security and limitations
 
@@ -391,8 +422,8 @@ embedding the library or changing network limits.
 | M4 — Persistence and recovery | [Functionally accepted](docs/milestones/M4-ACCEPTANCE.md) |
 | M5 — Security | [Functionally accepted](docs/milestones/M5-ACCEPTANCE.md) |
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
-| M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); residual historical observations documented, integration CI pending |
-| M8 — Performance | Planned: qualified EXP-002, final workload and Redis comparisons |
+| M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); merged into main; residual historical observations documented |
+| M8 — Performance | [Descriptive study collected](docs/FINAL-PERFORMANCE.md); formal qualification open |
 | M9 — Documentation and release | Planned: full verification, limitations, reproducible evidence and demo |
 
 See [the engineering roadmap](docs/ROADMAP.md) for dependencies, open

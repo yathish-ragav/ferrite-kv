@@ -228,8 +228,8 @@ constitute independent reproduction or formal qualification.
 | B: pure GET and SET, pipeline 16 | Unmeasured; explicit disposition required |
 | C: 1, 4, 16, 64 shards, GET and mixed | Descriptive study collected at dcece42; 24 trials, 90,144,940 operations, 384 late; one variable trial retained |
 | D: TTL workload | Descriptive study collected; 16 clients, three repetitions per configuration |
-| E: disabled, everysec, always, 1 and 16 clients | Disabled collected; persistent rows pending |
-| E: never policy | Additional policy coverage proposed |
+| E: disabled, everysec, always, 1 and 16 clients | Descriptive study collected; three repetitions per configuration |
+| E: never policy | Additional descriptive coverage collected |
 | F: empty/populated RSS, DBSIZE, maintenance | Descriptive study collected; three repetitions per configuration |
 | EXP-001 | Historical only; not final-server performance |
 | EXP-002 | Historical FAIL; primary disabled; release disposition pending |
@@ -320,3 +320,32 @@ Dedicated supervisor lifecycle tests remain incomplete.
 
 These results do not constitute formal EXP-003 qualification.
 Preserve historical failures and outstanding release dispositions.
+
+
+## M8C.4 descriptive execution results
+
+The persistence campaign completed 24 trials across eight configurations.
+All 18 persistent trials passed exact graceful-recovery verification.
+
+The campaign recorded 1,878,430 measured writes and 199 late writes.
+Both always configurations exceeded the descriptive variability threshold.
+All repetitions and earlier failed smoke evidence remain preserved.
+
+See [persistence characterization](../PERSISTENCE-BENCHMARKS.md)
+for results, methodology, resource observations and archive identities.
+
+The EXP-003 Python suite subsequently passed 75 tests in normal and
+optimized modes. Benchmark helper imports were cleaned after measurement;
+the measured source archive remains preserved.
+
+## M8C.5 consolidated characterization
+
+The four descriptive campaigns contain 108 completed trials.
+See the [final-server performance report](../FINAL-PERFORMANCE.md).
+
+Data collection is complete for the practical descriptive study.
+Formal qualification remains incomplete. Unmeasured matrix rows,
+historical failures and remaining supervisor test limitations require
+explicit disposition before release.
+
+No additional timed execution is authorized by this documentation.
