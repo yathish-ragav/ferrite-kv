@@ -18,7 +18,8 @@ single-node key-value server written in Rust.
 - Concurrent, fixed-shard in-memory storage.
 - Binary-safe keys and values.
 - Per-key expiration and background reclamation.
-- Approximate LRU eviction under configured memory limits.
+- Atomic resident-entry and logical-byte capacity limits;
+  rejected writes preserve prior state.
 - Live key and logical memory accounting.
 
 ### Persistence
