@@ -27,7 +27,7 @@ See the [performance report](docs/FINAL-PERFORMANCE.md) for exact workloads,
 comparison limitations and negative results. Redis was faster in the measured
 pipelined mixed workload; these experiments do not establish general superiority.
 
-**Release status:** v1.0.0 release candidate verified.
+**Release status:** [v1.0.0 published](https://github.com/yathish-ragav/ferrite-kv/releases/tag/v1.0.0).
 See the [changelog](CHANGELOG.md) and
 [installation guide](docs/INSTALL.md).
 Formal performance qualification remains deferred under the
@@ -456,7 +456,7 @@ embedding the library or changing network limits.
 | M6 — Memory management | [Functionally accepted](docs/milestones/M6-ACCEPTANCE.md) |
 | M7 — Reliability | [Functionally accepted on the verified revision](docs/milestones/M7-ACCEPTANCE.md); merged into main; residual historical observations documented |
 | M8 — Performance | [Descriptive acceptance](docs/milestones/M8-ACCEPTANCE.md); formal qualification open |
-| M9 — Documentation and release | In progress: packaging, demo and release acceptance |
+| M9 — Documentation and release | v1.0.0 published; standalone release acceptance verified |
 
 See [the engineering roadmap](docs/ROADMAP.md) for dependencies, open
 obligations and v1 release gates. Functional acceptance of M2 and M3 is
